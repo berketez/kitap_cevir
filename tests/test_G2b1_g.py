@@ -641,14 +641,14 @@ class TestArayuzMetinleri:
         assert branding.thinking_label("tanınmayan") == \
             branding.THINKING_LABELS[C.THINKING_UNKNOWN]
 
-    def test_beta_metni_ad_degismez(self):
-        assert branding.MODEL_BETA_LABEL == "Beta"
+    def test_kart_notu_ad_degismez(self):
         assert branding.MODEL_TITLE == "Yerel model ile çevir"
-        assert branding.MODEL_BETA_NOTE.strip()
+        assert branding.MODEL_NOTE.strip()
+        assert "beta" not in branding.MODEL_NOTE.casefold()
 
     def test_metinler_turkce_yol_adi_yok(self):
         texts = [*branding.THINKING_LABELS.values(), branding.THINKING_OFF_FAILED_NOTE,
-                 branding.MODEL_BETA_NOTE]
+                 branding.MODEL_NOTE]
         for text in texts:
             assert "Yol A" not in text and "Yol B" not in text
             for bad in ("dusun", "calis", "cevir", "yavas", "asama"):

@@ -364,10 +364,13 @@ class TestIstemBloku:
                       SozlukGirdisi("Leitfähigkeit", "iletkenlik")], "de",
                      istem_acik=True)
 
-    def test_varsayilan_kapali_ve_ortam_degiskeni(self, monkeypatch):
-        # İstem desteği ölçülene kadar varsayılan KAPALI (kural 4 + 6).
+    def test_varsayilan_acik_ve_ortam_degiskeni(self, monkeypatch):
+        # 26 Eki 2026: sözlük-önce varsayılan AÇIK (Berke kararı; ölçüm 32 → 10).
         monkeypatch.delenv(ks.ISTEM_ORTAM_DEGISKENI, raising=False)
-        assert ks.ISTEM_TERIMLERI_VARSAYILAN is False
+        assert ks.ISTEM_TERIMLERI_VARSAYILAN is True
+        varsayilan = KitapSozlugu(self.S.girdiler, "de")
+        assert varsayilan.istem_bloku("Der Wärmestrom ist groß.") != ""
+        monkeypatch.setenv(ks.ISTEM_ORTAM_DEGISKENI, "0")
         kapali = KitapSozlugu(self.S.girdiler, "de")
         assert kapali.istem_bloku("Der Wärmestrom ist groß.") == ""
         monkeypatch.setenv(ks.ISTEM_ORTAM_DEGISKENI, "1")

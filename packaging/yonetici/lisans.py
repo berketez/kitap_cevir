@@ -1,4 +1,4 @@
-"""Lisans onayları: Datalab (PDF desteği modelleri) ve Tencent (HY-MT).
+"""Lisans onayları: Datalab (PDF desteği modelleri) ve Tencent (HY-MT 1.5).
 
 Yalnız stdlib. Dayanak: lisans raporu §8.1 (K9) ve §8.2 (Ekran A ve B),
 Berke'nin 29 Eylül kararları ve KARAR 34 (5 Ekim 2026):
@@ -11,10 +11,16 @@ Berke'nin 29 Eylül kararları ve KARAR 34 (5 Ekim 2026):
 - Datalab model lisansı kabul edilmezse KURULUM DURUR. PDF desteği zorunlu
   bileşendir; "yalnız EPUB" seçeneği yoktur. Kabul edilmeden zorunlu
   bileşenler inmez ("Kur" kapalı).
-- HY-MT için yalnız "okudum, kabul ediyorum" kutusu vardır. Bölge beyanı
+- HY-MT 1.5 için yalnız "okudum, kabul ediyorum" kutusu vardır. Bölge beyanı
   kutusu ve macOS bölge ayarına bakan uyarı YOKTUR. Tencent lisansının m.3(e)
   maddesi gereği sağlayıcının adı ve Tencent'le bağlantısızlık beyanı
   ("beyan") gösterilir; bu bir özet değil, lisansın istediği bildirimdir.
+- 17 Ekim 2026 (A1): önerilen çeviri modeli Hy-MT2 7B'dir (bileşen "hymt2",
+  Apache-2.0). Lisansı onay istemez (``onay_gerekli: false``), bu yüzden onay
+  metni yoktur; lisans metni modelle birlikte iner (deponun LICENSE.txt'si).
+  Sürüm betiği "hymt" (HY-MT 1.5, Tencent HY Community License) bileşenini
+  artık üretmez; aşağıdaki HY-MT 1.5 onay metni ve Tencent NOTICE işlevleri
+  bu bileşeni taşıyan manifestler için (eski sürümler, sınamalar) kalır.
 
 Kayıt (K9): ``<kök>/durum/lisans_onaylari.json``::
 
@@ -52,10 +58,11 @@ SEMA_SURUMU = 2
 # Onay ekranı metinleri (arayüzün "sen" diliyle). KARAR 34: lisans koşullarını
 # kendi cümlelerimizle anlatan madde YOKTUR; ekran resmî metni gösterir.
 #
-# Anahtar = manifestteki bileşen kimliği.
+# Anahtar = manifestteki bileşen kimliği. Onay istemeyen bileşenin (ör. Hy-MT2,
+# "hymt2", Apache-2.0) burada metni yoktur.
 # ---------------------------------------------------------------------------
 PDF = "pdf"
-HYMT = "hymt"
+HYMT = "hymt"          # HY-MT 1.5 (Tencent HY Community License); yeni sürümlerde yok
 
 # Her onay ekranında aynı: bağlayıcı olanın resmî metin olduğu (özet yok).
 RESMI_NOT = ("Bağlayıcı olan, yukarıdaki resmî lisans metnidir (İngilizce). Kitapçevir bu "

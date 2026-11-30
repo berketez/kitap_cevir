@@ -37,6 +37,23 @@ from typing import Dict, List
 # PROMPT_LEAK_PATTERNS -- canonical, single-source-of-truth list
 # =========================================================================
 
+# Türkçe talimat yankısının biçimi (2026-11-16). "açıklama yapma", "yorum
+# ekleme", "formülleri değiştirmeden", "çevirinin sonu", "İngilizceden
+# Türkçeye", "çevirmen notu" gibi öbekler doğru çevirinin içinde olağan
+# anlamlarıyla da geçer ("daha fazla açıklama yapmadan önce …", "yorum ekleme
+# alışkanlığı", "Çevirinin sonunda …"). Eski desenler öbekten satır sonuna
+# (gövdede paragraf sonuna) kadar siliyordu: doğru çeviri kesik basılıyor ya
+# da paragraf kaynak dilde kalıyordu. Yankı ise talimatın kendi cümlesidir:
+#   * cümle BAŞINDA gelir (satır başı ya da cümle sonu noktalamasından sonra);
+#   * emir kipiyle ya da işaret biçimiyle biter (öbeğin ardından cümle sonu;
+#     yalnız emir kipinde talimatın devamı olan ", sadece/yalnızca/lütfen …");
+#   * silme o cümleyle sınırlıdır (satırın geri kalanı modelin çevirisidir).
+_TALIMAT_BASI = r"(?:^[ \t]*|(?<=[.!?:;])[ \t]+)"
+_TALIMAT_CUMLESI_SONU = r"[^\n.!?:]*[.!?:]?"
+_CUMLE_BITER = r"(?=[ \t]*(?:[.:!]|$))"
+_EMIR_DEVAMI = (r"(?=[ \t]*(?:[.:!]|$|,[ \t]*(?:sadece|yaln[ıi]zca|"
+                r"l[üu]tfen|[çc]evir)))")
+
 PROMPT_LEAK_PATTERNS: List[re.Pattern] = [
     # -----------------------------------------------------------------
     # A. AI identity / system marker patterns  (originally autofix only)
@@ -148,8 +165,12 @@ PROMPT_LEAK_PATTERNS: List[re.Pattern] = [
         r"(?:metni|paragraf[\u0131i]|b[\u00f6o]l[\u00fcu]m[\u00fcu])\s+"
         r"(?:t[\u00fcu]rk[\u00e7c]eye?\s+)?[\u00e7c]evir[^\n]*"
     ),
+    # Yaln\u0131z i\u015faret / emir bi\u00e7imi ("\u00c7eviriye ba\u015fla.", "\u00c7evirinin sonu"):
+    # "\u00c7evirinin sonunda \u2026", "\u00e7eviri sonucu" ola\u011fan c\u00fcmledir.
     re.compile(
-        r"(?i)[\u00e7c]eviri(?:ye|nin|yi)?\s+(?:ba[\u015fs]la|sonu?|bitir)[^\n]*"
+        r"(?im)" + _TALIMAT_BASI
+        + r"[\u00e7c]eviri(?:ye|nin|yi)?\s+(?:ba[\u015fs]la(?:y[\u0131i]n(?:[\u0131i]z)?)?"
+        r"|sonu?|bitir(?:in(?:iz)?)?)" + _CUMLE_BITER + _TALIMAT_CUMLESI_SONU
     ),
     # Sanitizer-only patterns (broader variants)
     # NOT: talimat fiili sart \u2014 fiilsiz hali mesru cumleleri de yutuyordu
@@ -168,9 +189,14 @@ PROMPT_LEAK_PATTERNS: List[re.Pattern] = [
     # -----------------------------------------------------------------
     # G. Session 4 Codex findings  (sanitizer + autofix)
     # -----------------------------------------------------------------
-    # "Matematiksel gosterimleri koru" variants
-    re.compile(r"(?i)matematiksel\s+g[\u00f6o]sterimleri\s+koru[^\n]*"),
-    re.compile(r"(?i)matematiksel\s+ifadeleri\s+koru[^\n]*"),
+    # "Matematiksel gosterimleri koru" variants \u2014 yaln\u0131z emir kipi, c\u00fcmle
+    # ba\u015f\u0131nda; "\u2026 matematiksel ifadeleri korur." ola\u011fan c\u00fcmledir.
+    re.compile(r"(?im)" + _TALIMAT_BASI
+               + r"(?:t[\u00fcu]m\s+)?matematiksel\s+g[\u00f6o]sterimleri\s+"
+               r"koru(?:yun(?:uz)?|n)?(?!\w)" + _TALIMAT_CUMLESI_SONU),
+    re.compile(r"(?im)" + _TALIMAT_BASI
+               + r"(?:t[\u00fcu]m\s+)?matematiksel\s+ifadeleri\s+"
+               r"koru(?:yun(?:uz)?|n)?(?!\w)" + _TALIMAT_CUMLESI_SONU),
     # "Yalnizca bu kismi cevir" and variants
     re.compile(r"(?i)yaln[\u0131i]zca\s+bu\s+k[\u0131i]sm[\u0131i]\s+[\u00e7c]evir[^\n]*"),
     re.compile(r"(?i)sadece\s+bu\s+k[\u0131i]sm[\u0131i]\s+[\u00e7c]evir[^\n]*"),
@@ -206,8 +232,13 @@ PROMPT_LEAK_PATTERNS: List[re.Pattern] = [
     re.compile(r"(?i)do\s+not\s+translate[^\n]*"),
     # English: "preserve the original formatting"
     re.compile(r"(?i)preserve\s+(?:the\s+)?original\s+formatting[^\n]*"),
-    # Turkish: "formulleri degistirmeden"
-    re.compile(r"(?i)form[\u00fcu]lleri\s+de[\u011fg]i[\u015fs]tirmeden[^\n]*"),
+    # Turkish: "formulleri degistirmeden" \u2014 yaln\u0131z talimat c\u00fcmlesi
+    # ("Form\u00fclleri de\u011fi\u015ftirmeden \u00e7evirin."); "\u2026 form\u00fclleri de\u011fi\u015ftirmeden
+    # uygular\u0131z." ola\u011fan c\u00fcmledir.
+    re.compile(r"(?im)" + _TALIMAT_BASI
+               + r"form[\u00fcu]lleri\s+de[\u011fg]i[\u015fs]tirmeden"
+               r"(?:\s+(?:[\u00e7c]evir|kullan|b[\u0131i]rak|koru)\w*)?"
+               + _CUMLE_BITER + _TALIMAT_CUMLESI_SONU),
     # Turkish: "LaTeX komutlarini degistirme"
     re.compile(r"(?i)LaTeX\s+komutlar[\u0131i]n[\u0131i]\s+de[\u011fg]i[\u015fs]tirme[^\n]*"),
 
@@ -221,7 +252,10 @@ PROMPT_LEAK_PATTERNS: List[re.Pattern] = [
     re.compile(r"(?i)preserve\s+(?:the\s+)?(?:mathematical|math)\s+(?:notation|formulas?)[^\n]*"),
     # Turkish echoes
     re.compile(r"(?i)sadece\s+[\u00e7c]eviriyi\s+[\u00e7c][\u0131i]kt[\u0131i][^\n]*"),
-    re.compile(r"(?i)sadece\s+[\u00e7c]eviri(?:yi)?\s+ver[^\n]*"),
+    # Yaln\u0131z emir kipi ("Sadece \u00e7eviriyi ver(in)"); "sadece \u00e7eviri verir"
+    # ola\u011fan c\u00fcmledir. Silme talimat c\u00fcmlesiyle s\u0131n\u0131rl\u0131.
+    re.compile(r"(?i)sadece\s+[\u00e7c]eviri(?:yi)?\s+ver(?:in(?:iz)?)?(?!\w)"
+               + _TALIMAT_CUMLESI_SONU),
     # Talimat fiili sart: fiilsiz "matematiksel notasyon[^\n]*" mesru
     # cumleleri ("Bu kitapta kullanilan matematiksel notasyon Bolum 1'de
     # ozetlenmistir") satir sonuna kadar siliyordu (audit #28).
@@ -240,18 +274,34 @@ PROMPT_LEAK_PATTERNS: List[re.Pattern] = [
     re.compile(r"(?i)sadece\s+[\u00e7c]evrilmi[\u015fs]\s+metni[^\n]*"),
     # Turkish: "Sadece ceviriyi dondur"  (sanitizer only)
     re.compile(r"(?i)sadece\s+[\u00e7c]eviriyi\s+d[\u00f6o]nd[\u00fcu]r[^\n]*"),
-    # Turkish: "Aciklama yapma"
-    re.compile(r"(?i)a[\u00e7c][\u0131i]klama\s+yapma[^\n]*"),
-    # Turkish: "Yorum ekleme"  (sanitizer + autofix)
-    re.compile(r"(?i)yorum\s+ekleme[^\n]*"),
+    # Turkish: "Aciklama yapma" \u2014 c\u00fcmle ba\u015f\u0131nda emir kipi ("A\u00e7\u0131klama yapma,
+    # sadece \u00e7evir.") ya da istemin "ek a\u00e7\u0131klama yapmadan" yank\u0131s\u0131; "daha
+    # fazla a\u00e7\u0131klama yapmadan \u00f6nce \u2026", "A\u00e7\u0131klama yapmak \u2026" ola\u011fan c\u00fcmledir.
+    re.compile(
+        r"(?im)" + _TALIMAT_BASI
+        + r"(?:ek\s+|hi[\u00e7c]bir\s+)?a[\u00e7c][\u0131i]klama\s+"
+        r"(?:yapma(?:y[\u0131i]n(?:[\u0131i]z)?)?(?!\w)" + _EMIR_DEVAMI
+        + r"|yapmadan(?:\s+(?:yaln[\u0131i]zca\s+|sadece\s+)?[\u00e7c]evir\w*)?"
+        + _CUMLE_BITER + r")" + _TALIMAT_CUMLESI_SONU
+    ),
+    # Turkish: "Yorum ekleme"  (sanitizer + autofix) \u2014 c\u00fcmle ba\u015f\u0131nda emir
+    # kipi; "yorum ekleme al\u0131\u015fkanl\u0131\u011f\u0131" ola\u011fan c\u00fcmledir.
+    re.compile(r"(?im)" + _TALIMAT_BASI
+               + r"yorum\s+ekleme(?:yin(?:iz)?)?(?!\w)" + _EMIR_DEVAMI
+               + _TALIMAT_CUMLESI_SONU),
     # English: "Please translate" / "I will translate"
     re.compile(r"(?i)please\s+translate[^\n]*"),
     re.compile(r"(?i)I\s+will\s+translate[^\n]*"),
     # Not: Satir sonuna kadar silme YAPMIYORUZ -- leak frazi bittikten sonra
     # gerçek ceviri metni korunmali. Sadece leak frazi + sonraki ": " siliniyor.
     re.compile(r"(?i)here\s+is\s+the\s+translat(?:ion|ed)(?:\s+(?:text|version|of))?[:\s,]*"),
-    # Turkish: "Ingilizce'den Turkce'ye"
-    re.compile(r"(?i)[\u0130Ii]ngilizce'?den\s+T[\u00fcu]rk[\u00e7c]e'?ye[^\n]*"),
+    # Turkish: "Ingilizce'den Turkce'ye" \u2014 c\u00fcmle ba\u015f\u0131nda talimat ya da i\u015faret
+    # ("\u0130ngilizceden T\u00fcrk\u00e7eye \u00e7evirin.", "\u2026 \u00e7eviri yap\u0131lm\u0131\u015ft\u0131r."); "\u0130ngilizceden
+    # T\u00fcrk\u00e7eye ge\u00e7en s\u00f6zc\u00fckler" ola\u011fan c\u00fcmledir.
+    re.compile(r"(?im)" + _TALIMAT_BASI
+               + r"[\u0130Ii]ngilizce'?den\s+T[\u00fcu]rk[\u00e7c]e'?ye"
+               r"(?:\s+[\u00e7c]evir(?:in(?:iz)?)?(?!\w)|\s+[\u00e7c]eviri\s+yap\w*)?"
+               + _CUMLE_BITER + _TALIMAT_CUMLESI_SONU),
 
     # -----------------------------------------------------------------
     # I. CJK character artifacts \u2014 MT-ONLY listesine TA\u015eINDI (A-4,
@@ -264,6 +314,11 @@ PROMPT_LEAK_PATTERNS: List[re.Pattern] = [
     # J. Broad catch-all line matcher  (sanitizer only)
     # -----------------------------------------------------------------
     # Any line that is purely a system instruction remnant.
+    # 2026-11-16: "Matematiksel gösterimleri koru", "formülleri
+    # değiştirmeden", "Sadece çeviriyi", "Açıklama yapma" ön ekleri çıkarıldı:
+    # olağan cümleyle başlayan paragrafı ("Açıklama yapmadan önce …",
+    # "Sadece çeviriyi okuyan …") bütünüyle siliyorlardı; talimat biçimleri
+    # yukarıdaki dar desenlerle (cümle başı + emir kipi) yakalanıyor.
     # NOT (audit 2026-07-16 #28): "Orijinal metin", "Matematik.*notasyon",
     # "\u00c7eviriyi yap", "Kaynak dil", "T\u00fcm matematiksel" gibi fiilsiz genis
     # on-ekler MESRU kitap satirlarini da siliyordu; talimat fiili zorunlu
@@ -282,11 +337,8 @@ PROMPT_LEAK_PATTERNS: List[re.Pattern] = [
         r"Kaynak\s+dil[i\u0131]n?[i\u0131]?\s+koru|"
         r"keep\s+mathematical|only\s+translate\s+this|"
         r"do\s+not\s+translate|preserve\s+.*original|"
-        r"form\u00fclleri\s+de\u011fi\u015ftirmeden|"
         r"Translate\s+from|Output\s+only|Preserve\s+math|"
-        r"Sadece\s+\u00e7eviriyi|"
         r"Matematik(?:sel)?\s+notasyon\w*\s+(?:koru|aynen|de\u011fi\u015ftirme)|"
-        r"A\u00e7\u0131klama\s+yapma|"
         r"Please\s+translate|I\s+will\s+translate|"
         r"Here\s+is\s+the\s+translat).*$",
         re.MULTILINE | re.IGNORECASE,
@@ -354,9 +406,13 @@ PLACEHOLDER_CLAUSE_LEAK_RE: re.Pattern = re.compile(
 # (footnote içindeyken kapanış brace'i de kopuyordu). Bu kalıplar yalnız MT
 # çıktısı işleyen yollarda uygulanır: core/latex çeviricinin çıktı temizliği,
 # retranslator ve manuel-olmayan (Yol B) sanitize/autofix.
+# 2026-11-16: yalnız cümle başında ve iki noktalı not biçimi ("Çeviri notu:
+# …"); "Çevirmen Notu" başlığı, "Çeviri Notu Üzerine", "çevirmen notunda
+# belirtildiği gibi" olağan metindir (eskiden başlık boş basılıyor, cümle
+# öbekten satır sonuna kadar siliniyordu).
 PROMPT_LEAK_PATTERNS_MT_ONLY: List[re.Pattern] = [
-    re.compile(r"(?i)[ÇçCc]eviri\s+notu[^\n]*"),
-    re.compile(r"(?i)[ÇçCc]evirmen\s+notu[^\n]*"),
+    re.compile(r"(?im)" + _TALIMAT_BASI + r"[ÇçCc]eviri\s+notu(?=[ \t]*:)[^\n]*"),
+    re.compile(r"(?im)" + _TALIMAT_BASI + r"[ÇçCc]evirmen\s+notu(?=[ \t]*:)[^\n]*"),
     # CJK karakter artefaktları (HY-MT halüsinasyonu) — eski bölüm I.
     # Manuel çeviride CJK alıntı kullanıcı içeriğidir, silinmez (A-4).
     re.compile(

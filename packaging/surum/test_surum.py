@@ -260,7 +260,7 @@ def _oge(kimlik, bayt, hedef, **ek):
     return o
 
 
-def _sentetik_manifest(m, disk=None, sayac=352):
+def _sentetik_manifest(m, disk=None, sayac=352, nicemli=False):
     tek = lambda ad, **ek: _oge(ad, 1000, f"indirilen/tekerlek/{ad}", tur="tekerlek", **ek)  # noqa
     tekerlekler = {
         "cekirdek": [tek("streamlit-1.55.0-py3-none-any.whl")],
@@ -274,18 +274,24 @@ def _sentetik_manifest(m, disk=None, sayac=352):
     datalab = [_oge("datalab-layout-2025_09_23-model.safetensors", 5000,
                     "modeller/datalab/layout/2025_09_23/model.safetensors", tur="dosya",
                     yeniden_kullan=["~/Library/Caches/datalab/models/layout/2025_09_23"])]
-    hymt_ogeler = [_oge("hymt-model.safetensors", 7000, f"{SA.HYMT_KLASORU}/model.safetensors",
+    hymt_ogeler = [_oge("hymt2-model.safetensors", 7000, f"{SA.HYMT_KLASORU}/model.safetensors",
                         tur="dosya"),
-                   _oge("hymt-lisans", 16, "indirilen/hymt/License.txt", tur="dosya")]
+                   _oge("hymt2-LICENSE.txt", 16, f"{SA.HYMT_KLASORU}/LICENSE.txt", tur="dosya")]
     hymt = {"ogeler": hymt_ogeler, "config": {"num_hidden_layers": 32},
             "agirlik_bayt": 7000, "toplam_bayt": 7016,
             "kv": {"katman": 32, "kv_basligi": 8, "head_dim": 128, "oge_bayt": 2},
-            "lisans_sha256": "d" * 64, "lisans_gorunen": "https://huggingface.co/t/x/blob/r/L.txt"}
+            "lisans_gorunen": "https://huggingface.co/t/x/blob/r/LICENSE.txt"}
+    ek = {}
+    if nicemli:   # B5: nicemli Hy-MT2 (sürümde SA.HYMT_NICEMLI_ACIK ile)
+        from yonetici import donanim
+        hymt["config"] = dict(_YOGUN_CONFIG)
+        ek["nicemli"] = S.nicemli_bilesenler(hymt, hw_mod=donanim.core_hardware(DEPO),
+                                             aciklama="sınama")
     return S.manifest_kur(
         surum="1.0.0", kaynak={"kisa": "4567c85", "kirli": True}, sabitler={"MIN_MACOS": "14.0"},
         m=m, olcum_bilgisi={"tarih": "2026-10-05", "makine": "Apple M4 Max", "macos": "26.7.1",
                             "yontem": "sınama"},
-        marka={"model_tirnakli": "“Yerel model ile çevir”", "MODEL_BETA_LABEL": "Beta"},
+        marka={"model_tirnakli": "“Yerel model ile çevir”"},
         pbs=_kayit(SA.PBS_ARSIV_ADI, 25), uv=_kayit("uv.tar.gz", 17), tectonic=_kayit("t.tgz", 21),
         mactex={"bayt": 6_865_013_189, "sha256": "e" * 64, "sha512": "f" * 128,
                 "son_degisiklik": "Tue, 24 Mar 2026 18:03:18 GMT"},
@@ -294,7 +300,42 @@ def _sentetik_manifest(m, disk=None, sayac=352):
         sayac=sayac, olcum_notu="sınama", kilit_surumleri={
             "marker-pdf": "1.10.2", "mlx": "0.31.0", "llama-cpp-python": "0.3.35"},
         bagimli={"cekirdek": [], "mlx": ["cekirdek"], "pdf": ["cekirdek", "mlx"],
-                 "gguf": ["cekirdek"]})
+                 "gguf": ["cekirdek"]}, **ek)
+
+
+# Yoğun 7B config.json alanları (Hy-MT2 7B'nin mimari alanları; ayak izi hesabı için)
+_YOGUN_CONFIG = {"num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8,
+                 "hidden_size": 4096, "head_dim": 128, "intermediate_size": 14336,
+                 "vocab_size": 128167, "tie_word_embeddings": True, "use_qk_norm": True,
+                 "torch_dtype": "bfloat16"}
+
+
+@pytest.fixture
+def _core_kabugu_temizligi():
+    """donanim.core_hardware'ın core kabuğu sonraki testlere sızmasın."""
+    onceki_moduller = set(sys.modules)
+    onceki_yol = list(sys.path)
+    yield
+    for ad in list(sys.modules):
+        if ad not in onceki_moduller and ad.split(".")[0] in ("core", "config", "ui"):
+            del sys.modules[ad]
+    sys.path[:] = onceki_yol
+
+
+def test_nicemli_bilesenler_bf16_ardina_girer_ve_semadan_gecer(_core_kabugu_temizligi):
+    """B5: bayrak açılınca nicemli bileşenler bf16'nın hemen ardında; manifest stdlib
+    doğrulayıcısından ve (kuruluysa) JSON şemasından geçer."""
+    m = S.yonetici_modulleri(DEPO)
+    veri = _sentetik_manifest(m, nicemli=True)
+    kimlikler = [b["kimlik"] for b in veri["bilesenler"]]
+    i = kimlikler.index(SA.HYMT_BILESEN)
+    assert kimlikler[i + 1:i + 1 + len(SA.HYMT_NICEMLI_SECENEKLER)] == [
+        s["kimlik"] for s in SA.HYMT_NICEMLI_SECENEKLER]
+    sonuc = S.manifest_dogrula(m, veri, DEPO)
+    assert sonuc["stdlib"] == "geçti"
+    assert sonuc["jsonschema"].startswith(("geçti", "kurulu değil"))
+    assert len(_sentetik_manifest(m)["bilesenler"]) == len(kimlikler) - len(
+        SA.HYMT_NICEMLI_SECENEKLER)
 
 
 def test_manifest_kurgusu_sema_ve_anlamsal_kurallar():
@@ -307,7 +348,10 @@ def test_manifest_kurgusu_sema_ve_anlamsal_kurallar():
     assert m["manifest"].bayt_sec(mlx["boyut"]["indirme_bayt"], "27") == 1000   # 27 → "26" ölçümü
     tex = next(b for b in veri["bilesenler"] if b["kimlik"] == "tex-hafif")
     assert tex["sayac_beklenen"] == {"birim": "dosya", "n": 352}
-    assert "hymt" not in [b for b in veri["bilesenler"] if b.get("zorunluluk") == "zorunlu"]
+    assert SA.HYMT_BILESEN not in [b["kimlik"] for b in veri["bilesenler"]
+                                   if b.get("zorunluluk") == "zorunlu"]
+    hymt2 = next(b for b in veri["bilesenler"] if b["kimlik"] == SA.HYMT_BILESEN)
+    assert hymt2["lisans"]["onay_gerekli"] is False and hymt2["adimlar"] == []
     # Depo adresi manifestte yok (tek yer ayarlar.py), bölge alanı yok (Berke kararı)
     metin = str(veri)
     assert "bolge" not in metin
@@ -487,9 +531,8 @@ def test_lisans_klasoru_ve_00_oku_gercekle_ayni(tmp_path, monkeypatch):
     hedef = tmp_path / "LICENSES"
     on = _SahteLisansOnbellegi(tmp_path / "onbellek2")
     datalab = on.dosya("https://ornek.invalid/MODEL_LICENSE", ad="MODEL_LICENSE")
-    tencent = on.dosya("https://ornek.invalid/License.txt", ad="License.txt")
     S.lisanslari_hazirla(hedef, on=on, kaynak={"dizin": kaynak, "commit": "a" * 40, "kirli": False},
-                         m=m, datalab_lisans=datalab, tencent_lisans=tencent,
+                         m=m, datalab_lisans=datalab,
                          kilit_surumleri={"pymupdf": "1.26.0"}, surum="1.0.0", manifest_veri=veri,
                          ucuncu_taraf=ucuncu)
     dosyalar = sorted(str(p.relative_to(hedef)) for p in hedef.rglob("*") if p.is_file())

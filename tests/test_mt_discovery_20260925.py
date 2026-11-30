@@ -613,7 +613,10 @@ class TestCheckEngine:
         local_dir = registry.BUILTIN_SPECS[registry.DEFAULT_ENGINE].local_dir
         assert check.reason == contracts.MSG_BUILTIN_MISSING.format(
             path=Path(os.path.abspath(mt_isolation.models_dir)) / local_dir)
-        assert check.hint.startswith("mlx_lm.convert")
+        # Komut çalışan Python'un yanındaki tam yola çevrilir (varsa; paketli
+        # kurulumda mlx_lm.convert PATH'te değildir).
+        assert check.hint.startswith(
+            discovery._convert_command_path("mlx_lm.convert --x")[:-len(" --x")] + " ")
         assert check.label.endswith("(MLX)")
 
     def test_yerlesik_model_varsa_hazir(self, mt_isolation, fake_mlx_lm):
@@ -741,8 +744,9 @@ class TestCheckEngine:
         base = fake_openai.base_url
         assert discovery.check_engine(f"openai:{base}|qwen").ok
         miss = discovery.check_engine(f"openai:{base}|olmayan")
+        # B4 (2026-11-11): adsız genel sunucuda ad arka ucun iletisiyle aynı (host:port)
         assert miss.reason == contracts.MSG_MODEL_NOT_ON_SERVER.format(
-            model="olmayan", server=f"OpenAI uyumlu sunucu ({fake_openai.host_port})")
+            model="olmayan", server=fake_openai.host_port)
         closed = mt_isolation.closed_url + "/v1"
         assert discovery.check_engine(f"openai:{closed}|qwen").reason == \
             contracts.MSG_OPENAI_DOWN.format(url=closed)

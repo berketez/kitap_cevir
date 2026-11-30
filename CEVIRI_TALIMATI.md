@@ -20,7 +20,7 @@
   Japonca / Korece (CJK) kaynak **kapsam dışıdır**.
 - Kaynak dili `EXPORT.tex`'in düzyazısına bakarak belirle ve çeviriyi
   **doğrudan o dilden Türkçeye** yap (İngilizce ara dil kullanma).
-- "Yerel model ile çevir" yolu (translate_book.py; HY-MT ya da bu
+- "Yerel model ile çevir" yolu (translate_book.py; Hy-MT2 7B ya da bu
   bilgisayardaki başka bir yerel model) da aynı altı kaynak dili kabul eder;
   desteklenmeyen dildeki kitabı çeviri başlamadan reddeder (çıkış kodu 4).
   Bu talimattaki akış yerel modelden bağımsızdır ve en iyi kaliteyi verir.
@@ -155,6 +155,17 @@ Taranmış kitaplarda (özellikle Rusça ders kitapları) OCR, formül içindeki
 | `c_p`                          | `c_n`                               |
 | düzyazıda `ПС` (продукты сгорания) | `$\Pi C$` (matematik sanılmış)  |
 
+- Çıkarım bu hataların çoğunu kendisi onarır (ör. `p_{\kappa}` →
+  `p_{\text{к}}`, `$\Pi C$` → `ПС`). Kitap klasöründe **`ocr_onarim.json`**
+  varsa çeviriye başlamadan oku:
+  - `indis.cozulemeyen`: Kiril olması olası ama otomatik çözülemeyen
+    indisler. Bunları kaynak sayfaya bakarak düzelt; aynı indisi kitap
+    boyunca tek biçimde yaz.
+  - `bekci`: OCR'ın yapıca bozduğu, derlenebilsin diye onarılan formüller.
+    Formülün kendisi de yanlış olabilir; satırını kaynak sayfayla karşılaştır.
+  - `cop`: OCR'ın uydurduğu yineleme ya da iki kez yazdığı parçanın
+    ayıklandığı yerler. Orada kaynakta ne yazdığına (tablo başlığı, lejant,
+    hücre) kaynak sayfadan bak ve eksik içeriği yerine koy.
 - Şüphede **kaynak PDF'nin ilgili sayfasına bak** (`output/<slug>/source_book.pdf`)
   ve formülü oradaki gösterime göre düzelt.
 - **Formül gösterimi kaynaktaki gibi kalır** — matematik çevrilmez: Kiril
@@ -218,11 +229,11 @@ Taranmış kitaplarda (özellikle Rusça ders kitapları) OCR, formül içindeki
     `\chapter{Bölüm II}`); sözcükle yazılmış sıra Türkçe sıra sözcüğü olur
     (`\chapter{Birinci Bölüm}`, `\chapter{İkinci Bölüm}`).
   - **Roma rakamını ya da sıra sözcüğünü Arap rakamına ÇEVİRME**
-    (`\chapter{Bölüm 7}` YAZMA): derleme `\chapter{Bölüm 7}` biçimli satırı
-    sahte bölüm başlığı sayıp siler; bölüm PDF'de kaybolur, QC "bölüm kaybı"
-    (`information_loss`) bildirir. Kaynakta zaten Arap rakamı varsa
-    (`\chapter{Capítulo 7}`) `\chapter{Bölüm 7}` yaz: derleme iki tarafı
-    aynı kuralla işler.
+    (`\chapter{Bölüm 7}` YAZMA): numara kaynağın biçimiyle kalır. Kaynakta
+    zaten Arap rakamı varsa (`\chapter{Capítulo 7}`) `\chapter{Bölüm 7}`
+    yaz. Derleme yalnız ardından gerçek bir `\chapter{Başlık}` gelen boş
+    etiket satırını siler (çıkarımın "etiket + başlık" çifti; iki taraf aynı
+    kuralla işlenir); bölümün tek başlığı olan etiket korunur.
   - Başlıktaki `§ 1.2.` gibi numara önekini kaynaktaki gibi koru.
 - **Türkçe karakterler doğru** (ç, ğ, ı, İ, ö, ş, ü). ASCII'ye düşme. UTF-8.
 - Akademik metinde birinci tekil şahıs yerine tarafsız/akademik dil tercih et.

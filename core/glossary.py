@@ -31,6 +31,17 @@ except ImportError:
     logger = None
 
 
+def _tr_lower(text: str) -> str:
+    """Türkçe küçük harf: I -> ı, İ -> i (``str.lower`` "I"yı "i", "İ"yi
+    "i" + birleşen nokta yapar)."""
+    return text.replace("I", "ı").replace("İ", "i").lower()
+
+
+def _tr_upper(text: str) -> str:
+    """Türkçe büyük harf: i -> İ, ı -> I (``str.upper`` "i"yi "I" yapar)."""
+    return text.replace("i", "İ").replace("ı", "I").upper()
+
+
 class GlossaryManager:
     """
     Terminoloji sözlüğü yöneticisi - v2 (WMT25 DuTerm yaklaşımı)
@@ -726,16 +737,27 @@ class GlossaryManager:
         self._first_occurrence_used = set()
 
     def _match_case(self, original: str, replacement: str) -> str:
-        """Orijinal metnin büyük/küçük harf durumunu koru"""
+        """Orijinal metnin büyük/küçük harf durumunu koru.
+
+        Yerine konan metin (``term_tr``) Türkçedir: büyütme / küçültme Türkçe
+        kuralla yapılır ("iyon" -> "İyon", "Isı" -> "ısı"). Özgün (kaynak
+        dildeki) metnin yalnız harf durumuna bakılır.
+        """
         # None veya boş string kontrolü
         if not original or not replacement:
             return replacement or ""
+        upper, lower = _tr_upper, _tr_lower
+        if original.lower() == replacement.lower():
+            # Çevrilmeden kalan terim (karşılık kaynak sözcüğün kendisi):
+            # metin kaynak dildedir, Türkçe kural uygulanmaz.
+            upper, lower = str.upper, str.lower
         if original.isupper():
-            return replacement.upper()
+            return upper(replacement)
         elif original[0].isupper():
-            return replacement.capitalize()
+            # capitalize anlamı: ilk harf büyük, gerisi küçük.
+            return upper(replacement[0]) + lower(replacement[1:])
         else:
-            return replacement.lower()
+            return lower(replacement)
 
     def find_terms_in_text(self, text: str) -> List[dict]:
         """Metinde geçen terimleri bul"""

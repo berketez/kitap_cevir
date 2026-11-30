@@ -119,8 +119,11 @@ class TestSanitizerManualFreedom:
         assert "學而時習之" in body
 
     def test_cjk_removed_in_mt_mode(self):
+        # Yerel model kipinde yalnız kaynakta GEÇMEYEN dizi uydurmadır;
+        # karar kaynak gövdeye bakılarak verilir (kaynak verilmezse silinmez).
         text = "Merhaba 學而時習之 dünya.\n"
-        s = LatexSanitizer(manual_translation=False)
+        s = LatexSanitizer(manual_translation=False,
+                           source_body="Hello world.\n")
         body, _ = s.sanitize(text)
         assert "學而時習之" not in body
 

@@ -206,6 +206,17 @@ _PASS3_COMMON_WORDS: Set[str] = {
 }
 
 
+def _tr_lower(text: str) -> str:
+    """Türkçe küçük harf: I -> ı, İ -> i (``str.lower`` "I"yı "i", "İ"yi
+    "i" + birleşen nokta yapar)."""
+    return text.replace("I", "ı").replace("İ", "i").lower()
+
+
+def _tr_upper(text: str) -> str:
+    """Türkçe büyük harf: i -> İ, ı -> I (``str.upper`` "i"yi "I" yapar)."""
+    return text.replace("i", "İ").replace("ı", "I").upper()
+
+
 def _match_case(matched: str, replacement: str) -> str:
     """Eşleşmenin harf durumunu (case) yerine konan metne taşır.
 
@@ -216,14 +227,24 @@ def _match_case(matched: str, replacement: str) -> str:
 
     Böylece IGNORECASE eşleşip sabit-case string basma bug'ı (GLS-02)
     her iki yönde de düzelir.
+
+    Yerine konan metin TÜRKÇEDİR: büyütme / küçültme Türkçe kuralla yapılır
+    ("iyon" -> "İyon", "Isı" -> "ısı"). Eşleşen (kaynak dildeki) metnin
+    yalnız harf durumuna bakılır; ona Türkçe kural uygulanmaz. Karşılık
+    kaynak sözcüğün kendisiyse (çevrilmeden kalan terim) Türkçe kural yoktur.
     """
     if not matched or not replacement:
         return replacement
+    upper, lower = _tr_upper, _tr_lower
+    if matched.lower() == replacement.lower():
+        # Çevrilmeden kalan terim (karşılık kaynak sözcüğün kendisi): metin
+        # kaynak dildedir ("Image" -> "image"), Türkçe kural uygulanmaz.
+        upper, lower = str.upper, str.lower
     if len(matched) > 1 and matched.isupper():
-        return replacement.upper()
+        return upper(replacement)
     if matched[0].isupper():
-        return replacement[0].upper() + replacement[1:]
-    return replacement[0].lower() + replacement[1:]
+        return upper(replacement[0]) + replacement[1:]
+    return lower(replacement[0]) + replacement[1:]
 
 
 # TR-kalite kapısı: bozuk kodlama (mojibake / replacement char) sinyalleri.

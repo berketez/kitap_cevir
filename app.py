@@ -50,11 +50,16 @@ from ui.runner import (
     EXIT_MANUAL_LOCK,
     EXIT_MODEL_UNAVAILABLE,
     EXIT_QC_BELOW_THRESHOLD,
+    EXIT_RESUME_ENGINE_MISMATCH,
     EXIT_SOURCE_UNSUPPORTED,
     EXTRACT_ERROR_NAME_CONFLICT,
     MEMORY_DEFAULT_PROJECT,
     MEMORY_FUZZY_THRESHOLD,
     MEMORY_SEARCH_MIN_CHARS,
+    MODE_GLOSSARY,
+    MODE_RESTART,
+    MODE_RESUME,
+    OZGUN_KALAN_RAPORU_ADI,
     PIPELINE_LOG_NAME,
     TRUNCATION_REPORT_NAME,
     DiscoveryReport,
@@ -84,8 +89,11 @@ from ui.runner import (
     format_decimal,
     format_percent,
     format_size,
+    format_stamp,
     format_upload_limit,
     glossary_example,
+    glossary_path,
+    glossary_state,
     hardware_caption,
     hardware_gate,
     load_engine_choice,
@@ -100,7 +108,9 @@ from ui.runner import (
     open_path,
     phase_label,
     platform_problem,
+    resume_state,
     save_engine_choice,
+    save_glossary,
     save_upload,
     search_memory,
     suffix_list_tr,
@@ -124,8 +134,16 @@ JOB_LABELS = {
     "translate": "Çeviri sürüyor",
     "extract": "TeX çıkarılıyor",
     "compile": "Kitap diziliyor",
+    # B3 (2026-11-11): "Sözlüğü hazırla" (translate_book --sozluk-hazirla)
+    "glossary": branding.GLOSSARY_JOB_LABEL,
 }
-UNIT_LABELS = {"segment": "segment", "page": "sayfa"}
+# B3: "term" = kitap sözlüğü kurulumunun terim sayacı (core.events).
+UNIT_LABELS = {"segment": "segment", "page": "sayfa", "term": "terim"}
+# Yerel model kartının iş türleri: çeviri ve yalnız sözlük (model kullanır).
+MODEL_JOB_KINDS = ("translate", "glossary")
+# Terimler sekmesindeki düzenleyicinin oturum anahtarı (kitap klasörü ve
+# dosyanın son değişme anı eklenir: dosya değişince düzenleyici tazelenir).
+TERMS_EDITOR_KEY = "terms_editor"
 
 # Kenar çubuğundaki kitap adı alanının oturum anahtarı. Değer iş yuvasında da
 # tutulur (_job()["name"]): sayfa yenilenince (yeni oturum) alan oradan dolar.
@@ -496,13 +514,6 @@ h1, h2, h3 { font-weight: 600 !important; letter-spacing: -0.02em; color: #fffff
     display: inline-block; background: rgba(99,102,241,0.15); color: #a5b4fc;
     padding: 0.3rem 0.8rem; border-radius: 6px; font-size: 0.85rem; margin: 0.2rem 0;
 }
-/* "Beta" etiketi (KARARLAR 23): kart adının yanında düz etiket, animasyon yok. */
-.path-badge {
-    display: inline-block; margin-left: 0.5rem; padding: 0.05rem 0.5rem;
-    border-radius: 999px; font-size: 0.7rem; font-weight: 600; vertical-align: middle;
-    color: #fbbf24; background: rgba(251,191,36,0.12);
-    border: 1px solid rgba(251,191,36,0.35);
-}
 /* Kenar çubuğunun alt bölümü (F4): "Hakkında" metni ve bağlantılar. */
 .about-text { font-size: 0.8rem; color: var(--kc-muted); line-height: 1.5; }
 .sidebar-link { font-size: 0.85rem; margin: 0.3rem 0; }
@@ -681,6 +692,17 @@ def _book_glossary_rows(path: str, mtime_ns: int) -> list:
     return [(g.kaynak, g.hedef) for g in tsv_oku(path)]
 
 
+@st.cache_data
+def _book_glossary_table(path: str, mtime_ns: int) -> list:
+    """Düzenleyicinin satırları: kaynak, Türkçe ve not (not da korunur;
+    yalnız iki sütunla kaydetmek üçüncü sütunu silerdi)."""
+    from latex_pipeline.kitap_sozlugu import tsv_oku
+
+    return [{branding.TERMS_COLUMN_SOURCE: g.kaynak,
+             branding.TERMS_COLUMN_TARGET: g.hedef,
+             branding.TERMS_COLUMN_NOTE: g.not_} for g in tsv_oku(path)]
+
+
 def _filter_terms(rows: list, query: str) -> list:
     """Kaynak ya da Türkçe tarafta sorgu geçen satırlar (Türkçe harf duyarlı)."""
     from latex_pipeline.kitap_sozlugu import turkce_kucuk as _tr_kucuk
@@ -822,7 +844,7 @@ def _option_label(model) -> str:
 
     Taban etiket keşfinkidir (runner.model_option_label: "ad · kaynak ·
     (ayrıntı) · (boyut) [· sığmaz / kullanılamaz]"). Önerilen işareti
-    (KARARLAR 29: registry'nin varsayılan motoru, HY-MT 1.5 7B; bulunduğunda
+    (KARARLAR 29: registry'nin varsayılan motoru, Hy-MT2 7B; bulunduğunda
     varsayılan seçim de odur, _select_engine) ve düşünme sınıfı (G2b-1; keşfin
     gerçek üst verisi) adla kaynağın hemen ardına girer: açılır listede satırın
     sonu kesilse de görünür kalırlar. Taban etiket bu biçimde değilse
@@ -1025,11 +1047,10 @@ def _file_card(book: Path, name: str | None) -> None:
     )
 
 
-def _path_header(title: str, description: str, badge: str | None = None) -> None:
-    """Kartın adı ve açıklaması; *badge* (ör. "Beta") adın yanında küçük etiket."""
-    tag = f'<span class="path-badge" lang="tr">{badge}</span>' if badge else ""
+def _path_header(title: str, description: str) -> None:
+    """Kartın adı ve açıklaması."""
     st.markdown(
-        f'<div class="path-title">{title}{tag}</div>'
+        f'<div class="path-title">{title}</div>'
         f'<div class="path-desc">{description}</div>',
         unsafe_allow_html=True,
     )
@@ -1064,7 +1085,7 @@ def _scan_status(choice: EngineChoice) -> None:
 
 def _translate(book: Path, name: str | None, engine: str,
                measured: SourceLanguage | None = None,
-               chosen: str | None = None) -> None:
+               chosen: str | None = None, mode: str | None = None) -> None:
     """"Çevir": son kontrol (modeli yüklemez, en çok birkaç saniye), sonra iş.
 
     Kaynak dil belirsizken seçim yapılmadıysa iş başlamaz (KARARLAR 19;
@@ -1088,8 +1109,11 @@ def _translate(book: Path, name: str | None, engine: str,
         return
     # Olumlu kontrolün uyarısı (WarnedEngineCheck; ör. sunucu modelinin kaba
     # bellek tahmini, MT-12): iş yuvasında durur, koşu boyunca görünür.
-    _start("translate",
-           translate_command(book, name, engine=engine, source_lang=source_lang),
+    # B3: kip (kaldığı yerden devam / baştan / yalnız sözlük) komuta bayrak
+    # olarak geçer; yalnız sözlük ayrı iş türüdür (ilerleme ve sonuç metni).
+    _start("glossary" if mode == MODE_GLOSSARY else "translate",
+           translate_command(book, name, engine=engine, source_lang=source_lang,
+                             mode=mode),
            book, name, engine=engine, source_lang=source_lang,
            warning=getattr(check, "warning", "") or None)
 
@@ -1099,7 +1123,7 @@ def _install_hint(engine: str, hint: str) -> str:
 
     Yerleşik model eksikken keşif ``mlx_lm.convert`` komutunu önerir; paketli
     kurulumda model "Bileşenler" ekranından indirilir. Kullanıcının kendi
-    kaydettiği modelin ipucu değişmez (Bileşenler yalnız HY-MT'yi kurar).
+    kaydettiği modelin ipucu değişmez (Bileşenler yalnız Hy-MT2'yi kurar).
     """
     if hint and engine == DEFAULT_ENGINE and paketli_kip():
         return branding.MODEL_INSTALL_HINT_PACKAGED
@@ -1195,10 +1219,10 @@ def _thinking_captions(model) -> None:
 def _model_card(book: Path, name: str | None, busy: bool, conflict: bool,
                 choice: EngineChoice) -> None:
     with st.container(border=True):
-        # Beta (KARARLAR 23): kartın adı değişmez; etiket ve kısa not ayrı.
-        _path_header(branding.MODEL_TITLE, branding.MODEL_DESCRIPTION,
-                     badge=branding.MODEL_BETA_LABEL)
-        st.caption(branding.MODEL_BETA_NOTE)
+        # Kartın altındaki dürüst not (kalite modele bağlı, gözden geçirilmemiş
+        # makine çevirisi, en iyi sonuç TeX yolunda); donanım kapısı kapalıyken de.
+        _path_header(branding.MODEL_TITLE, branding.MODEL_DESCRIPTION)
+        st.caption(branding.MODEL_NOTE)
         gate = hardware_gate()
         if not gate.allowed:
             _model_card_closed(gate.reason)
@@ -1231,11 +1255,18 @@ def _model_card(book: Path, name: str | None, busy: bool, conflict: bool,
         measured, chosen = _source_language(book, busy)
         language_missing = measured.needs_choice and not chosen
         forced = forced_source_lang(measured, chosen)
-        if st.button("Çevir", key="model_translate", type="primary",
-                     disabled=(busy or not ready or conflict or locked
-                               or language_missing),
-                     width="stretch"):
+        blocked = busy or not ready or conflict or locked or language_missing
+        # B3: kesilmiş / iptal edilmiş iş varsa "Çevir"in yerine iki seçenek;
+        # hangisinin mümkün olduğu gerçek dosya durumundan (koşu kaydı).
+        # TeX yoluyla çevrilmiş (kilitli) kitapta yerel model işi sürdürülmez.
+        resume = (resume_state(book, name, choice.engine)
+                  if not conflict and not locked else None)
+        if resume is not None and resume.interrupted:
+            _resume_buttons(book, name, choice, resume, blocked, measured, chosen)
+        elif st.button(branding.TRANSLATE_BUTTON, key="model_translate",
+                       type="primary", disabled=blocked, width="stretch"):
             _translate(book, name, choice.engine, measured, chosen)
+        _glossary_button(book, name, choice, blocked, measured, chosen)
         if not ready:
             st.caption(reason)
         elif locked:
@@ -1248,6 +1279,41 @@ def _model_card(book: Path, name: str | None, busy: bool, conflict: bool,
             note = memory_batch_note(choice.engine, choice.report)
             if note:
                 st.caption(note)
+
+
+def _resume_buttons(book: Path, name: str | None, choice: EngineChoice, resume,
+                    blocked: bool, measured: SourceLanguage, chosen: str | None) -> None:
+    """Yarım kalan iş: "Kaldığı yerden devam" (--resume) ve "Baştan çevir"
+    (--bastan). Devam yalnız aynı modelle (B3, Ek 1); başka model seçiliyse
+    düğme kapalı ve nedeni yazılı."""
+    previous = engine_label(resume.engine, choice.report) if resume.engine else "?"
+    stamp = format_stamp(resume.updated)
+    note = (branding.INTERRUPTED_QUALITY_NOTE if resume.phase == "5.5"
+            else branding.INTERRUPTED_TRANSLATION_NOTE)
+    st.caption(note.format(detail=", ".join(part for part in (previous, stamp) if part)))
+    if st.button(branding.RESUME_BUTTON, key="model_resume", type="primary",
+                 help=branding.RESUME_HELP,
+                 disabled=blocked or not resume.can_resume, width="stretch"):
+        _translate(book, name, choice.engine, measured, chosen, mode=MODE_RESUME)
+    if not resume.same_engine:
+        st.caption(branding.RESUME_OTHER_MODEL_NOTE.format(
+            previous=previous, selected=engine_label(choice.engine, choice.report)))
+    if st.button(branding.RESTART_BUTTON, key="model_restart", help=branding.RESTART_HELP,
+                 disabled=blocked, width="stretch"):
+        _translate(book, name, choice.engine, measured, chosen, mode=MODE_RESTART)
+
+
+def _glossary_button(book: Path, name: str | None, choice: EngineChoice, blocked: bool,
+                     measured: SourceLanguage, chosen: str | None) -> None:
+    """"Sözlüğü hazırla" (--sozluk-hazirla) ve sözlüğün gerçek durumu."""
+    if st.button(branding.GLOSSARY_BUTTON, key="model_glossary", help=branding.GLOSSARY_HELP,
+                 disabled=blocked, width="stretch"):
+        _translate(book, name, choice.engine, measured, chosen, mode=MODE_GLOSSARY)
+    path = glossary_path(book, name)
+    if path.is_file():
+        count = len(_book_glossary_rows(str(path), path.stat().st_mtime_ns))
+        st.caption(branding.GLOSSARY_READY_NOTE.format(
+            count=count, tab=branding.quoted(branding.TERMS_TAB)))
 
 
 def _extract_confirmation(book: Path, name: str | None, files: TexFiles) -> None:
@@ -1359,7 +1425,7 @@ def _progress() -> None:
             run.cancel()
             st.rerun()
         job = _job()
-        if run.kind == "translate" and job.get("run_engine"):
+        if run.kind in MODEL_JOB_KINDS and job.get("run_engine"):
             st.caption(MODEL_RUN_CAPTION.format(
                 label=engine_label(job["run_engine"], job.get("discovery"))))
         _run_warning(run)
@@ -1560,6 +1626,22 @@ def _truncated_warning(details: dict) -> None:
     st.caption(str(Path(details["output_dir"]) / TRUNCATION_REPORT_NAME))
 
 
+def _kept_source_warning(details: dict) -> None:
+    """Modelin çeviremeyip özgün dilde bıraktığı parçalar.
+
+    Sayı translate_book'un bu koşuda yazdığı kayıttan (runner.model_outputs);
+    kayıt yoksa ya da kalan parça yoksa hiçbir şey yazılmaz."""
+    count = details.get("ozgun_kalan")
+    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+        return
+    partial = details.get("ozgun_kalan_kismi")
+    if isinstance(partial, int) and not isinstance(partial, bool) and 0 < partial <= count:
+        st.warning(branding.KEPT_SOURCE_PARTIAL_MESSAGE.format(count=count, partial=partial))
+    else:
+        st.warning(branding.KEPT_SOURCE_MESSAGE.format(count=count))
+    st.caption(str(Path(details["output_dir"]) / OZGUN_KALAN_RAPORU_ADI))
+
+
 def _usage_failure(run: Run, message: str) -> None:
     """CLI komut satırını reddetti (F5-06): derleme hatası denmez."""
     st.error(_failure_text(USAGE_ERROR_MESSAGE, None, run.returncode))
@@ -1624,6 +1706,25 @@ def _extract_result(run: Run, result: dict, name: str | None) -> None:
                            key="export_download")
 
 
+def _glossary_result(run: Run) -> None:
+    """"Sözlüğü hazırla"nın sonucu: gerçek dosyadan terim sayısı."""
+    job = _job()
+    if run.returncode == EXIT_MODEL_UNAVAILABLE:
+        _model_unavailable_failure(run)
+        return
+    if run.returncode:
+        _failure(run, branding.GLOSSARY_FAILED_MESSAGE, None,
+                 {"output_dir": str(tex_files(job["run_book"], job["run_name"]).output_dir)})
+        return
+    path = glossary_path(job["run_book"], job["run_name"])
+    if path.is_file():
+        count = len(_book_glossary_rows(str(path), path.stat().st_mtime_ns))
+        st.success(branding.GLOSSARY_DONE_MESSAGE.format(
+            count=count, tab=branding.quoted(branding.TERMS_TAB)))
+    else:
+        st.info(branding.GLOSSARY_EMPTY_MESSAGE)
+
+
 def _result(name: str | None) -> None:
     job = _job()
     run: Run | None = job["run"]
@@ -1645,6 +1746,15 @@ def _result(name: str | None) -> None:
 
     if run.kind == "extract":
         _extract_result(run, result, name)
+        return
+
+    if run.kind == "glossary":
+        _glossary_result(run)
+        return
+
+    if run.kind == "translate" and run.returncode == EXIT_RESUME_ENGINE_MISMATCH:
+        st.error(branding.RESUME_ENGINE_MISMATCH_MESSAGE)
+        _output_tail(run)
         return
 
     if run.kind == "translate" and run.returncode == EXIT_SOURCE_UNSUPPORTED:
@@ -1710,6 +1820,7 @@ def _result(name: str | None) -> None:
     if run.kind == "translate" and details.get("output_dir"):
         _failed_pages_warning(failed_pages(Path(details["output_dir"]), result))
         _truncated_warning(details)
+        _kept_source_warning(details)
     _pdf_actions(pdf)
     _epub_actions(details, run.started_at)
     if run.returncode != 0:
@@ -1779,44 +1890,78 @@ def _translation_column(name: str | None, choice: EngineChoice) -> None:
 # ---------------------------------------------------------------------------
 
 def _terms_tab(name: str | None = None) -> None:
-    from latex_pipeline.kitap_sozlugu import SOZLUK_DOSYA_ADI
+    """Seçili kitabın sözlüğü: ara, gözden geçir, düzenle ve kaydet (B3).
 
+    Düzenleme gerçek dosyaya atomik yazılır ve biçim doğrulanır
+    (ui/runner.save_glossary); kaydedilen sözlük çeviride üzerine yazılmadan
+    kullanılır. İş sürerken (sözlük kurulumu ya da çeviri dosyayı okur/yazar)
+    ve aramada tablo yalnız gösterilir.
+    """
     book = _job().get("book")
     if book is None or not Path(book).exists():
         st.caption(TERMS_NO_BOOK)
         return
-    path = tex_files(Path(book), name).output_dir / SOZLUK_DOSYA_ADI
+    book = Path(book)
+    path = glossary_path(book, name)
     try:
-        rows = (_book_glossary_rows(str(path), path.stat().st_mtime_ns)
-                if path.is_file() else [])
+        mtime = path.stat().st_mtime_ns if path.is_file() else None
+        rows = _book_glossary_rows(str(path), mtime) if mtime is not None else []
     except OSError as exc:
         st.error(f"Sözlük açılamadı: {exc}")
         return
+    saved = st.session_state.pop(TERMS_EDITOR_KEY + "_saved", None)
+    if saved is not None:
+        st.success(branding.TERMS_SAVED_MESSAGE.format(count=saved))
     if not rows:
         st.caption(TERMS_NO_GLOSSARY)
         return
+    if glossary_state(book, name).baska_kaynak:
+        st.warning(branding.GLOSSARY_OTHER_SOURCE_WARNING)
     # Örnek sözlükte gerçekten olan bir terim (U14).
     example = glossary_example({k: {"en": k, "tr": v} for k, v in rows})
     placeholder = f"örn. {example}" if example else TERMS_PLACEHOLDER_FALLBACK
     query = st.text_input("Terim ara", placeholder=placeholder,
                           label_visibility="collapsed", key="term_query")
-    shown = _filter_terms(rows, query)
-    if shown:
-        # Tam genişlik yeni parametreyle (eski "container width" bayrağı
-        # Streamlit 1.55'te kullanımdan kalktı; her çizimde konsola uyarı yazıyordu).
-        st.dataframe([{"Kaynak terim": k, "Türkçe": v}
-                      for k, v in shown[:TERMS_MAX_ROWS]],
-                     hide_index=True, width="stretch")
-    else:
-        suggestion = _closest_term(rows, query)
-        if suggestion:
-            k, v, score = suggestion
-            st.info(f"Tam eşleşme yok. En yakın: {k} → {v} "
-                    f"(benzerlik {format_percent(score)})")
+    if query.strip() or _busy():
+        shown = _filter_terms(rows, query)
+        if shown:
+            # Tam genişlik yeni parametreyle (eski "container width" bayrağı
+            # Streamlit 1.55'te kullanımdan kalktı; her çizimde konsola uyarı yazıyordu).
+            st.dataframe([{branding.TERMS_COLUMN_SOURCE: k, branding.TERMS_COLUMN_TARGET: v}
+                          for k, v in shown[:TERMS_MAX_ROWS]],
+                         hide_index=True, width="stretch")
         else:
-            st.caption("Bulunamadı.")
-    st.caption(TERMS_NOTE.format(count=len(rows), shown=min(len(shown),
-                                                             TERMS_MAX_ROWS)))
+            suggestion = _closest_term(rows, query)
+            if suggestion:
+                k, v, score = suggestion
+                st.info(f"Tam eşleşme yok. En yakın: {k} → {v} "
+                        f"(benzerlik {format_percent(score)})")
+            else:
+                st.caption("Bulunamadı.")
+        st.caption(TERMS_NOTE.format(count=len(rows), shown=min(len(shown),
+                                                                 TERMS_MAX_ROWS)))
+        st.caption(branding.TERMS_EDIT_LOCKED if _busy() else branding.TERMS_FILTERED_NOTE)
+        return
+    # Bütün satırlar düzenleyicide (sınır yok: kaydedilen dosya gösterilenden
+    # oluşur, gösterilmeyen satır silinirdi).
+    st.caption(branding.TERMS_EDIT_HINT)
+    edited = st.data_editor(_book_glossary_table(str(path), mtime), num_rows="dynamic",
+                            hide_index=True, width="stretch",
+                            key=f"{TERMS_EDITOR_KEY}_{mtime}")
+    st.caption(TERMS_NOTE.format(count=len(rows), shown=len(rows)))
+    if st.button(branding.TERMS_SAVE_BUTTON, key="terms_save", width="stretch"):
+        table = list(edited or [])
+        errors = save_glossary(book, name, [
+            (row.get(branding.TERMS_COLUMN_SOURCE), row.get(branding.TERMS_COLUMN_TARGET),
+             row.get(branding.TERMS_COLUMN_NOTE)) for row in table])
+        if errors:
+            for error in errors:
+                st.error(error)
+        else:
+            new_mtime = path.stat().st_mtime_ns
+            st.session_state[TERMS_EDITOR_KEY + "_saved"] = len(
+                _book_glossary_rows(str(path), new_mtime))
+            st.rerun()
 
 
 # HTML'in ve markdown'ın özel saydığı karakterler sayısal varlık olarak

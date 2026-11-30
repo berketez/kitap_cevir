@@ -3,7 +3,7 @@
 
 Tek komut (proje kökünden; sürüm makinesi, Xcode Komut Satırı Araçları gerekli)::
 
-    ./venv/bin/python packaging/surum/surum_cikar.py --surum 1.0.0 \\
+    ./venv/bin/python packaging/surum/surum_cikar.py --surum 1.1.1 \\
         --kaynak <commit|etiket|HEAD|calisma-agaci> --lisans-kabul pdf
 
 Adımlar:
@@ -13,14 +13,14 @@ Adımlar:
    ile dışarıda kalır; arşiv bir bekçiyle yeniden denetlenir.
 2. Ölçüm (her sayı sürümde ölçülür): kilitlerdeki her paket için PyPI'daki tekerlek
    (kilit SHA-256'sıyla çapraz denetim), python-build-standalone, uv, tectonic,
-   Surya/Marker modelleri (indirilip SHA-256 hesaplanır), HY-MT (HF ağacı; ağırlık
-   İNDİRİLMEZ), MacTeX (boyut + SHA-256 + yansıdaki .sha512 doğrulaması), GGUF tekerleği
+   Surya/Marker modelleri (indirilip SHA-256 hesaplanır), Hy-MT2 çeviri modeli (HF
+   ağacı; ağırlık İNDİRİLMEZ), MacTeX (boyut + SHA-256 + yansıdaki .sha512 doğrulaması), GGUF tekerleği
    (sürüm makinesinde derlenir ve denetlenir).
 3. Ölçüm koşusu: sahte köke (sahte HOME) temiz kurulum, bileşen başına ``du`` farkı
    (C.1-3 sırası) ve tectonic ısıtmasının indirdiği dosya sayısı. Kurulum yöneticinin
    kendi ``Kurulum`` sınıfıyla, DMG'deki taşınabilir Python'la koşar.
 4. ``manifest.json`` şemaya (stdlib doğrulayıcı + varsa jsonschema) karşı doğrulanır.
-5. Uygulama arşivi (``LICENSES/``: GPL, KAYNAK_KODU.txt, resmî Datalab/Tencent metinleri,
+5. Uygulama arşivi (``LICENSES/``: GPL, KAYNAK_KODU.txt, resmî Datalab metni,
    gömülü Python'un ve uv/tectonic/GGUF'un kendi lisans dosyaları; 00_OKU.txt), ``derle.sh``
    ile ad-hoc mühürlü ``Kitapçevir.app``, ``hdiutil`` ile ULFO DMG (+ ilk açılış yönergesi),
    ``SHA256SUMS`` ve ``surum_raporu.json``.
@@ -253,7 +253,7 @@ def branding_oku(kaynak_dizini: Path) -> Dict[str, str]:
         "from yonetici import donanim\n"
         "donanim.core_hardware(k)\n"
         "import ui.branding as b\n"
-        "print(json.dumps({'MODEL_TITLE': b.MODEL_TITLE, 'MODEL_BETA_LABEL': b.MODEL_BETA_LABEL,"
+        "print(json.dumps({'MODEL_TITLE': b.MODEL_TITLE,"
         " 'model_tirnakli': b.quoted(b.MODEL_TITLE), 'APP_NAME': b.APP_NAME},"
         " ensure_ascii=False))\n")
     # -B: alt süreç temiz kaynağa __pycache__ yazmasın (K9 E1).
@@ -544,7 +544,8 @@ def manifest_kur(*, surum: str, kaynak: Mapping[str, Any], sabitler: Mapping[str
                  tekerlekler: Mapping[str, List[Dict[str, Any]]], datalab: Mapping[str, Any],
                  hymt: Mapping[str, Any], disk: Mapping[str, int], sayac: Optional[int],
                  olcum_notu: str, kilit_surumleri: Mapping[str, str],
-                 bagimli: Mapping[str, List[str]]) -> Dict[str, Any]:
+                 bagimli: Mapping[str, List[str]],
+                 nicemli: Sequence[Mapping[str, Any]] = ()) -> Dict[str, Any]:
     mf = m["manifest"]
 
     def boyut(kimlik: str, ogeler, *, not_=None, disk_bayt=None):
@@ -564,8 +565,13 @@ def manifest_kur(*, surum: str, kaynak: Mapping[str, Any], sabitler: Mapping[str
                   "sha256": mactex["sha256"], "hedef": "indirilen/MacTeX.pkg", "tur": "pkg"}
     pdf_ogeleri = list(datalab["ogeler"]) + tekerlekler["pdf"]
     ad = SA.BILESEN_METINLERI
-    hymt_aciklama = (f"Önerilen yerel çeviri modeli; {marka['model_tirnakli']} "
-                     f"({marka['MODEL_BETA_LABEL'].lower()}) için")
+    hymt_aciklama = f"Önerilen yerel çeviri modeli; {marka['model_tirnakli']} için"
+    # A1 (17 Ekim 2026): Hy-MT2 7B, Apache-2.0. Lisans onayı ve lisans_yaz adımı YOK
+    # (Tencent HY Community License kapısı HY-MT 1.5'e aitti); lisans metni deponun
+    # LICENSE.txt'si, model dosyalarıyla klasörüne iner. Kimlik SA.HYMT_BILESEN
+    # ("hymt2"): eski "hymt" (HY-MT 1.5) kurulumları kendi kayıtlarıyla kalır.
+    hymt_lisans = {"spdx": SA.HYMT_LISANS_SPDX, "onay_gerekli": False,
+                   "dagitim": "indirilir", "metin_url": hymt["lisans_gorunen"]}
     marker_surum = kilit_surumleri["marker-pdf"]
     bilesenler = [
         bilesen("cekirdek", ad=ad["cekirdek"][0], aciklama=ad["cekirdek"][1], zorunluluk="zorunlu",
@@ -629,18 +635,14 @@ def manifest_kur(*, surum: str, kaynak: Mapping[str, Any], sabitler: Mapping[str
                 adimlar=[{"tur": "tex_algila_sina"}], dogrulama={"tur": "tex_derle"},
                 boyut={"indirme_bayt": {"hepsi": 0}, "disk_bayt": {"hepsi": 0},
                        "olcum_notu": "Öğe yok: bu Mac'te kurulu TeX kullanılır."}),
-        bilesen("hymt", ad=ad["hymt"][0], aciklama=hymt_aciklama, zorunluluk="istege_bagli",
-                surum=SA.HYMT_COMMIT[:7], bagimliliklar=["mlx"],
+        bilesen(SA.HYMT_BILESEN, ad=ad[SA.HYMT_BILESEN][0], aciklama=hymt_aciklama,
+                zorunluluk="istege_bagli", surum=SA.HYMT_COMMIT[:7], bagimliliklar=["mlx"],
                 donanim_kosulu=[{"tur": "model_sigar", "agirlik_bayt": hymt["agirlik_bayt"],
                                  "config": hymt["config"], "kv": hymt["kv"]},
                                 {"tur": "yerel_model_genel_kapi"}],
-                lisans={"spdx": SA.HYMT_LISANS_SPDX, "onay_gerekli": True,
-                        "metin_dosyasi": SA.TENCENT_LISANS_GORELI,
-                        "metin_sha256": hymt["lisans_sha256"], "metin_url": hymt["lisans_gorunen"],
-                        "dagitim": "indirilir"},
+                lisans=hymt_lisans,
                 ogeler=hymt["ogeler"],
-                adimlar=[{"tur": "lisans_yaz", "oge": "hymt-lisans", "dizin": SA.HYMT_KLASORU,
-                          "lisans_klasoru": SA.TENCENT_LISANS_KLASORU}],
+                adimlar=[],
                 dogrulama={"tur": "dosyalar_sha"}, kaldirilabilir=True,
                 boyut={"indirme_bayt": {"hepsi": hymt["toplam_bayt"]},
                        "disk_bayt": {"hepsi": hymt["toplam_bayt"]},
@@ -657,6 +659,10 @@ def manifest_kur(*, surum: str, kaynak: Mapping[str, Any], sabitler: Mapping[str
                 dogrulama={"tur": "python_ice_aktar", "moduller": SA.DOGRULAMA_MODULLERI["gguf"]},
                 kaldirilabilir=True, boyut=boyut("gguf", tekerlekler["gguf"])),
     ]
+    # B5: nicemli Hy-MT2 (yalnız SA.HYMT_NICEMLI_ACIK ile; bf16 bileşeninin ardına)
+    if nicemli:
+        sira = next(i for i, b in enumerate(bilesenler) if b["kimlik"] == SA.HYMT_BILESEN) + 1
+        bilesenler[sira:sira] = [dict(b) for b in nicemli]
     return {
         "sema_surumu": m["ayarlar"].MANIFEST_SEMA_SURUMU,
         "uygulama": {
@@ -831,10 +837,18 @@ def ucuncu_taraf_lisanslari(on: Any, *, pbs: Any, pbs_full: Any, gguf_sdist: Pat
 
 def lisanslari_hazirla(hedef: Path, *, on: Any, kaynak: Mapping[str, Any],
                        m: Mapping[str, Any], datalab_lisans: ob.Kayit,
-                       tencent_lisans: ob.Kayit, kilit_surumleri: Mapping[str, str],
+                       kilit_surumleri: Mapping[str, str],
                        surum: str, manifest_veri: Optional[Mapping[str, Any]],
-                       ucuncu_taraf: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
-    """``LICENSES/`` (lisans raporu §8.3 "DMG" satırları; K9 E2 üçüncü taraf dosyaları)."""
+                       ucuncu_taraf: Mapping[str, Mapping[str, Any]],
+                       tencent_lisans: Optional[ob.Kayit] = None) -> Dict[str, Any]:
+    """``LICENSES/`` (lisans raporu §8.3 "DMG" satırları; K9 E2 üçüncü taraf dosyaları).
+
+    ``tencent_lisans`` YOK SAYILIR (A1, 17 Ekim 2026): önerilen model Hy-MT2
+    Apache-2.0'dır, Tencent HY Community License metni artık arşive girmez.
+    Parametre eski çağıranlar (packaging/surum/test_surum.py) kırılmasın diye
+    durur; öneri: A1/oneri.patch.
+    """
+    del tencent_lisans
     if hedef.exists():
         shutil.rmtree(hedef)
     hedef.mkdir(parents=True)
@@ -846,9 +860,6 @@ def lisanslari_hazirla(hedef: Path, *, on: Any, kaynak: Mapping[str, Any],
         shutil.copyfile(k.yol, hedef / f"{kimlik}.txt")
     (hedef / "datalab").mkdir()
     shutil.copyfile(datalab_lisans.yol, hedef / "datalab" / SA.MARKER_LISANS_DOSYASI)
-    (hedef / SA.TENCENT_LISANS_KLASORU).mkdir()
-    shutil.copyfile(tencent_lisans.yol,
-                    hedef / SA.TENCENT_LISANS_KLASORU / SA.TENCENT_LISANS_DOSYASI)
     for grup, bilgi in ucuncu_taraf.items():
         (hedef / grup).mkdir(exist_ok=True)
         for ad, icerik in bilgi["dosyalar"].items():
@@ -917,10 +928,8 @@ def oku_beni(veri: Mapping[str, Any], surum: str,
           f"- Standart metinler (SPDX {SA.SPDX_ETIKETI}): "
           + ", ".join(f"{k}.txt" for k in SA.SPDX_METINLERI),
           f"- Datalab model lisansı (resmî metin): datalab/{SA.MARKER_LISANS_DOSYASI}",
-          f"- Tencent HY Community License (resmî metin): {SA.TENCENT_LISANS_KLASORU}/"
-          f"{SA.TENCENT_LISANS_DOSYASI}. HY-MT kurulursa lisansın kopyası ve NOTICE dosyası "
-          f"modelin yanına ({SA.HYMT_KLASORU}/) ve kurulum kökündeki LICENSES/"
-          f"{SA.TENCENT_LISANS_KLASORU}/ klasörüne de yazılır.",
+          f"- Hy-MT2 7B çeviri modeli ({SA.HYMT_LISANS_SPDX}): lisans metni modelle birlikte "
+          f"Hugging Face'ten iner ({SA.HYMT_KLASORU}/{SA.HYMT_LISANS_DOSYASI}).",
           "- Kurulan Python paketlerinin kendi lisans dosyaları kurulum kökündeki venv'de, her "
           "paketin *.dist-info klasöründedir (venv/lib/python"
           f"{'.'.join(SA.PBS_PYTHON.split('.')[:2])}/site-packages/).", ""]
@@ -1235,13 +1244,22 @@ def _main(args, cikti: Path, is_dizini: Path, rapor: Dict[str, Any]) -> int:
         raise SurumHatasi(f"Datalab MODEL_LICENSE değişmiş ({datalab_lisans.sha256} ≠ "
                           f"{SA.DATALAB_LISANS_SHA256}): yeni resmî metni oku, PDF_LISANS_SPDX'i ve "
                           "lisans.py'deki giriş cümlesini denetle, DATALAB_LISANS_SHA256'yı güncelle")
-    # HY-MT (HF ağacı)
-    gunluk("HY-MT: Hugging Face ağacı (ağırlıklar indirilmez)")
+    # Çeviri modeli Hy-MT2 (HF ağacı). Apache-2.0: onay ekranı olmadığı için lisans
+    # metni gözden geçirme kapısı (SHA sabiti) yok; revizyon sabit olduğundan metin de
+    # sabittir (HYMT_COMMIT).
+    gunluk("Hy-MT2: Hugging Face ağacı (ağırlıklar indirilmez)")
     hymt = _hymt(on, m)
-    if hymt["lisans_sha256"] != SA.TENCENT_LISANS_SHA256:
-        raise SurumHatasi(f"Tencent lisans metni değişmiş ({hymt['lisans_sha256']} ≠ "
-                          f"{SA.TENCENT_LISANS_SHA256}): yeni resmî metni oku, HYMT_LISANS_SPDX'i ve "
-                          "lisans.py'deki giriş cümlesini denetle, TENCENT_LISANS_SHA256'yı güncelle")
+    # B5: nicemli Hy-MT2 seçeneği (KARAR BEKLİYOR; bayrak kapalıyken bileşen yok).
+    # Ayak izi uygulamanın kendi core.hardware'ından (yöneticinin core kabuğuyla).
+    nicemli: List[Dict[str, Any]] = []
+    if SA.HYMT_NICEMLI_ACIK:
+        gunluk("Nicemli Hy-MT2: ayak izi config.json'dan (core.hardware)")
+        hw_mod = importlib.import_module("yonetici.donanim").core_hardware(
+            Path(kaynak["dizin"]))
+        nicemli = nicemli_bilesenler(
+            hymt, hw_mod=hw_mod,
+            aciklama=(f"16–24 GB Mac için; {marka['model_tirnakli']} yolunun modeli, "
+                      "kurulumda bu Mac'te nicemlenir"))
     # MacTeX
     gunluk("MacTeX: boyut + SHA-256 (önbellekte yoksa 6,9 GB iner) + .sha512 doğrulaması")
     mactex = mactex_isi.bekle()
@@ -1264,7 +1282,7 @@ def _main(args, cikti: Path, is_dizini: Path, rapor: Dict[str, Any]) -> int:
                  tekerlekler=tekerlekler, datalab={"ogeler": datalab_ogeleri,
                                                    "lisans_sha256": datalab_lisans.sha256},
                  hymt=hymt, olcum_notu=olcum_notu, kilit_surumleri=kilit_surumleri,
-                 bagimli=bagimli)
+                 bagimli=bagimli, nicemli=nicemli)
     esleme = {k: str(v.yol) for k, v in teker_kayit.items()}
     esleme.update({k: str(v.yol) for k, v in datalab_kayit.items()})
     esleme[f"uv-{SA.UV_SURUMU}"] = str(uv.yol)
@@ -1276,12 +1294,11 @@ def _main(args, cikti: Path, is_dizini: Path, rapor: Dict[str, Any]) -> int:
         sort_keys=True).encode()).hexdigest()
 
     lisanslar = is_dizini / "LICENSES"
-    tencent_kayit = hymt["lisans_kaydi"]
 
     def _uygulama_hazirla(manifest_veri: Mapping[str, Any]) -> None:
         """Temiz kaynağa LICENSES/ ve packaging/manifest.json yazılır (arşivin içeriği)."""
         lisanslari_hazirla(lisanslar, on=on, kaynak=kaynak, m=m,
-                           datalab_lisans=datalab_lisans, tencent_lisans=tencent_kayit,
+                           datalab_lisans=datalab_lisans,
                            kilit_surumleri=kilit_surumleri, surum=surum,
                            manifest_veri=manifest_veri, ucuncu_taraf=ucuncu_taraf)
         hedef_lis = kaynak_dizini / SA.LISANS_KLASORU
@@ -1359,7 +1376,7 @@ def _main(args, cikti: Path, is_dizini: Path, rapor: Dict[str, Any]) -> int:
     (cikti / "surum_raporu.json").write_text(json.dumps(rapor, ensure_ascii=False, indent=1,
                                                         default=str), encoding="utf-8")
     notlar = cikti / f"notlar-{surum}.md"
-    notlar.write_text(notlar_metni(surum, rapor, m, son), encoding="utf-8")
+    notlar.write_text(notlar_metni(surum, rapor, m, son, marka), encoding="utf-8")
     gunluk("yayın komutu (Berke çalıştırır; depo ayarlar.DEPO):\n  gh release create "
            f"v{surum} {Path(rapor['dmg']['dmg']).name} {gguf_kopya.name} {SA.OZET_DOSYASI} "
            f"--repo {m['ayarlar'].DEPO} --title \"Kitapçevir {surum}\" --notes-file {notlar}")
@@ -1367,8 +1384,10 @@ def _main(args, cikti: Path, is_dizini: Path, rapor: Dict[str, Any]) -> int:
 
 
 def notlar_metni(surum: str, rapor: Mapping[str, Any], m: Mapping[str, Any],
-                 veri: Mapping[str, Any]) -> str:
-    """Sürüm notu taslağı: yalnız bu sürümde ölçülen sayılar (gh release --notes-file)."""
+                 veri: Mapping[str, Any], marka: Mapping[str, str]) -> str:
+    """Sürüm notu taslağı: yalnız bu sürümde ölçülen sayılar (gh release --notes-file).
+
+    Ekrandaki adlar *marka*dan (``branding_oku``; tek kaynak ``ui/branding.py``)."""
     mf = m["manifest"]
     bicim = m["bicim"].format_size     # uygulamanın biçimi (ui/bicim.py; ondalık virgül, GB = 10⁹)
     zorunlu = [b for b in veri["bilesenler"]
@@ -1386,7 +1405,8 @@ def notlar_metni(surum: str, rapor: Mapping[str, Any], m: Mapping[str, Any],
     disk = sum(b["boyut"]["disk_bayt"]["hepsi"] for b in zorunlu)
     satirlar += [f"  - diskte: {bicim(disk)} (ölçüm: {veri['olcum']['tarih']}, "
                  f"{veri['olcum']['makine']}, macOS {veri['olcum']['macos']})",
-                 "- \"Yerel model ile çevir\" beta; HY-MT 1.5 7B isteğe bağlı bileşendir.",
+                 f"- {marka['model_tirnakli']} için önerilen model Hy-MT2 7B (Apache-2.0) isteğe "
+                 "bağlı bileşendir.",
                  f"- GGUF tekerleği: {rapor['gguf_tekerlegi']['ad']} "
                  f"(SHA-256 `{rapor['gguf_tekerlegi']['sha256']}`)", ""]
     return "\n".join(satirlar)
@@ -1432,13 +1452,24 @@ def _datalab(on: ob.Onbellek, dl: Mapping[str, Any], m: Mapping[str, Any]
 
 
 def _hymt(on: ob.Onbellek, m: Mapping[str, Any]) -> Dict[str, Any]:
+    """Çeviri modeli (Hy-MT2) bileşeninin öğeleri: sabit revizyonun HF ağacından.
+
+    Çeviri için gereken dosyalar alınır; ``SA.HYMT_AGAC_DISLANANLAR`` önekleri
+    (eğitim yapılandırmaları, git üst verisi) manifeste girmez. LFS dosyalarının
+    boyutu ve SHA-256'sı ağaçtan, küçük dosyalarınki indirilerek ölçülür.
+    Lisans metni (Apache-2.0, ``SA.HYMT_LISANS_DOSYASI``) ağacın parçasıdır ve
+    modelin klasörüne iner; ayrı lisans öğesi ve lisans_yaz adımı yoktur (A1).
+    """
     agac = on.json_oku(f"{SA.HF_KOKU}/api/models/{SA.HYMT_DEPO}/tree/{SA.HYMT_COMMIT}"
                        "?recursive=true")
     ogeler: List[Dict[str, Any]] = []
     config: Dict[str, Any] = {}
     agirlik = 0
+    lisans_var = False
     for d in sorted((d for d in agac if d.get("type") == "file"), key=lambda d: d["path"]):
         yol = d["path"]
+        if yol.startswith(SA.HYMT_AGAC_DISLANANLAR):
+            continue
         url = f"{SA.HF_KOKU}/{SA.HYMT_DEPO}/resolve/{SA.HYMT_COMMIT}/{yol}"
         lfs = d.get("lfs") or {}
         if lfs.get("oid"):
@@ -1446,23 +1477,22 @@ def _hymt(on: ob.Onbellek, m: Mapping[str, Any]) -> Dict[str, Any]:
         else:
             k = on.dosya(url, ad=Path(yol).name, basla_denetle=False)
             if k.bayt != int(d["size"]):
-                raise SurumHatasi(f"HY-MT {yol}: ağaçtaki boyut {d['size']}, inen {k.bayt}")
+                raise SurumHatasi(f"Hy-MT2 {yol}: ağaçtaki boyut {d['size']}, inen {k.bayt}")
             bayt, sha = k.bayt, k.sha256
             if yol == "config.json":
                 config = json.loads(k.yol.read_text(encoding="utf-8"))
         if yol.endswith(".safetensors"):
             agirlik += bayt
-        ogeler.append({"kimlik": guvenli_kimlik("hymt", yol), "url": url, "bayt": bayt,
-                       "sha256": sha, "hedef": f"{SA.HYMT_KLASORU}/{yol}", "tur": "dosya",
-                       "yeniden_kullan": list(SA.HYMT_YENIDEN_KULLAN)})
+        if yol == SA.HYMT_LISANS_DOSYASI:
+            lisans_var = True
+        ogeler.append({"kimlik": guvenli_kimlik(SA.HYMT_BILESEN, yol), "url": url,
+                       "bayt": bayt, "sha256": sha, "hedef": f"{SA.HYMT_KLASORU}/{yol}",
+                       "tur": "dosya", "yeniden_kullan": list(SA.HYMT_YENIDEN_KULLAN)})
     if not config:
-        raise SurumHatasi("HY-MT config.json okunamadı")
-    lisans_url = (f"{SA.HF_KOKU}/{SA.TENCENT_LISANS_DEPO}/resolve/{SA.TENCENT_LISANS_COMMIT}/"
-                  f"{SA.TENCENT_LISANS_DOSYASI}")
-    lisans = on.dosya(lisans_url, ad=SA.TENCENT_LISANS_DOSYASI, basla_denetle=False)
-    ogeler.append({"kimlik": "hymt-lisans", "url": lisans_url, "bayt": lisans.bayt,
-                   "sha256": lisans.sha256, "hedef": f"indirilen/hymt/{SA.TENCENT_LISANS_DOSYASI}",
-                   "tur": "dosya"})
+        raise SurumHatasi("Hy-MT2 config.json okunamadı")
+    if not lisans_var:
+        raise SurumHatasi(f"Hy-MT2 ağacında {SA.HYMT_LISANS_DOSYASI} yok (lisans metni "
+                          "modelle birlikte inmeli)")
     katman = int(config["num_hidden_layers"])
     kv_basligi = int(config.get("num_key_value_heads") or config["num_attention_heads"])
     head_dim = int(config.get("head_dim") or int(config["hidden_size"]) //
@@ -1471,9 +1501,59 @@ def _hymt(on: ob.Onbellek, m: Mapping[str, Any]) -> Dict[str, Any]:
             "toplam_bayt": sum(o["bayt"] for o in ogeler),
             "kv": {"katman": katman, "kv_basligi": kv_basligi, "head_dim": head_dim,
                    "oge_bayt": SA.HYMT_KV_OGE_BAYT},
-            "lisans_sha256": lisans.sha256, "lisans_kaydi": lisans,
-            "lisans_gorunen": (f"{SA.HF_KOKU}/{SA.TENCENT_LISANS_DEPO}/blob/"
-                               f"{SA.TENCENT_LISANS_COMMIT}/{SA.TENCENT_LISANS_DOSYASI}")}
+            "lisans_gorunen": (f"{SA.HF_KOKU}/{SA.HYMT_DEPO}/blob/"
+                               f"{SA.HYMT_COMMIT}/{SA.HYMT_LISANS_DOSYASI}")}
+
+
+def nicemli_bilesenler(hymt: Mapping[str, Any], *, hw_mod: Any,
+                       aciklama: str) -> List[Dict[str, Any]]:
+    """Nicemli Hy-MT2 bileşenleri (B5, 11 Kasım 2026; ``SA.HYMT_NICEMLI_SECENEKLER``).
+
+    Öğeler bf16 bileşeninin öğeleridir, hedefleri ``indirilen/`` altında
+    (geçici; ``mlx_nicemle`` adımı tüketir), yeniden kullanım adaylarına kurulu
+    bf16 klasörü eklenir. Donanım koşulunun ağırlığı ayak izidir: uygulamanın
+    kendi ``core.hardware.mlx_quantized_weights_bytes``'ı (``hw_mod``; formül
+    kopyalanmaz). Disk: nicemli klasör (ayak izi; ölçülmedi) + geçici kaynak.
+    Bayrak (``SA.HYMT_NICEMLI_ACIK``) kapalıyken çağrılmaz.
+    """
+    sonuc: List[Dict[str, Any]] = []
+    for secenek in SA.HYMT_NICEMLI_SECENEKLER:
+        agirlik = hw_mod.mlx_quantized_weights_bytes(hymt["config"], secenek["bit"],
+                                                     secenek["grup"])
+        if not agirlik:
+            raise SurumHatasi(f"{secenek['kimlik']}: nicemli ayak izi hesaplanamadı "
+                              "(config.json yoğun model alanlarını taşımıyor)")
+        ogeler = []
+        for oge in hymt["ogeler"]:
+            goreli = str(oge["hedef"])[len(SA.HYMT_KLASORU) + 1:]
+            ogeler.append(dict(oge, kimlik=guvenli_kimlik(secenek["kimlik"], goreli),
+                               hedef=f"{secenek['kaynak']}/{goreli}",
+                               yeniden_kullan=list(oge.get("yeniden_kullan") or [])
+                               + [SA.HYMT_KURULU_KLASORU_YENIDEN]))
+        sonuc.append(bilesen(
+            secenek["kimlik"], ad=secenek["ad"], aciklama=aciklama,
+            zorunluluk="istege_bagli", surum=SA.HYMT_COMMIT[:7], bagimliliklar=["mlx"],
+            donanim_kosulu=[{"tur": "model_sigar", "agirlik_bayt": int(agirlik),
+                             "config": hymt["config"], "kv": hymt["kv"]},
+                            {"tur": "yerel_model_genel_kapi"}],
+            lisans={"spdx": SA.HYMT_LISANS_SPDX, "onay_gerekli": False,
+                    "dagitim": "indirilir", "metin_url": hymt["lisans_gorunen"]},
+            ogeler=ogeler,
+            adimlar=[{"tur": "mlx_nicemle", "kaynak": secenek["kaynak"],
+                      "hedef": secenek["klasor"], "bit": secenek["bit"],
+                      "grup": secenek["grup"], "ogeler": [o["kimlik"] for o in ogeler],
+                      "lisans_dosyasi": SA.HYMT_LISANS_DOSYASI,
+                      "lisans_spdx": SA.HYMT_LISANS_SPDX,
+                      "depo": SA.HYMT_DEPO, "revizyon": SA.HYMT_COMMIT}],
+            # Sonuç adımın içinde denetlenir (config.json quantization); kalıcı öğe yok.
+            dogrulama={"tur": "dosyalar_sha"}, kaldirilabilir=True,
+            boyut={"indirme_bayt": {"hepsi": hymt["toplam_bayt"]},
+                   "disk_bayt": {"hepsi": int(agirlik)},
+                   "olcum_notu": (f"İndirme: {SA.HYMT_DEPO}@{SA.HYMT_COMMIT[:7]} bf16 ağacı "
+                                  "(kurulu bf16 varsa klonlanır). Disk: nicemli ağırlığın "
+                                  "config.json'dan hesaplanan ayak izi; ÖLÇÜLMEDİ. "
+                                  "Geçici kaynak nicemlemeden sonra silinir.")}))
+    return sonuc
 
 
 def mactex_ozetleri(on: ob.Onbellek) -> Dict[str, str]:

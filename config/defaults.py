@@ -57,6 +57,59 @@ CHECKPOINT_INTERVAL_SEGMENTS = 50    # Kaç segmentte bir checkpoint yazılır
 TRANSLATION_MAX_FAIL_RATIO = 0.5
 
 # ---------------------------------------------------------------------------
+# Kalite denetimi (QC) eşiği ve kayıpsızlık kapısı (B2, 2026-11-11)
+# ---------------------------------------------------------------------------
+# Çıkış 3 eşiği: son QC puanı bunun altındaysa koşu "kalite eşiğinin
+# altında" biter (translate_book.py çıkış kapısı; 2_derle.py aynı kodu
+# aktarır). Tek kaynak: latex_pipeline/config.py (PipelineConfig.min_qc_score)
+# ve latex_pipeline/autofix.py (DEFAULT_MIN_QC_SCORE) buradan alır. Değer
+# 17 Ekim 2026 kalibrasyonunda korundu (13 referans çeviri geçer, 7 bozuk
+# çıktı kalır).
+QC_MIN_SCORE = 90.0
+# Kayıpsızlık kapısı: QC gerçek içerik kaybı (ya da uydurulan içerik)
+# bulduysa puan, kitap ne kadar uzun olursa olsun, eşiğin en az bu kadar
+# altında kalır (kayıp tavanı = eşik - pay). Pay 1 puandır: rapor ve arayüz
+# puanı tam sayıya yuvarlayarak gösterir; "89 < 90" okura da kapının neden
+# geçmediğini söyler (latex_pipeline/qc_engine.py, "Kayıpsızlık kapısı").
+QC_LOSS_GATE_MARGIN = 1.0
+# Kayıp onarımı (latex_pipeline/kayip_onarim.py, "Yerel model ile çevir"
+# çeviri sonrası kalite döngüsü): kayıp bulunan paragrafın kaynağı modele
+# yeniden çevirtilir. Bütçe, tam kitapta onarımın birkaç dakikayı aşmaması
+# için konur:
+# * paragraf başına en çok KAYIP_ONARIM_DENEME deneme; denemeler girdiyi
+#   farklı böler (bütün paragraf, cümle cümle, iki cümlelik öbekler).
+#   Varsayılan çözümleme açgözlü olduğundan aynı girdinin tekrarı aynı
+#   çıktıyı verir; üçten fazla farklı bölme yok.
+# * tur başına en çok KAYIP_ONARIM_EN_COK_PARAGRAF paragraf (16 Kasım 2026
+#   tam kitap ölçümü: 107 sayfada 25 kayıp bulgusu, yanlış alarmlar
+#   ayıklanınca 10'dan az; 60 gerçek bir kitabın kaybını rahatça kapsar,
+#   bozuk bir çeviride onarımın saatlerce sürmesini önler).
+# * tur başına süre bütçesi: KAYIP_ONARIM_SURE_SN taban + uygun hedef
+#   (atlama nedeni olmayan, yeniden çevrilecek kayıplı paragraf) başına
+#   KAYIP_ONARIM_SURE_HEDEF_BASI_SN, en çok KAYIP_ONARIM_SURE_TAVAN_SN.
+#   Bütçe her model çağrısından önce denetlenir; dolunca yeni çağrı
+#   başlatılmaz (sürmekte olan tek çağrı çevirmenin kendi parça zaman
+#   aşımıyla sınırlıdır). Denemeler turlara dağıtılır (önce bütün hedeflere
+#   birinci bölme, sonra onarılamayanlara ikincisi …; tur içinde kısa kaynak
+#   önce): tek pahalı paragraf bütçeyi tüketip ötekileri denenmeden bırakmaz.
+#   17 Kasım 2026 ölçümü (107 sayfalık kitabın saklı çevirisi, 7B yerel
+#   model, onarımın tekli çağrısı): kısa cümle 1,5–7 sn; tek çağrıda
+#   onarılan paragraf 17,6 sn; 15 formüllü uzun paragrafın tek çağrısı,
+#   çevirmenin bekçi reddi, yeniden denemesi ve kurtarma zinciriyle
+#   26 + 25 + 55 = 106 sn; o paragrafın üç bölmesi toplam 271 sn (yine
+#   onarılamadı). Eski "tekli çağrı ~6 sn" varsayımı yalnız kısa cümlede
+#   tutuyor. Taban 300 sn böyle zor bir paragrafın üç bölmesini karşılar;
+#   hedef başı 60 sn tipik bir paragrafın üç tekli denemesini (3 × ~18 sn)
+#   karşılar. Tavan 900 sn on uygun hedefte dolar (16 Kasım ölçümünde gerçek
+#   kayıp 10'dan azdı); aynı kitabın tam çevirisi 5449 sn sürdü, onarım
+#   bunun altıda birini aşmaz.
+KAYIP_ONARIM_DENEME = 3
+KAYIP_ONARIM_EN_COK_PARAGRAF = 60
+KAYIP_ONARIM_SURE_SN = 300.0
+KAYIP_ONARIM_SURE_HEDEF_BASI_SN = 60.0
+KAYIP_ONARIM_SURE_TAVAN_SN = 900.0
+
+# ---------------------------------------------------------------------------
 # Yerel model sunucuları ve keşif (2026-09-25, "Yerel model ile çevir" dört
 # kaynak: MLX klasörü, Ollama, LM Studio / OpenAI uyumlu, GGUF)
 # ---------------------------------------------------------------------------

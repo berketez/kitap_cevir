@@ -6,7 +6,7 @@ varsayımın kaynağını anlatır. Sayıların tek kaynağı `config/defaults.p
 “Donanım kapısı” bölümüdür (`HW_*` sabitleri); kod `core/hardware.py`'dedir.
 
 **Saha dönütüyle yalnız sayı değişir:** varsayımlardan biri yanlış çıkarsa
-(ör. HY-MT yüklenerek ölçülen gerçek çalışma payı farklıysa) formüle ve koda
+(ör. Hy-MT2 yüklenerek ölçülen gerçek çalışma payı farklıysa) formüle ve koda
 dokunulmaz, `config/defaults.py`'deki ilgili sayı güncellenir ve bu belgedeki
 kaydı yenilenir.
 
@@ -21,8 +21,13 @@ kaydı yenilenir.
 - **Çip adı:** `sysctl -n machdep.cpu.brand_string` (yoksa MLX'in `device_name`'i).
 - **Model ağırlığı:** keşfin ölçtüğü gerçek bayt: MLX klasöründeki
   `*.safetensors` toplamı, GGUF dosyası (parçalıysa parçaların toplamı),
-  Ollama `/api/tags` `size`, LM Studio `size_bytes`. HY-MT1.5 7B (bf16) diskte
-  15 009 177 951 bayt.
+  Ollama `/api/tags` `size`, LM Studio `size_bytes`. Önerilen Hy-MT2 7B
+  (bf16, Hugging Face'teki özgün dosyalar) diskte 16 059 122 256 bayt; bunun
+  1 049 944 064 baytı bağlı gömmenin (`tie_word_embeddings`) mlx-lm'in
+  yüklemediği `lm_head.weight` kopyasıdır. Uygulama bu kopyayı düşer
+  (kapı ağırlığı 15 009 178 192 bayt); kurulum sihirbazı model inmeden önce
+  indirilecek dosyaların tamamını sayar, yani ~1,05 GB temkinli kalır. Eski
+  önerilen model HY-MT1.5 7B (bf16) diskte 15 009 177 951 bayttı.
 - **KV şekli:** modelin kendi üst verisinden: MLX `config.json`
   (`num_hidden_layers`, `num_key_value_heads`, `head_dim`), GGUF başlığı ve
   Ollama `/api/show` `model_info` (`<mimari>.block_count`,
@@ -57,7 +62,7 @@ Token sayısı mevcut sabitlerden türer (yeni sayı yoktur):
   oranıdır (128 KiB/token ÷ 4 077 480 215 bayt). Yüksek hassasiyetli modelde
   üst sınır yönünde yanılır.
 
-Tasarımdaki ilk hesap (HY-MT için 4248 token × 20 parça ≈ 10,4 GiB) kaba bir
+Tasarımdaki ilk hesap (HY-MT 1.5 için 4248 token × 20 parça ≈ 10,4 GiB) kaba bir
 üst sınır örneğiydi; formül token sayısını yukarıdaki sabitlerden türetir
 (3514 × 20 × 128 KiB ≈ 8,6 GiB). Gerçekte `LatexTranslator` en çok
 `PipelineConfig.mlx_batch_size` (8) parçayı aynı anda üretir; 20 ile hesap
@@ -74,15 +79,37 @@ sunucunun şu an yüklü tuttuğu modele sığma hükmü verilmez (varsayım 10)
 
 ## Formülün öngördüğü sonuçlar
 
-Aşağıdaki çalışma kümesi değerleri 36 GB dışında bu Mac'te ölçülmedi; kamuya
-açık günlüklerden alındı. Sonuçlar formülün hesabıdır, gerçek yükleme ölçümü
-değildir.
+Aşağıdaki çalışma kümesi değerleri 36 GB dışında bu Mac'te ölçülmedi: 8 ve
+16 GB kamuya açık günlüklerden alındı, 18, 24, 32, 48 GB ve üstü temkinli
+yedek orandır (toplam × 2/3; varsayım 2). Sonuçlar formülün hesabıdır, gerçek
+yükleme ölçümü değildir. Hy-MT2 7B bf16 sütunu diskteki ağırlıkla (16 059 122 256
+bayt, toplu iş 1'de ~20,9 GB) hesaplanır; uygulamanın düştüğü kopyayla en az
+~19,6 GB'tır: hiçbir satırda sığma sonucu değişmez, yalnız 32 GB'ta toplu iş
+6 yerine 8 olur. Tablo `tests/test_B5_donanim.py`
+(`TestSinifTablosu`) ile kilitlidir.
 
-| Mac belleği | Kullanılabilir (çalışma kümesi) | Genel kapı | HY-MT 7B bf16 | 4 bit 7B toplu iş |
-|---|---|---|---|---|
-| 8 GB | 5,7 GB (5461 MB, günlük) | kapalı (en az 6,0 GB gerekir) | sığmaz | — |
-| 16 GB | 11,4 GB (10923 MB, günlük) | açık | sığmaz (~19,6 GB gerekir) | 13 |
-| 36 GB (bu Mac) | 30,1 GB (ölçüldü) | açık | sığar, toplu iş 20 | 20 |
+| Mac belleği | Kullanılabilir (çalışma kümesi) | Genel kapı | Hy-MT2 7B bf16 toplu iş | Hy-MT2 7B 8 bit toplu iş | 4 bit 7B toplu iş |
+|---|---|---|---|---|---|
+| 8 GB | 5,7 GB (5461 MB, günlük) | kapalı (en az 6,0 GB gerekir) | sığmaz | sığmaz | — |
+| 16 GB | 11,4 GB (10923 MB, günlük) | açık | sığmaz | 3 | 13 |
+| 18 GB | 12,8 GB (yedek oran) | açık | sığmaz | 6 | 16 |
+| 24 GB | 17,1 GB (yedek oran) | açık | sığmaz | 15 | 20 |
+| 32 GB | 22,9 GB (yedek oran) | açık | 6 | 20 | 20 |
+| 36 GB (bu Mac) | 30,1 GB (ölçüldü) | açık | 20 | 20 | 20 |
+| 48 GB ve üstü | 34,3 GB ve üstü (yedek oran) | açık | 20 | 20 | 20 |
+
+Hy-MT2 7B'nin tam sürümü bu yüzden en az 32 GB'lık Mac ister. 16–24 GB'lık
+Mac için aynı modelin 8 bit nicemlenmiş sürümü (`hymt2-7b-8bit`) önerilir:
+ağırlığı model inmeden `config.json`'dan hesaplanır
+(`core/hardware.py`, `mlx_quantized_weights_bytes`: 8 bit, grup 64 →
+~7,97 GB), toplu iş 1'de en az ~10,8 GB ister. Tam model sığmayıp 8 bit
+sürüm sığdığında uygulama ve kurulum sihirbazı bu sürümü kendileri önerir
+(`core/mt_engines/discovery.py`, `smaller_variant_advice` /
+`smaller_variant_note`). 8 bit sürümün çeviri kalitesi ve dönüştürmenin
+belleği ölçülmedi. Genel kapı 16 GB ve üstünde geçer; kullanıcı başka bir
+küçük ya da nicemlenmiş modeli de (`models/` altındaki MLX klasörü ya da GGUF
+dosyası, Ollama, LM Studio, OpenAI uyumlu yerel sunucu) seçebilir. Kapı model adına ya da bit sayısına değil, yüklenecek dosyanın
+gerçek boyutuna ve modelin kendi KV şekline bakar.
 
 ## Varsayımlar ve kaynakları
 
@@ -92,7 +119,7 @@ değildir.
 - Evidence: https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize ; https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.device_info.html ; https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/generate.py (`wired_limit`: `max_rec_size = mx.device_info()["max_recommended_working_set_size"]`, `if model_bytes > 0.9 * max_rec_size`; kurulu mlx-lm 0.30.7'de aynı); bu Mac'te `mx.device_info()` = 30 150 672 384 bayt (MLX 0.31.0).
 - Confidence: high
 - Date checked: 2026-09-28
-- What may change: macOS sürümü değeri değiştirebilir; `sudo sysctl iogpu.wired_limit_mb` ile sınırı elle yükselten kullanıcıda Metal değeri yine öneri değerini verir (kapı temkinli kalır).
+- What may change: macOS sürümü değeri değiştirebilir; `sudo sysctl iogpu.wired_limit_mb` ile sınırı elle yükselten kullanıcıda Metal değeri yine öneri değerini verir (kapı temkinli kalır). Sınır elle düşürülmüşse (0 dışı değer) kullanılabilir bellek `min(Metal önerisi, sınır)` sayılır (`core/hardware.py`, `apply_wired_limit`).
 
 ### 2. Yedek oran: HW_WORKING_SET_FALLBACK_RATIO = 2/3
 
@@ -132,7 +159,7 @@ değildir.
 - Evidence: https://blog.eleuther.ai/transformer-math/ (çıkarım için “Total Memory_Inference ≈ (1.2) × Model Memory”: ileri geçişin ek yükü ≤ %20; yazı bu payın içeriğini ayrıntılandırmıyor, KV önbelleğini ayrıca anmıyor); https://lmstudio.ai/docs/app/system-requirements (“16GB+ RAM recommended. You may still be able to use LM Studio on 8GB Macs, but stick to smaller models and modest context sizes.”); https://github.com/ollama/ollama/blob/v0.12.0/README.md (“You should have at least 8 GB of RAM available to run the 7B models”; güncel README'de bu cümle yok); https://github.com/ollama/ollama/issues/1231 (M1'de `ollama run llama2`: 3648 MB ağırlık (7B 4 bit boyutu) + 2048 MB KV + 288 MB hesap tamponu, 5461 MB çalışma kümesini aştı ve çalışmadı; günlükte bellek miktarı ve niceleme yazmıyor, 8 GB ve 4 bit bu sayılardan çıkarılır). %20 ile referans 4 bit 7B, 8 GB Mac'in çalışma kümesinin %99,5'ini dolduruyordu (sığar görünüyordu); LM Studio'nun ve bu günlüğün gösterdiği gibi 8 GB rahat değildir. %25, EleutherAI'nin %20'sinin üstündeki ve 8 GB'ı kapatan en küçük yuvarlak (%5 adımlı) değerdir.
 - Confidence: low
 - Date checked: 2026-09-28
-- What may change: gerçek pay HY-MT yüklenerek ölçülecek; ölçüm farklıysa yalnız bu sayı değişir.
+- What may change: gerçek pay Hy-MT2 yüklenerek ölçülecek; ölçüm farklıysa yalnız bu sayı değişir.
 
 ### 7. Token üst sınırları (türetilir, ayrı sayı yok)
 
@@ -156,7 +183,7 @@ değildir.
 - Evidence: https://github.com/ggml-org/llama.cpp/blob/master/src/llama-kv-cache-iswa.cpp (`size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256)`; `n_ubatch` varsayılanı 512); Ollama `/api/show` bu Mac'te gemma4:31b için (30 Eylül 2026): kısa yanıtta `gemma4.attention.head_count_kv` ve `sliding_window_pattern` null, `"verbose": true` ile 60 öğelik diziler (`[16,16,16,16,16,4,…]`, `[true×5,false,…]`); `sliding_window` 1024, `key_length_swa` 256. Model bu Mac'te (çalışma kümesi 30,1 GB) Ollama ile çalıştı (29 Eylül); yeni tahmin 26,8 GB.
 - Confidence: medium (llama.cpp kaynaktan doğrulandı; Ollama'nın kendi motorundaki SWA önbellek boyu kaynaktan doğrulanmadı, aynı biçimde varsayıldı)
 - Date checked: 2026-09-30
-- What may change: sunucu `swa_full` (tam SWA önbelleği) açarsa kayan katmanlar da bağlam kadar tutar; Ollama ayrıntılı yanıtın biçimini değiştirirse şekil okunamaz ve ağırlıkla orantılı yedeğe düşülür (yanlış MHA'ya değil). MLX `config.json` yolu (`layer_types`) henüz katman katman okunmuyor: orada tahmin üst sınır verir.
+- What may change: sunucu `swa_full` (tam SWA önbelleği) açarsa kayan katmanlar da bağlam kadar tutar; Ollama ayrıntılı yanıtın biçimini değiştirirse şekil okunamaz ve ağırlıkla orantılı yedeğe düşülür (yanlış MHA'ya değil). MLX `config.json` yolunda katman türleri (`layer_types`, `full_attention_interval`, tamsayı `sliding_window_pattern`) mlx-lm'in önbellek kuralıyla okunur: kayan pencereli katmanın KV'si pencereyle sınırlıdır, doğrusal dikkatli katman KV tutmaz.
 
 ### 10. Sunucu modelinde hüküm: LM Studio / OpenAI uyumlu sunucu
 

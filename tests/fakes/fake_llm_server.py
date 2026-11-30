@@ -24,7 +24,9 @@ Rotalar (gerçek sunucuların belgelenmiş biçimleri, 25 Eyl 2026):
   nesnesini (``values`` / ``default``) döner. Boş ``prompt`` / boş ``messages``
   = model yükleme yanıtı (``done_reason: "load"``).
 - ``flavor="openai"``: ``GET /health``, ``GET /v1/models``,
-  ``POST /v1/chat/completions``, ``POST /v1/completions``. ``stream: true`` ->
+  ``POST /v1/chat/completions``, ``POST /v1/completions``; ``props_n_ctx``
+  verilirse llama.cpp server benzeri: ``GET /props`` ve ``/v1/models``
+  öğelerinde ``owned_by: "llamacpp"`` + ``meta`` (B4, 2026-11-11). ``stream: true`` ->
   SSE (JSON değil): ``delta`` parçaları (``reasoning_field`` adlı düşünme alanı,
   ``content``), son parçada ``finish_reason``, sonda ``data: [DONE]``.
 
@@ -240,6 +242,7 @@ class FakeLLMServer:
                  jit: bool = True, strict_model: bool = True,
                  stream_chunk_delay_s: float = 0.0, reasoning_field: str = "reasoning_content",
                  native_chat: bool = False, reject_reasoning: bool = False,
+                 props_n_ctx: Optional[int] = None,
                  host: str = "127.0.0.1", start: bool = True):
         if flavor not in FLAVORS:
             raise ValueError(f"flavor {FLAVORS} içinden olmalı: {flavor!r}")
@@ -264,6 +267,9 @@ class FakeLLMServer:
         # açılırsa reasoning "off" isteyen düşünen modeller bu uca geçer).
         self.native_chat = native_chat
         self.reject_reasoning = reject_reasoning   # "reasoning" alanına 400 (ayar desteklenmiyor)
+        # B4 (2026-11-11): llama.cpp server "GET /props" (yalnız flavor "openai";
+        # None = uç yok, 404 — mlx_lm.server / vLLM gibi). Değer yuva başına bağlam.
+        self.props_n_ctx = props_n_ctx
         self.host = host
         self.request_details: List[FakeRequest] = []
         self.max_concurrent = 0
@@ -596,6 +602,8 @@ def _make_handler(server: FakeLLMServer):
                     ("POST", "/v1/chat/completions"): self._openai_chat,
                     ("POST", "/v1/completions"): self._openai_completions,
                 }
+                if srv.flavor == "openai" and srv.props_n_ctx is not None:
+                    routes[("GET", "/props")] = self._llama_server_props
                 if srv.flavor == "lmstudio":
                     routes[("GET", "/api/v1/models")] = self._lmstudio_v1_models
                     routes[("GET", "/api/v0/models")] = self._lmstudio_v0_models
@@ -826,7 +834,24 @@ def _make_handler(server: FakeLLMServer):
                 models = [m for m in models if m.loaded]
             return models
 
+        def _llama_server_props(self, body):
+            """llama.cpp server ``GET /props`` (tools/server/README.md): yuva
+            başına bağlam ``default_generation_settings.n_ctx``."""
+            srv = self.srv
+            model = srv.models[0].name if srv.models else ""
+            self._send(200, {"default_generation_settings": {"n_ctx": srv.props_n_ctx,
+                                                             "params": {}},
+                             "total_slots": 1, "model_path": f"/sahte/{model}.gguf"})
+
         def _openai_models(self, body):
+            srv = self.srv
+            if srv.props_n_ctx is not None:
+                # llama.cpp server biçimi (B4): owned_by "llamacpp" + "meta"
+                self._send(200, {"object": "list", "data": [
+                    {"id": m.name, "object": "model", "created": _CREATED_TS,
+                     "owned_by": "llamacpp", "meta": {"n_ctx_train": m.context_length}}
+                    for m in self._visible_openai_models()]})
+                return
             self._send(200, {"object": "list", "data": [
                 {"id": m.name, "object": "model", "created": _CREATED_TS,
                  "owned_by": "organization_owner"}

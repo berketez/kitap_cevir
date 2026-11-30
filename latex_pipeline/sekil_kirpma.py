@@ -266,7 +266,7 @@ def _yerini_bul(sayfa_gri, gorsel_gri) -> Optional[Tuple[int, int, float]]:
 
 def _metin_satirlari(page) -> List[Tuple[Tuple[float, float, float, float], str]]:
     satirlar = []
-    for blk in page.get_text("dict").get("blocks", []):
+    for blk in _pmo.gorselsiz_dict(page).get("blocks", []):
         if blk.get("type") != 0:
             continue
         for ln in blk.get("lines", []):

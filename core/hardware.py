@@ -70,6 +70,26 @@ modellerde "sığmaz" yalnız gerekçeli UYARIDIR (``VERDICT_ADVISORY``): yükle
 ve bellek denetimi sunucunundur. Sunucunun şu an yüklü tuttuğu modele "sığmaz"
 hükmü verilmez (``VERDICT_LOADED``; zaten çalışıyor). Bkz. ``server_verdict``.
 
+GPU kalıcı bellek sınırı (B5, 2026-11-11): ``sysctl iogpu.wired_limit_mb``
+elle ayarlanmışsa (0 = sistem varsayılanı) kullanılabilir bellek
+``min(Metal önerisi, sınır)``'dır (``HardwareInfo.wired_limit_bytes``).
+
+Katman türleri (B5, 2026-11-11; Ek 1 "tak-çıkar"): MLX ``config.json``'da
+``layer_types`` (``sliding_attention`` / ``linear_attention``),
+``full_attention_interval`` (Qwen3-Next / Qwen3.5) ve tamsayı
+``sliding_window_pattern`` (Gemma 3) okunur: kayan pencereli katmanın KV'si
+pencereyle sınırlıdır, doğrusal dikkatli katman KV tutmaz (sabit boyutlu
+durum çalışma payının içinde). Kurallar mlx-lm'in ``make_cache``'iyle aynıdır.
+Süreç içi MLX'te kayan pencere önbelleği ön doldurma sırasında pencere + parça
+boyu kadar büyür (``RotatingKVCache``); pay dizi başına ``MT_MAX_INPUT_TOKENS``.
+
+Ağırlık ayak izi (B5): ``dense_parameter_counts`` / ``mlx_quantized_weights_bytes``
+model inmeden (kurulum sihirbazı, nicemli Hy-MT2 seçeneği) yoğun bir modelin
+nicemlenmiş MLX ağırlığını ``config.json``'dan hesaplar;
+``tied_head_duplicate_bytes`` Hugging Face özgün ağırlıklarında bağlı
+gömmenin (``tie_word_embeddings``) diskte duran ama mlx-lm'in yüklemediği
+``lm_head.weight`` kopyasını verir (Hy-MT2 7B: 1 049 944 064 bayt).
+
 Hafif modüldür: yalnız stdlib + ``config.defaults``; ``mlx`` ve ``ctypes`` YALNIZ
 ölçüm fonksiyonlarının, çıktı token kuralı (``core.mt_engines.backends``) YALNIZ
 ``output_token_limit``'in içinde içe aktarılır. İletiler ``oom``/``mps``/``cuda``/``out
@@ -84,7 +104,7 @@ import shutil
 import subprocess
 import threading
 from dataclasses import dataclass, replace
-from typing import Any, Mapping, Optional
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from config.defaults import (
     DEFAULT_BATCH_SIZE_HYMT_LOCAL,
@@ -134,6 +154,10 @@ __all__ = [
     "batch_note",
     "format_gb",
     "format_fit_gb",
+    "apply_wired_limit",
+    "tied_head_duplicate_bytes",
+    "dense_parameter_counts",
+    "mlx_quantized_weights_bytes",
 ]
 
 # Ölçüm kaynağı (HardwareInfo.source)
@@ -149,6 +173,49 @@ _SEL_RESPONDS = b"respondsToSelector:"
 _SEL_WORKING_SET = b"recommendedMaxWorkingSetSize"
 _SEL_NAME = b"name"
 _SEL_UTF8 = b"UTF8String"
+
+# GPU kalıcı (wired) bellek sınırı (B5, 2026-11-11). macOS Metal'in GPU'ya
+# kalıcı ayırabileceği belleği bu sysctl ile sınırlar; 0 sistem varsayılanıdır
+# (bu Mac'te 0, 2026-11-11). Kullanıcı ``sudo sysctl iogpu.wired_limit_mb=N``
+# ile değiştirebilir. Sınır öneri değerinin ALTINA indirilmişse Metal'in önerisi
+# sınırı aşan bir kapı verirdi (yükleme Metal bellek hatasıyla düşer); bu yüzden
+# kullanılabilir = min(öneri, sınır). Sınır öneriden yüksekse öneri kalır
+# (temkinli; mlx-lm de kalıcı sınırı öneri değerine çeker: generate.wired_limit).
+# Claim: değer MiB cinsindendir (ad "_mb"; yaygın kullanımda 56 GiB için 57344).
+# Evidence: bu Mac'te `sysctl iogpu.wired_limit_mb` = 0; birim Apple belgesinden
+#   değil, yaygın kullanımdan. Confidence: medium. Date checked: 2026-11-11.
+_WIRED_LIMIT_SYSCTL = "iogpu.wired_limit_mb"
+_WIRED_LIMIT_UNIT_BYTES = 1 << 20
+
+# config.json katman türleri (transformers ``layer_types`` değerleri; mlx-lm
+# make_cache: llama.py / gpt_oss.py "sliding_attention" -> RotatingKVCache,
+# qwen3_next.py / qwen3_5.py doğrusal katman -> ArraysCache, KV yok).
+_LAYER_TYPE_SLIDING = "sliding_attention"
+_LAYER_TYPE_LINEAR = "linear_attention"
+_KIND_FULL, _KIND_SLIDING, _KIND_LINEAR = "full", "sliding", "linear"
+# Yoğun olmayan (MoE) modelin config.json işaretleri: ayak izi formülü yalnız
+# yoğun çözücü içindir; bunlarda ağırlık diskteki dosyadan ölçülür.
+_MOE_CONFIG_KEYS = ("num_experts", "num_local_experts", "n_routed_experts",
+                    "moe_intermediate_size", "num_experts_per_tok")
+# Ağırlık öğe baytı (config.json torch_dtype; birim tanımı, varsayım değil).
+_WEIGHT_DTYPE_BYTES = {"bfloat16": 2, "float16": 2, "float32": 4}
+# mlx-lm "affine" nicemleme (mlx.core.quantize; mlx_lm.utils.quantize_model):
+# her grupta bir ölçek + bir sapma, ikisi de ağırlığın özgün türünde (bf16 = 2
+# bayt; 64'lük grupta ağırlık başına 0,5 bit). Desteklenen bit ve grup boyları
+# MLX belgesindeki "affine" kipinin değerleridir; varsayılan grup 64
+# (quantize_model defaults_for_mode: "affine" -> (64, 4)).
+_QUANT_GROUP_VALUES = 2
+_MLX_AFFINE_BITS = (2, 3, 4, 5, 6, 8)
+_MLX_AFFINE_GROUP_SIZES = (32, 64, 128)
+_BITS_PER_BYTE = 8
+# Süreç içi MLX'te kayan pencere önbelleğinin dizi başına ek payı (B5): mlx-lm
+# RotatingKVCache çok belirteçli güncellemede "the largest size is
+# self.max_size + S - 1" (S = ön doldurma parçası; generate'te en çok
+# prefill_step_size 2048, batch_generate'te 512). Parça girişten büyük
+# olamaz: üst sınır giriş sınırı MT_MAX_INPUT_TOKENS (yeni sayı değil).
+_MLX_SWA_PREFILL_TOKENS = MT_MAX_INPUT_TOKENS
+# Bağlı gömmenin diskteki kopyasının ağırlık adı (Hugging Face kuralı).
+_LM_HEAD_SUFFIX = "lm_head.weight"
 
 # KV şeklinin kaynağı (KvShape.source / MemoryFit.kv_source)
 KV_SOURCE_CONFIG = "config.json"
@@ -182,6 +249,10 @@ MSG_HW_FALLBACK = ("Metal ölçümü alınamadı ({why}); kullanılabilir bellek
 MSG_HW_CAPTION = "{chip} · yerel model için kullanılabilir bellek {have} GB"
 MSG_HW_CAPTION_UNMEASURED = "{chip} · bellek ölçülemedi"
 MSG_HW_CAPTION_FALLBACK_NOTE = " (yedek ölçüm)"
+# B5: kullanılabilir bellek elle ayarlı GPU sınırına (iogpu.wired_limit_mb) indirildi.
+MSG_HW_CAPTION_WIRED_NOTE = " (GPU bellek sınırı elle ayarlı)"
+MSG_HW_WIRED_CAPPED = ("GPU bellek sınırı (iogpu.wired_limit_mb) {limit} GB: kullanılabilir "
+                       "bellek Metal önerisi {metal} GB yerine bu sınır sayıldı.")
 MSG_HW_BATCH = ("Bellek: aynı anda en çok {batch} parça çevrilir (tahmini gerekli "
                 "~{need} GB, kullanılabilir {have} GB).")
 # MT-12 (2026-09-30): KV şekli bilinmeyen sunucu modelinde (LM Studio, OpenAI
@@ -210,6 +281,9 @@ class HardwareInfo:
     chip: str = ""                   # "Apple M4 Max"
     source: str = ""                 # SOURCE_METAL | SOURCE_SYSCTL | "" (ölçülemedi)
     problem: str = ""                # Türkçe: yedek kullanıldıysa / ölçülemediyse neden
+    # B5 (2026-11-11): elle ayarlı GPU kalıcı bellek sınırı (iogpu.wired_limit_mb
+    # × MiB); ayarlı değilse (0) None. Kullanılabilir bellek bunu aşmaz.
+    wired_limit_bytes: Optional[int] = None
 
     @property
     def measured(self) -> bool:
@@ -236,6 +310,24 @@ def _run_sysctl(name: str) -> str:
 def _memsize() -> Optional[int]:
     raw = _run_sysctl("hw.memsize")
     return _positive_int(int(raw)) if raw.isdigit() else None
+
+
+def _wired_limit() -> Optional[int]:
+    """Elle ayarlı GPU kalıcı bellek sınırı (bayt); 0 (sistem varsayılanı) ya da
+    okunamazsa None (B5)."""
+    raw = _run_sysctl(_WIRED_LIMIT_SYSCTL)
+    value = int(raw) if raw.isdigit() else 0
+    return value * _WIRED_LIMIT_UNIT_BYTES if value > 0 else None
+
+
+def apply_wired_limit(available: Optional[int], wired: Optional[int]) -> Optional[int]:
+    """Kullanılabilir bellek elle ayarlı GPU sınırını aşmaz: ``min(available, wired)``.
+
+    Sınır yoksa ya da ölçüm yoksa ``available`` aynen döner (B5, 2026-11-11).
+    """
+    if available is None or wired is None:
+        return available
+    return min(available, wired)
 
 
 def _metal_device_info() -> tuple:
@@ -312,6 +404,7 @@ def _metal_ctypes_info() -> tuple:
 def _measure() -> HardwareInfo:
     """Gerçek ölçüm (önbelleksiz). Testler bunu sabit bir değerle değiştirir."""
     chip = _run_sysctl("machdep.cpu.brand_string")
+    wired = _wired_limit()
     info, problem = _metal_device_info()
     mlx_total: Optional[int] = None
     if info is not None:
@@ -320,25 +413,38 @@ def _measure() -> HardwareInfo:
         if not chip:
             chip = str(info.get("device_name") or "").strip()
         if available:
-            return HardwareInfo(available_bytes=available,
-                                memory_bytes=mlx_total or _memsize(), chip=chip,
-                                source=SOURCE_METAL)
+            return _metal_info(available, wired, memory=mlx_total or _memsize(), chip=chip)
         problem = "MLX kullanılabilir bellek değeri vermedi"
     # F3: MLX yoksa aynı Metal değeri ctypes ile. Yedek değildir (kaynak
     # SOURCE_METAL, uyarı yok); yalnız o da alınamazsa sysctl yedeğine düşülür.
     available, device, metal_problem = _metal_ctypes_info()
     if available:
-        return HardwareInfo(available_bytes=available,
-                            memory_bytes=mlx_total or _memsize(), chip=chip or device,
-                            source=SOURCE_METAL)
+        return _metal_info(available, wired, memory=mlx_total or _memsize(),
+                           chip=chip or device)
     problem = "; ".join(part for part in (problem, metal_problem) if part)
     total = _memsize()
     if total:
-        return HardwareInfo(available_bytes=int(total * HW_WORKING_SET_FALLBACK_RATIO),
-                            memory_bytes=total, chip=chip, source=SOURCE_SYSCTL,
-                            problem=problem)
+        return HardwareInfo(
+            available_bytes=apply_wired_limit(int(total * HW_WORKING_SET_FALLBACK_RATIO), wired),
+            memory_bytes=total, chip=chip, source=SOURCE_SYSCTL, problem=problem,
+            wired_limit_bytes=wired)
     return HardwareInfo(available_bytes=None, memory_bytes=None, chip=chip, source="",
-                        problem=problem or "sysctl hw.memsize okunamadı")
+                        problem=problem or "sysctl hw.memsize okunamadı",
+                        wired_limit_bytes=wired)
+
+
+def _metal_info(metal: int, wired: Optional[int], *, memory: Optional[int],
+                chip: str) -> HardwareInfo:
+    """Metal ölçümü + elle ayarlı GPU sınırı (B5): sınır öneriden düşükse o kullanılır
+    ve nedeni ``problem``'a yazılır (Metal kaynağında uyarı değil, bilgi)."""
+    available = apply_wired_limit(metal, wired)
+    problem = ""
+    if available != metal:
+        problem = MSG_HW_WIRED_CAPPED.format(limit=format_gb(available, round_up=False),
+                                             metal=format_gb(metal, round_up=False))
+        logger.info("%s", problem)
+    return HardwareInfo(available_bytes=available, memory_bytes=memory, chip=chip,
+                        source=SOURCE_METAL, problem=problem, wired_limit_bytes=wired)
 
 
 _CACHE: Optional[HardwareInfo] = None
@@ -381,13 +487,17 @@ class KvShape:
             return self.full_bytes_per_token
         return self.layers * self.kv_heads * (self.key_dim + self.value_dim) * self.dtype_bytes
 
-    def kv_bytes(self, tokens: int, sequences: int = 1) -> int:
+    def kv_bytes(self, tokens: int, sequences: int = 1,
+                 extra_tokens: Optional[int] = None) -> int:
         """``tokens`` token (``sequences`` dizi) için KV baytı; kayan pencereli
-        katmanlar dizi başına pencere + ``HW_SWA_EXTRA_TOKENS`` ile sınırlı."""
+        katmanlar dizi başına pencere + ``extra_tokens`` ile sınırlı (verilmezse
+        llama.cpp'nin payı ``HW_SWA_EXTRA_TOKENS``; süreç içi MLX'te ``assess``
+        ön doldurma payını verir, bkz. ``_MLX_SWA_PREFILL_TOKENS``)."""
         tokens = max(0, int(tokens))
         total = self.bytes_per_token * tokens
         if self.swa_bytes_per_token:
-            cap = self.swa_window * max(1, int(sequences)) + HW_SWA_EXTRA_TOKENS
+            extra = HW_SWA_EXTRA_TOKENS if extra_tokens is None else max(0, int(extra_tokens))
+            cap = self.swa_window * max(1, int(sequences)) + extra
             total += self.swa_bytes_per_token * min(tokens, cap)
         return total
 
@@ -410,19 +520,64 @@ def _dtype_bytes(name: Any) -> int:
     return HW_KV_DTYPE_BYTES
 
 
+def _hf_text_config(config: Mapping) -> Mapping:
+    """Görsel-dil modellerinde metin modelinin alanları ``text_config`` altındadır."""
+    text = config.get("text_config")
+    if isinstance(text, Mapping) and _positive_int(text.get("num_hidden_layers")):
+        return text
+    return config
+
+
+def _hf_layer_kinds(src: Mapping, layers: int) -> Optional[List[str]]:
+    """Katman başına dikkat türü (``_KIND_*``); tekdüze modelde None (B5, Ek 1).
+
+    Kurallar mlx-lm'in ``make_cache``'iyle aynıdır (kurulu mlx-lm 0.30.7):
+
+    - ``layer_types`` (transformers): ``sliding_attention`` kayan pencereli
+      (``RotatingKVCache``, llama.py / gpt_oss.py), ``linear_attention``
+      doğrusal (KV yok), ``full_attention`` ve bilinmeyen türler tam (üst sınır).
+      Dizi katman sayısıyla uyuşmazsa tekdüze sayılır (üst sınır).
+    - ``full_attention_interval`` (qwen3_next.py, qwen3_5.py): ``(i + 1) %
+      aralık != 0`` olan katman doğrusal.
+    - tamsayı ``sliding_window_pattern`` (gemma3_text.py): ``i % desen ==
+      desen - 1`` tam, öteki kayan pencereli.
+
+    Kayan pencere boyu (``sliding_window``) bilinmiyorsa kayan katmanlar tam
+    sayılır (üst sınır).
+    """
+    window = _positive_int(src.get("sliding_window"))
+    raw = src.get("layer_types")
+    kinds: Optional[List[str]] = None
+    if isinstance(raw, list) and len(raw) == layers and all(isinstance(t, str) for t in raw):
+        kinds = [_KIND_SLIDING if t == _LAYER_TYPE_SLIDING
+                 else _KIND_LINEAR if t == _LAYER_TYPE_LINEAR else _KIND_FULL for t in raw]
+    elif (_positive_int(src.get("full_attention_interval")) or 0) > 1:
+        interval = int(src["full_attention_interval"])
+        kinds = [_KIND_FULL if (i + 1) % interval == 0 else _KIND_LINEAR for i in range(layers)]
+    elif (_positive_int(src.get("sliding_window_pattern")) or 0) > 1:
+        pattern = int(src["sliding_window_pattern"])
+        kinds = [_KIND_FULL if i % pattern == pattern - 1 else _KIND_SLIDING
+                 for i in range(layers)]
+    if kinds is None:
+        return None
+    if not window:
+        kinds = [_KIND_FULL if k == _KIND_SLIDING else k for k in kinds]
+    return kinds if any(k != _KIND_FULL for k in kinds) else None
+
+
 def kv_shape_from_hf_config(config: Any) -> Optional[KvShape]:
     """MLX / Hugging Face ``config.json``'dan KV şekli; okunamazsa None.
 
     Görsel-dil modellerinde değerler ``text_config`` altındadır. Sıkıştırılmış
     KV'li (MLA: ``kv_lora_rank``) modellerde formül farklıdır -> None (yedek).
-    Kayan pencereli / karma dikkatli modellerde formül üst sınır verir.
+    B5 (2026-11-11, Ek 1): kayan pencereli ve doğrusal dikkatli katmanlar
+    ``_hf_layer_kinds`` kuralıyla ayrılır (kayan pencerenin KV'si pencereyle
+    sınırlı, doğrusal katmanın KV'si yok); katman başı / boyutu farklı
+    karma modellerde (ör. ayrı küresel başlık boyutu) formül üst sınır verir.
     """
     if not isinstance(config, Mapping):
         return None
-    text = config.get("text_config")
-    src: Mapping = config
-    if isinstance(text, Mapping) and _positive_int(text.get("num_hidden_layers")):
-        src = text
+    src = _hf_text_config(config)
     if src.get("kv_lora_rank") is not None or config.get("kv_lora_rank") is not None:
         return None
     layers = _positive_int(src.get("num_hidden_layers"))
@@ -436,8 +591,124 @@ def kv_shape_from_hf_config(config: Any) -> Optional[KvShape]:
         return None
     dtype = src.get("torch_dtype") or src.get("dtype") or config.get("torch_dtype") \
         or config.get("dtype")
-    return KvShape(layers, kv_heads, head_dim, head_dim, _dtype_bytes(dtype),
-                   KV_SOURCE_CONFIG)
+    item = _dtype_bytes(dtype)
+    kinds = _hf_layer_kinds(src, layers)
+    if kinds is None:
+        return KvShape(layers, kv_heads, head_dim, head_dim, item, KV_SOURCE_CONFIG)
+    per_layer = kv_heads * (head_dim + head_dim) * item
+    return KvShape(layers, kv_heads, head_dim, head_dim, item, KV_SOURCE_CONFIG,
+                   full_bytes_per_token=per_layer * kinds.count(_KIND_FULL),
+                   swa_bytes_per_token=per_layer * kinds.count(_KIND_SLIDING),
+                   swa_window=_positive_int(src.get("sliding_window")) or 0)
+
+
+def _weight_dtype_bytes(config: Mapping) -> Optional[int]:
+    src = _hf_text_config(config)
+    dtype = src.get("torch_dtype") or src.get("dtype") or config.get("torch_dtype") \
+        or config.get("dtype")
+    return _WEIGHT_DTYPE_BYTES.get(dtype.strip().lower()) if isinstance(dtype, str) else None
+
+
+def tied_head_duplicate_bytes(config: Any, weight_names: Sequence[Any]) -> int:
+    """Bağlı gömmenin (``tie_word_embeddings``) diskte duran ``lm_head.weight`` kopyası (bayt).
+
+    Hugging Face'teki özgün ağırlıklar bağlı modelde de ``lm_head.weight``'i
+    ayrı tensör olarak taşıyabilir (Hy-MT2 7B: index.json ``weight_map``'te var,
+    ``total_parameters`` 8 029 540 352 = bağlı 7 504 568 320 + 128 167 × 4096).
+    mlx-lm bağlı modelde bu tensörü YÜKLEMEZ (model ``sanitize``'ı atar, ör.
+    hunyuan_v1_dense.py, qwen3_next.py; atmayan model ``strict`` yüklemede
+    hata verirdi): diskteki toplam bu kadar fazladır. Nicemli (mlx-lm
+    kaydettiği) klasörde kopya olmaz -> 0. Bağlı değilse, ad listesinde
+    yoksa ya da tür bilinmiyorsa 0 (düzeltme yok; temkinli yön). B5, 2026-11-11.
+    """
+    if not isinstance(config, Mapping):
+        return 0
+    src = _hf_text_config(config)
+    if src.get("tie_word_embeddings", config.get("tie_word_embeddings")) is not True:
+        return 0
+    if config.get("quantization") is not None or config.get("quantization_config") is not None:
+        return 0
+    if not any(isinstance(n, str) and n.endswith(_LM_HEAD_SUFFIX) for n in weight_names or ()):
+        return 0
+    vocab = _positive_int(src.get("vocab_size"))
+    hidden = _positive_int(src.get("hidden_size"))
+    item = _weight_dtype_bytes(config)
+    return vocab * hidden * item if vocab and hidden and item else 0
+
+
+def dense_parameter_counts(config: Any) -> Optional[Tuple[int, int]]:
+    """Yoğun çözücü modelin (nicemlenebilir, nicemlenmeyen) parametre sayısı; hesaplanamazsa None.
+
+    Nicemlenebilir: dikkat (q, k, v, o) ve MLP (gate, up, down) doğrusal
+    katmanları + gömme (+ bağlı değilse ``lm_head``). Nicemlenmeyen: katman
+    normları (+ ``use_qk_norm``'da baş normları, + açıksa sapmalar). Bağlılık
+    yalnız ``tie_word_embeddings`` açıkça True ise kabul edilir (değilse
+    ``lm_head`` sayılır: üst sınır yönü). MoE (``_MOE_CONFIG_KEYS``), MLA
+    (``kv_lora_rank``) ve doğrusal dikkatli modellerde formül geçmez -> None
+    (ağırlık diskteki dosyadan ölçülür). Doğrulama: Hy-MT2 7B'de index.json
+    ``total_parameters`` ile birebir (tests/test_B5_donanim.py). B5, 2026-11-11.
+    """
+    if not isinstance(config, Mapping):
+        return None
+    src = _hf_text_config(config)
+    if any(src.get(k) is not None or config.get(k) is not None
+           for k in _MOE_CONFIG_KEYS + ("kv_lora_rank",)):
+        return None
+    layers = _positive_int(src.get("num_hidden_layers"))
+    hidden = _positive_int(src.get("hidden_size"))
+    inter = _positive_int(src.get("intermediate_size"))
+    heads = _positive_int(src.get("num_attention_heads"))
+    kv_heads = _positive_int(src.get("num_key_value_heads")) or heads
+    vocab = _positive_int(src.get("vocab_size"))
+    head_dim = _positive_int(src.get("head_dim"))
+    if head_dim is None and hidden and heads and hidden % heads == 0:
+        head_dim = hidden // heads
+    if not (layers and hidden and inter and heads and kv_heads and vocab and head_dim):
+        return None
+    kinds = _hf_layer_kinds(src, layers)
+    if kinds is not None and _KIND_LINEAR in kinds:
+        return None
+    attn_out = heads * head_dim
+    kv_out = kv_heads * head_dim
+    per_layer = hidden * attn_out + 2 * hidden * kv_out + attn_out * hidden + 3 * hidden * inter
+    tied = src.get("tie_word_embeddings", config.get("tie_word_embeddings")) is True
+    quantizable = layers * per_layer + vocab * hidden * (1 if tied else 2)
+    other = layers * 2 * hidden + hidden          # giriş ve dikkat sonrası normlar + son norm
+    if src.get("use_qk_norm") is True:
+        other += layers * 2 * head_dim
+    if src.get("attention_bias") is True:
+        other += layers * (attn_out + 2 * kv_out + hidden)
+    if src.get("mlp_bias") is True:
+        other += layers * (2 * inter + hidden)
+    return quantizable, other
+
+
+def mlx_quantized_weights_bytes(config: Any, bits: int, group_size: int) -> Optional[int]:
+    """Yoğun modelin mlx-lm "affine" nicemlemesindeki ağırlık baytı; hesaplanamazsa None.
+
+    = nicemlenebilir × bit / 8 + grup sayısı × (ölçek + sapma) × öğe baytı
+      + nicemlenmeyen × öğe baytı.
+    Model inmeden ve dönüştürülmeden kapının girdisidir (kurulum sihirbazı,
+    nicemli Hy-MT2; B5, 2026-11-11). Hy-MT2 7B: 8 bit 7 973 861 120, 4 bit
+    4 221 714 176 bayt (64'lük grup). Bir boyut grup boyuna bölünmüyorsa mlx-lm
+    o katmanı nicemlemez; formül bunu modellemez -> None.
+    """
+    if bits not in _MLX_AFFINE_BITS or group_size not in _MLX_AFFINE_GROUP_SIZES:
+        return None
+    counts = dense_parameter_counts(config)
+    if counts is None:
+        return None
+    src = _hf_text_config(config)
+    hidden = int(src["hidden_size"])
+    heads = int(src["num_attention_heads"])
+    head_dim = _positive_int(src.get("head_dim")) or hidden // heads
+    if any(dim % group_size for dim in (hidden, heads * head_dim, int(src["intermediate_size"]))):
+        return None
+    item = _weight_dtype_bytes(config) or _WEIGHT_DTYPE_BYTES["bfloat16"]
+    quantizable, other = counts
+    return (quantizable * bits // _BITS_PER_BYTE
+            + quantizable // group_size * _QUANT_GROUP_VALUES * item
+            + other * item)
 
 
 def kv_shape_from_gguf_keys(values: Any, source: str = KV_SOURCE_GGUF) -> Optional[KvShape]:
@@ -633,7 +904,13 @@ def assess(weights_bytes: int, kv: Optional[KvShape], *, mode: str = MODE_BATCHE
     kv_source = kv.source if kv is not None else KV_SOURCE_RATIO
 
     def kv_need(tokens: int, sequences: int) -> int:
-        return kv.kv_bytes(tokens, sequences) if kv is not None else fallback * tokens
+        if kv is None:
+            return fallback * tokens
+        if mode == MODE_BATCHED:
+            # B5: mlx-lm kayan pencere önbelleği dizi başına ön doldurma payı ister.
+            return kv.kv_bytes(tokens, sequences,
+                               extra_tokens=max(1, int(sequences)) * _MLX_SWA_PREFILL_TOKENS)
+        return kv.kv_bytes(tokens, sequences)
     workspace = math.ceil(weights * HW_WORKSPACE_FRACTION)
     base = weights + workspace
     available = hw.available_bytes if hw.measured else None
@@ -821,4 +1098,8 @@ def hardware_caption(hw: Optional[HardwareInfo] = None) -> str:
     caption = MSG_HW_CAPTION.format(chip=chip,
                                     have=format_gb(hw.available_bytes, round_up=False))
     # Yedek (sysctl × oran) değer gerçek Metal ölçümü gibi gösterilmez.
-    return caption + (MSG_HW_CAPTION_FALLBACK_NOTE if hw.source == SOURCE_SYSCTL else "")
+    caption += MSG_HW_CAPTION_FALLBACK_NOTE if hw.source == SOURCE_SYSCTL else ""
+    # B5: değer elle ayarlı GPU sınırına indirildiyse söylenir (gerçek sysctl değeri).
+    capped = (hw.wired_limit_bytes is not None and hw.available_bytes is not None
+              and hw.available_bytes == hw.wired_limit_bytes)
+    return caption + (MSG_HW_CAPTION_WIRED_NOTE if capped else "")

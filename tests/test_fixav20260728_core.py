@@ -241,8 +241,10 @@ class TestF5StashOrphanIndent:
         fixed, fixes = fixer._fix_stash_placeholder_orphan(
             body, [], _find_math_spans(body),
         )
-        assert "<<REF_3>>" not in fixed
-        assert len(fixes) == 1
+        # B2 (2026-11-11): kaynak yokken yer tutucu geri yüklenemez ve artık
+        # SİLİNMEZ (sessiz silme kaybı gizliyordu); gövde aynen kalır.
+        assert "<<REF_3>>" in fixed
+        assert fixes == []
         assert "    if True:" in fixed
         assert "        return" in fixed
 
@@ -256,12 +258,17 @@ class TestF5StashOrphanIndent:
         fixed, fixes = fixer._fix_stash_placeholder_orphan(
             body, [], _find_math_spans(body),
         )
-        assert "\u00abREF" not in fixed
+        assert "\u00abREF" in fixed   # B2: silinmez (bkz. yukarıdaki not)
         assert "    girintili  satir" in fixed
 
     def test_verbatim_disi_cift_bosluk_hala_temizlenir(self, fixer):
-        body = "Metin <<REF_1>> ve devami."
-        fixed, _ = fixer._fix_stash_placeholder_orphan(body, [], [])
+        # B2 (2026-11-11): fazlalık işaret (formül çeviride zaten duruyor)
+        # kalkınca çevresinde çift boşluk kalmaz.
+        fixer._source_body = "Text $x_{1}$ and more."
+        body = "Metin $x_{1}$ <<FORMEL_1>> ve devami."
+        fixed, fixes = fixer._fix_stash_placeholder_orphan(body, [], [])
+        assert fixed == "Metin $x_{1}$ ve devami."
+        assert [f.method for f in fixes] == ["redundant_marker"]
         assert "  " not in fixed
 
 

@@ -347,6 +347,159 @@ class CodePlaceholderManager(PlaceholderManager):
 
 
 # =============================================================================
+# B1 (2026-11-11): ÇEKİRDEK KÖŞELİ BELİRTEÇLERİ — genel geri yükleme
+# =============================================================================
+# core.translator metni modele vermeden önce formül, birim, LaTeX referansı ve
+# sayfa ayracını [[FORMULA_n]] / [[UNIT_n]] / [[REF_n]] / [[PGREF_n]] ile
+# değiştirir. Model belirtecin ADINI çevirebilir ("[[FÓRMULA_0]]",
+# "[[FORMULE_0]]", "[[FORMEL 0]]", "[[ФОРМУЛА_0]]", "[[BİRİM_0]]",
+# "[[UNIDAD_0]]"), ayraçları değiştirebilir ("[FORMULA_0]", "【FORMULA_0】"),
+# araya boşluk sokabilir, rakamı alt simgeye çevirebilir. Eskiden yalnız
+# Türkçe yazılışlar onarılıyordu; öteki dillerdeki biçim gövdeye sızıyor ya
+# da üst katmanda parçayı özgün dilde bıraktırıyordu.
+#
+# Kural (modelden bağımsız, tahminsiz): aday belirtecin adı aile tablosunda
+# tanınıyorsa o ailenin, tanınmıyorsa numarası tek bir ailede EKSİK kalan
+# belirtece uyuyorsa onun kanonik biçimine yazılır. Numara listede yoksa
+# (uydurma) dokunulmaz: üst katman karar verir.
+BRACKET_FAMILY_NAMES: Dict[str, frozenset] = {
+    # Aksansız küçük harf; Kiril adlar yazı çevirisiyle (bkz. _family_keys).
+    "FORMULA": frozenset({
+        "formula", "formul", "formule", "formel", "formular", "formulu",
+        "equation", "denklem", "gleichung", "ecuacion", "equazione",
+        "uravnenie", "math", "matematik",
+    }),
+    "UNIT": frozenset({
+        "unit", "units", "birim", "einheit", "unite", "unidad", "unita",
+        "edinitsa", "edinica", "ed",
+    }),
+    "REF": frozenset({
+        "ref", "reference", "referans", "referenz", "referencia",
+        "riferimento", "ssylka", "atif", "kaynak",
+    }),
+    "PGREF": frozenset({
+        "pgref", "pageref", "sayfaref", "sfref", "seitenref", "stranitsa",
+    }),
+}
+_BRACKET_CYR_TRANSLIT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sh",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+_BRACKET_CYR_LOOKALIKE = str.maketrans({
+    "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "н": "h", "о": "o",
+    "р": "p", "с": "c", "т": "t", "у": "y", "х": "x",
+})
+_BRACKET_DIGITS = "0-9₀-₉⁰¹²³⁴-⁹０-９"
+_BRACKET_DIGIT_MAP = str.maketrans(
+    "₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹０１２３４５６７８９",
+    "012345678901234567890123456789")
+# Aday: [[ ad (ayırıcı) rakam ]] — açılış / kapanış çift ya da tek köşeli,
+# tam genişlik ya da CJK köşeli olabilir; ad her alfabeden 2–14 harf.
+BRACKET_TOKEN_CANDIDATE_RE = re.compile(
+    r"(?P<open>\[\s*\[|［\s*［|【\s*【|【|\[)\s*"
+    r"(?P<name>[^\W\d_]{2,14})"
+    r"(?:\\?_|[\s\-–.:#]){0,3}"
+    r"(?P<no>[" + _BRACKET_DIGITS + r"]{1,5})"
+    r"\s*(?:\]\s*\]|］\s*］|】\s*】|】|\])")
+_BRACKET_CANONICAL_RE = re.compile(r"\[\[(FORMULA|UNIT|REF|PGREF)_(\d+)\]\]")
+
+
+def _family_keys(name: str) -> Tuple[str, str]:
+    """Adın aksansız küçük harf iki Latin biçimi (yazı çevirisi, ikiz harf)."""
+    import unicodedata
+    folded = unicodedata.normalize("NFD", name.casefold())
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    folded = folded.replace("ı", "i")
+    return (folded.translate(_BRACKET_CYR_TRANSLIT),
+            folded.translate(_BRACKET_CYR_LOOKALIKE))
+
+
+def bracket_family(name: str) -> Optional[str]:
+    """Belirteç adının ailesi ("FÓRMULA" → "FORMULA", "БИРИМ"… ) ya da None."""
+    keys = _family_keys(name)
+    for family, names in BRACKET_FAMILY_NAMES.items():
+        if any(k in names or k == family.lower() for k in keys):
+            return family
+    return None
+
+
+def canonicalize_bracket_tokens(text: str, counts: Dict[str, int]) -> Tuple[str, int]:
+    """Bozulmuş çekirdek belirteçlerini kanonik ``[[AİLE_n]]`` biçimine yaz.
+
+    *counts*: aile → korunan öğe sayısı (``{"FORMULA": 2, "UNIT": 1}``).
+    Döner ``(metin, onarılan_sayısı)``. Yalnız ``n < counts[aile]`` olan ve
+    kanonik biçimi metinde EKSİK kalan belirteç onarılır (aynı belirteç iki
+    kez üretilmez).
+    """
+    if not text or "[" not in text and "【" not in text and "［" not in text:
+        return text, 0
+    if not any(counts.values()):
+        return text, 0
+    present = set(m.group(0) for m in _BRACKET_CANONICAL_RE.finditer(text))
+    fixed = 0
+
+    def _fix(m: "re.Match[str]") -> str:
+        nonlocal fixed
+        whole = m.group(0)
+        if _BRACKET_CANONICAL_RE.fullmatch(whole):
+            return whole
+        no = m.group("no").translate(_BRACKET_DIGIT_MAP)
+        if not no.isdigit():
+            return whole
+        idx = int(no)
+        family = bracket_family(m.group("name"))
+        if family is None:
+            # Ad tanınmadı: yalnız ÇİFT ayraçlı biçimde (düzyazıda geçmez;
+            # tek köşeli "[Tablo 1]" meşru metindir) ve numara TEK bir
+            # ailede eksik belirtece uyuyorsa o.
+            if len(m.group("open").replace(" ", "")) < 2:
+                return whole
+            cands = [f for f, c in counts.items()
+                     if idx < c and "[[%s_%d]]" % (f, idx) not in present]
+            if len(cands) != 1:
+                return whole
+            family = cands[0]
+        token = "[[%s_%d]]" % (family, idx)
+        if idx >= counts.get(family, 0) or token in present:
+            return whole
+        present.add(token)
+        fixed += 1
+        return token
+
+    return BRACKET_TOKEN_CANDIDATE_RE.sub(_fix, text), fixed
+
+
+def bracket_token_problems(text: str, counts: Dict[str, int]) -> Tuple[List[str], List[str]]:
+    """Geri yükleme ÖNCESİ denetim: ``(kayıp, sızan)``.
+
+    kayıp: korunan ama metinde bulunmayan kanonik belirteçler (model yuttu —
+    içerik geri yazılamaz). sızan: hiçbir korunan öğeye karşılık gelmeyen
+    aile adlı belirteç adayları (uydurma numara; geri yüklemeden sonra
+    gövdede kalırdı). İkisi de boşsa geri yükleme kayıpsızdır.
+    """
+    lost: List[str] = []
+    for family, count in counts.items():
+        for i in range(count):
+            token = "[[%s_%d]]" % (family, i)
+            if token not in text:
+                lost.append(token)
+    leaked: List[str] = []
+    for m in BRACKET_TOKEN_CANDIDATE_RE.finditer(text or ""):
+        family = bracket_family(m.group("name"))
+        if family is None:
+            continue
+        no = m.group("no").translate(_BRACKET_DIGIT_MAP)
+        canonical = _BRACKET_CANONICAL_RE.fullmatch(m.group(0))
+        if (not no.isdigit() or int(no) >= counts.get(family, 0)
+                or canonical is None):
+            leaked.append(m.group(0))
+    return lost, leaked
+
+
+# =============================================================================
 # TEST VE DEMO
 # =============================================================================
 

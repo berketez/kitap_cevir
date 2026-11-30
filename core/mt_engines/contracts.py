@@ -481,6 +481,12 @@ MSG_SERVER_RETRY_FAILED = ("Model sunucusu {attempts} denemede yanıt vermedi ({
 # process has terminated") döndürdü; devre açılır (2026-09-29, F4-05).
 MSG_SERVER_FAILING = ("{server} art arda {count} parçada hata döndürdü (HTTP {status}): {detail}. "
                       "Sunucu ya da model sorunlu görünüyor; kalan segmentler denenmeden geçildi.")
+# Sunucu bağlantıyı kabul ediyor ama art arda istekler zaman aşımına uğradı
+# (çalıştırıcı asılı kaldı ya da model bu bilgisayar için çok yavaş); devre
+# açılır, kalan segmentler denenmez (backends.MT_HTTP_TIMEOUT_MAX_ITEMS).
+MSG_SERVER_TIMEOUTS = ("{server} art arda {count} istekte {seconds} sn içinde yanıt vermedi. "
+                       "Sunucu takılmış ya da model bu bilgisayar için çok yavaş görünüyor; "
+                       "kalan segmentler denenmeden geçildi.")
 MSG_OUT_OF_MEMORY_TR = "Model belleğe sığmadı ({server}): {detail}"
 MSG_CONTEXT_EXCEEDED = "Segment modelin bağlam sınırını aşıyor ({need} > {ctx} token)."
 MSG_EMPTY_OUTPUT = "Model boş çıktı döndürdü."

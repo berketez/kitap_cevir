@@ -340,7 +340,20 @@ class TestR13Altyazi:
         assert "Первый" in figs[0] and "Второй" in figs[1]
 
     def test_iki_gorsel_tek_altyazi_belirsiz(self, conv):
+        # C5/B-9 (2026-11-11): dizinin hiçbir görseli altyazı almadıysa ve
+        # altyazının öbür yanı görsel değilse altyazı dizinin ucundaki
+        # görsele bağlanır (alt şekilleri ayrı görsel çıkmış şekil; JRD'de
+        # kopuk paragraf kalıyordu). Yer değişmez: altyazı yine b'nin ardında.
         md = "![](a.jpeg)\n\n![](b.jpeg)\n\nFigure 1.1: Only one caption\n\nText.\n"
+        out = conv(md)
+        figs = _figures(out)
+        assert r"\caption" not in figs[0]
+        assert r"\caption*{Figure 1.1: Only one caption}" in figs[1]
+        assert out.count("Only one caption") == 1
+
+    def test_iki_gorsel_tek_altyazi_ote_yaninda_gorsel_belirsiz(self, conv):
+        md = ("![](a.jpeg)\n\n![](b.jpeg)\n\nFigure 1.1: Only one caption\n\n"
+              "![](c.jpeg)\n\nText.\n")
         out = conv(md)
         assert r"\caption" not in out and "Only one caption" in out
 

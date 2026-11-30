@@ -98,8 +98,8 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 try:
     from . import ayarlar, disk, donanim, durum, indirici, lisans, manifest
-    from .adimlar import (ADIMLAR, OGE_TUKETEN_ADIMLAR, TEKERLEK_ADIMI, TEKERLEK_TURU,
-                          paketler, tex)
+    from .adimlar import (ADIMLAR, OGE_LISTESI_TUKETEN_ADIMLAR, OGE_TUKETEN_ADIMLAR,
+                          TEKERLEK_ADIMI, TEKERLEK_TURU, paketler, tex)
     from .adimlar.ortak import (KOD_DOGRULAMA, KOD_INDIRME, KOD_MANIFEST, AdimHatasi,
                                 AdimSonucu, Baglam, IptalEdildi, gecen)
 except ImportError:  # düz betik olarak yüklendi (sys.path[0] = packaging/yonetici)
@@ -110,8 +110,8 @@ except ImportError:  # düz betik olarak yüklendi (sys.path[0] = packaging/yone
     import indirici  # type: ignore[no-redef]
     import lisans  # type: ignore[no-redef]
     import manifest  # type: ignore[no-redef]
-    from adimlar import (ADIMLAR, OGE_TUKETEN_ADIMLAR, TEKERLEK_ADIMI,  # type: ignore
-                         TEKERLEK_TURU, paketler, tex)
+    from adimlar import (ADIMLAR, OGE_LISTESI_TUKETEN_ADIMLAR,  # type: ignore
+                         OGE_TUKETEN_ADIMLAR, TEKERLEK_ADIMI, TEKERLEK_TURU, paketler, tex)
     from adimlar.ortak import (KOD_DOGRULAMA, KOD_INDIRME, KOD_MANIFEST,  # type: ignore
                                AdimHatasi, AdimSonucu, Baglam, IptalEdildi, gecen)
 
@@ -162,6 +162,7 @@ ADIM_ADLARI: Dict[str, str] = {
     "tex_algila_sina": "TeX şablon sınaması",
     "lisans_yaz": "Lisans dosyaları yazılıyor",
     "surya_manifest_yaz": "Model klasörleri denetleniyor",
+    "mlx_nicemle": "Model bu Mac için nicemleniyor",
     "dogrulama": "Doğrulanıyor",
 }
 
@@ -431,6 +432,10 @@ class Kurulum:
         adimlar = [a for a in (bilesen.get("adimlar") or []) if isinstance(a, Mapping)]
         tuketilen = {str(a["oge"]) for a in adimlar
                      if a.get("tur") in OGE_TUKETEN_ADIMLAR and a.get("oge")}
+        # B5: öğe listesini kendisi indirip tüketen adım (mlx_nicemle)
+        for a in adimlar:
+            if a.get("tur") in OGE_LISTESI_TUKETEN_ADIMLAR and isinstance(a.get("ogeler"), list):
+                tuketilen |= {str(k) for k in a["ogeler"]}
         if any(a.get("tur") == TEKERLEK_ADIMI for a in adimlar):
             tuketilen |= {str(o.get("kimlik")) for o in bilesen.get("ogeler") or []
                           if isinstance(o, Mapping) and o.get("tur") == TEKERLEK_TURU}
@@ -1178,7 +1183,7 @@ class Kurulum:
         """Başarılı işten sonra bu planın geçici dosyalarını siler.
 
         Başka bileşenlerin yarım ``.part`` dosyaları (ör. önceki bir işte
-        iptal edilen HY-MT) sürdürülebilsin diye korunur.
+        iptal edilen çeviri modeli) sürdürülebilsin diye korunur.
         """
         for grup in {str(a.get("grup")) for k in plan.get("bilesenler") or []
                      for a in self.bilesen(k).get("adimlar") or []

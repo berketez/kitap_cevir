@@ -6,7 +6,9 @@ Ne tarar (yalnız bu bilgisayar):
   çağrı anında okunur): ``config.json`` içeren MLX klasörleri ve ``*.gguf``
   dosyaları, derinlik ≤ ``DISCOVERY_MAX_DEPTH``. Başka yerdeki bir model
   ``models/`` altına sembolik bağla konur; bağ izlenir, gerçek yol ile
-  tekilleştirilir (``hymt-7b-mlx`` -> ``hymt-7b-mlx.nosync`` tek kayıt).
+  tekilleştirilir (``hymt-7b-mlx`` -> ``hymt-7b-mlx.nosync`` tek kayıt;
+  ``models/hymt2-7b`` bağı uygulama verisindeki Hy-MT2 klasörünü yerleşik
+  ``hymt2-7b`` kaydına bağlar, ``mlx:`` kimliğiyle ayrıca listelenmez).
   ``~/.lmstudio/models`` ve Hugging Face önbelleği TARANMAZ;
   ``config/mt_sources.json`` model klasörü ekleyemez.
 - **Sunucular:** Ollama (``/api/tags`` + ``/api/show`` + ``/api/ps``),
@@ -98,6 +100,7 @@ from .thinking import (
     template_text,
 )
 from .base import EngineSpec
+from .hymt import quant_variant_of
 from .contracts import (
     BACKEND_LABELS,
     BACKEND_LLAMACPP,
@@ -605,6 +608,24 @@ class MlxInfo:
     reasoning: Optional[bool] = None
     kv: Optional[hardware.KvShape] = None   # config.json'dan KV şekli (donanım kapısı)
     thinking: Optional[ThinkingProfile] = None   # sohbet şablonundan (G2b-1)
+    # B5 (2026-11-11): diskte olup mlx-lm'in YÜKLEMEDİĞİ bayt (bağlı gömmenin
+    # lm_head.weight kopyası; hardware.tied_head_duplicate_bytes). Kapı ağırlığı
+    # size_bytes - bu; ekranda görünen boyut diskteki toplam kalır.
+    unloaded_bytes: int = 0
+
+
+# Hugging Face parçalı ağırlıklarının dizini (weight_map: tensör adı -> parça).
+MLX_INDEX_FILE = "model.safetensors.index.json"
+
+
+def _index_weight_names(path: Path) -> List[str]:
+    """``model.safetensors.index.json`` ``weight_map`` tensör adları; yoksa boş."""
+    try:
+        data = _read_json(path / MLX_INDEX_FILE)
+    except (OSError, ValueError):
+        return []
+    weight_map = data.get("weight_map") if isinstance(data, dict) else None
+    return [str(k) for k in weight_map] if isinstance(weight_map, dict) else []
 
 
 def _read_json(path: Path) -> Any:
@@ -689,6 +710,9 @@ def inspect_mlx_dir(path: Path) -> MlxInfo:
     model_type = ""
     detail = ""
     kv = hardware.kv_shape_from_hf_config(config)
+    unloaded = hardware.tied_head_duplicate_bytes(config, _index_weight_names(path)) \
+        if size is not None and isinstance(config, dict) else 0
+    unloaded = unloaded if size is not None and unloaded < size else 0
     if config is not None and not isinstance(config, dict):
         # JSON ama nesne değil (liste, sayı): mimari okunamaz — "mlx-lm bu
         # mimariyi tanımıyor ()" yanıltıcıydı (F4-14).
@@ -707,11 +731,11 @@ def inspect_mlx_dir(path: Path) -> MlxInfo:
     thinking = _mlx_thinking(path)
     if missing:
         return MlxInfo(False, MSG_MLX_INCOMPLETE.format(missing=", ".join(missing), path=path),
-                       model_type, detail, size, reasoning, kv, thinking)
+                       model_type, detail, size, reasoning, kv, thinking, unloaded)
     if mlx_arch_supported(model_type) is False:
         return MlxInfo(False, MSG_MLX_ARCH_UNSUPPORTED.format(arch=model_type),
-                       model_type, detail, size, reasoning, kv, thinking)
-    return MlxInfo(True, "", model_type, detail, size, reasoning, kv, thinking)
+                       model_type, detail, size, reasoning, kv, thinking, unloaded)
+    return MlxInfo(True, "", model_type, detail, size, reasoning, kv, thinking, unloaded)
 
 
 def _mlx_dir_for(spec: EngineSpec, root: Path) -> Optional[Path]:
@@ -724,12 +748,21 @@ def _mlx_dir_for(spec: EngineSpec, root: Path) -> Optional[Path]:
 
 
 def _mlx_missing(spec: EngineSpec, root: Path) -> Tuple[str, str]:
-    """(neden, ipucu) — MLX klasörü bulunamadı."""
+    """(neden, ipucu) — MLX klasörü bulunamadı.
+
+    İpucu dönüştürme komutudur (çalışan Python'un yanındaki tam yolla; paketli
+    kurulumda komut PATH'te değildir). Yerleşik tam model bu Mac'e
+    sığmayacaksa ipucu onun yerine küçük sürümün önerisidir
+    (``missing_model_advice``).
+    """
     engine = registry.ENGINE_FORMATS[spec.format](spec)
     expected = Path(spec.path) if spec.path else root / (spec.local_dir or f"{spec.name}-mlx")
-    hint = engine.convert_hint(root) if (spec.model_id and not spec.path) else ""
     if spec.source == SPEC_SOURCE_BUILTIN:
-        return MSG_BUILTIN_MISSING.format(path=expected), engine.convert_hint(root)
+        hint = (missing_model_advice(spec.name)
+                or _convert_command_path(engine.convert_hint(root)))
+        return MSG_BUILTIN_MISSING.format(path=expected), hint
+    hint = (_convert_command_path(engine.convert_hint(root))
+            if (spec.model_id and not spec.path) else "")
     return MSG_MLX_MISSING.format(path=expected), hint
 
 
@@ -743,11 +776,21 @@ _GGUF_STRING, _GGUF_ARRAY = 8, 9
 _GGUF_SUPPORTED_VERSIONS = (2, 3)
 _GGUF_KEYS = {"general.architecture", "general.type", "general.name", "general.size_label",
               "tokenizer.chat_template", "split.count", "split.no"}
-# Donanım kapısı: KV şekli için mimari önekli sayısal anahtarlar (dizi değerler
-# okunmaz; o zaman şekil yedek orana düşer).
+# Donanım kapısı: KV şekli için mimari önekli anahtarlar. B5 (2026-11-11, Ek 1):
+# kayan pencere anahtarları da okunur ve katman başına SAYI dizileri
+# (head_count_kv, sliding_window_pattern; Gemma 4) en çok _GGUF_KV_ARRAY_MAX
+# öğeyle değer olarak tutulur: KV katman katman toplanır (hardware._per_layer_shape;
+# Ollama'nın ayrıntılı /api/show yoluyla aynı hüküm, MT-11). Daha uzun dizi
+# atlanır (None: şekil bilinmiyor, oran yedeği).
 _GGUF_KV_SUFFIXES = (".block_count", ".attention.head_count", ".attention.head_count_kv",
                      ".attention.key_length", ".attention.value_length", ".embedding_length",
-                     ".context_length", ".attention.kv_lora_rank")
+                     ".context_length", ".attention.kv_lora_rank",
+                     ".attention.sliding_window", ".attention.sliding_window_pattern",
+                     ".attention.key_length_swa", ".attention.value_length_swa")
+# Katman başına dizinin okunan en büyük boyu: bilinen en derin modellerin katman
+# sayısının (≤ 200) çok üstünde; başlıktaki sözcük dağarcığı dizilerine (yüz binlerce
+# öğe) karışmaz, onlar zaten tutulmayan anahtarlardadır.
+_GGUF_KV_ARRAY_MAX = 1024
 _GGUF_MAX_ARRAY_DEPTH = 2
 
 
@@ -773,6 +816,7 @@ class GgufMeta:
     kv: Optional[hardware.KvShape] = None   # KV şekli (donanım kapısı); yoksa None
     context_length: int = 0       # <mimari>.context_length; yoksa 0
     thinking: Optional[ThinkingProfile] = None   # sohbet şablonundan (G2b-1); hatalıysa None
+    hymt_template: bool = False   # sohbet şablonu HY-MT ailesinin (B4; biçim tespiti)
 
     @property
     def is_projector(self) -> bool:
@@ -830,9 +874,14 @@ class _GgufReader:
             etype = self.u32()
             count = self.u64()
             if etype in _GGUF_SCALARS:
-                total = count * struct.calcsize(_GGUF_SCALARS[etype])
+                width = struct.calcsize(_GGUF_SCALARS[etype])
+                total = count * width
                 if total > self.remaining():
                     raise _GgufError("dizi dosyadan büyük")
+                if keep and depth == 0 and count <= _GGUF_KV_ARRAY_MAX:
+                    # B5: katman başına sayı dizisi (KV şekli) değer olarak döner
+                    fmt = _GGUF_SCALARS[etype]
+                    return [struct.unpack(fmt, self.read(width))[0] for _ in range(count)]
                 self.skip(total)
             elif etype == _GGUF_STRING:
                 if count * 8 > self.remaining():
@@ -901,7 +950,46 @@ def _read_gguf_cached(path: str, size: int, mtime_ns: int) -> GgufMeta:
         thinking=template_profile(template if has_template else None, backend=BACKEND_LLAMACPP,
                                   soft_switch=qwen3_soft_switch(
                                       [os.path.basename(path), text("general.name")])),
+        hymt_template=has_template and _is_hymt_template(template),
     )
+
+
+def _is_hymt_template(template: Any) -> bool:
+    from .llamacpp_backend import is_hymt_template   # çağrı anında (hafif; döngü yok)
+    return is_hymt_template(template)
+
+
+def model_format_hint(path: Path) -> Tuple[str, str]:
+    """``models/`` girdisinin (GGUF dosyası ya da MLX klasörü) biçimi ve HY-MT istem profili.
+
+    B4 (2026-11-11; Ek 1 "tak-çıkar"): biçim yalnız dosya adından değil üst
+    veriden de tanınır — HY-MT ailesi (``FORMAT_HYMT``): ad (dosya / klasör adı
+    ya da GGUF ``general.name``) HY-MT diyor YA DA sohbet şablonu HY-MT
+    ailesinin özel belirteçlerini taşıyor; aksi genel sohbet (``FORMAT_CHAT``).
+    Profil yalnız addan (``hymt.guess_hymt_profile``: Hy-MT2 -> "hymt2"; ad
+    bilgi vermiyorsa "" = HY-MT 1.5 biçimi, bugünkü varsayılan). Dosya/klasör
+    yoksa ya da okunamazsa yalnız ad kuralı (``guess_format``). Model YÜKLENMEZ
+    (GGUF'ta yalnız başlık, MLX'te yalnız şablon dosyaları okunur).
+    """
+    from .hymt import guess_hymt_profile   # çağrı anında (registry -> hymt döngüsü yok)
+    path = Path(path)
+    names = [_strip_nosync(path.name)]
+    family = False
+    try:
+        if path.is_file() and path.name.lower().endswith(GGUF_SUFFIX):
+            meta = read_gguf_meta(path)
+            if not meta.error:
+                names.append(meta.name)
+                family = meta.hymt_template
+        elif path.is_dir():
+            family = _is_hymt_template(_mlx_template(path))
+    except OSError:
+        family = False
+    named = [n for n in names if n and guess_format(n) == FORMAT_HYMT]
+    if not named and not family:
+        return FORMAT_CHAT, ""
+    profile = next((guess_hymt_profile(n) for n in named if guess_hymt_profile(n)), "")
+    return FORMAT_HYMT, profile
 
 
 def read_gguf_meta(path: Path) -> GgufMeta:
@@ -1043,7 +1131,8 @@ def _mlx_mem(info: "MlxInfo", spec: Optional[EngineSpec] = None, fmt: str = "") 
     if fmt != FORMAT_HYMT and profile is not None and profile.cls == THINKING_ALWAYS:
         from .backends import resolve_think_cap
         think = resolve_think_cap(spec)
-    return _MemInput(info.size_bytes, info.kv, hardware.MODE_BATCHED, think_tokens=think)
+    weights = info.size_bytes - info.unloaded_bytes if info.size_bytes is not None else None
+    return _MemInput(weights, info.kv, hardware.MODE_BATCHED, think_tokens=think)
 
 
 def _mem_fit(mem: Optional[_MemInput],
@@ -1068,6 +1157,166 @@ def _server_mem(size: Optional[int], loaded: Optional[bool],
                      server_managed=True, loaded=loaded)
 
 
+# Tam model sığmadığında önerilen küçük sürüm (registry.SMALLER_VARIANT).
+MSG_SMALLER_VARIANT = ("Bu Mac için {label} önerilir: aynı modelin daha az bellek "
+                       "isteyen sürümü.")
+MSG_SMALLER_VARIANT_INSTALLED = " Kurulu; model listesinden seçebilirsiniz."
+MSG_SMALLER_VARIANT_CONVERT = " Kurmak için: {command}"
+MSG_SMALLER_VARIANT_GUIDE = " Nasıl kurulacağı Kullanma Kılavuzu'nda anlatılır."
+_CONVERT_COMMAND = "mlx_lm.convert"
+
+
+def _convert_command_path(command: str) -> str:
+    """Dönüştürme komutunun başındaki ``mlx_lm.convert``'i çalışan Python'un
+    yanındaki tam yola çevir (paketli kurulumda komut PATH'te değildir)."""
+    if not command.startswith(_CONVERT_COMMAND + " "):
+        return command
+    sibling = Path(sys.executable).parent / _CONVERT_COMMAND
+    if not sibling.is_file():
+        return command
+    import shlex
+
+    return shlex.quote(str(sibling)) + command[len(_CONVERT_COMMAND):]
+
+
+def _smaller_variant_fit(base: EngineSpec, variant: EngineSpec, root: Path,
+                         hw: Optional[hardware.HardwareInfo]) -> Optional[hardware.MemoryFit]:
+    """Küçük sürümün bu Mac'teki bellek hükmü; hesaplanamazsa None.
+
+    Kuruluysa kendi dosyalarından; değilse tam modelin ``config.json``'ından
+    nicemli ağırlık formülüyle (``hardware.mlx_quantized_weights_bytes``).
+    """
+    directory = _mlx_dir_for(variant, root)
+    if directory is not None:
+        return _mem_fit(_mlx_mem(inspect_mlx_dir(directory), variant, variant.format), hw)
+    quant = quant_variant_of(variant)
+    base_dir = _mlx_dir_for(base, root)
+    if quant is None or base_dir is None:
+        return None
+    try:
+        config = _read_json(base_dir / MLX_CONFIG_FILE)
+    except (OSError, ValueError):
+        return None
+    weights = hardware.mlx_quantized_weights_bytes(config, *quant)
+    if weights is None:
+        return None
+    info = inspect_mlx_dir(base_dir)
+    return hardware.assess(weights, info.kv, mode=hardware.MODE_BATCHED, hw=hw)
+
+
+def smaller_variant_advice(engine_id: str,
+                           hw: Optional[hardware.HardwareInfo] = None) -> str:
+    """Tam model bu Mac'e sığmıyorsa önerilecek küçük sürümün iletisi; yoksa "".
+
+    Öneri yalnız küçük sürüm bu Mac'e sığıyorsa verilir (sığmayan bir modeli
+    önermek kullanıcıyı boşa uğraştırır). Kuruluysa "listeden seçin", değilse
+    dönüştürme komutu eklenir. Ağsızdır; model yüklemez.
+    """
+    variant_name = registry.SMALLER_VARIANT.get(str(engine_id))
+    if not variant_name:
+        return ""
+    try:
+        base = registry.resolve_spec(engine_id)
+        variant = registry.resolve_spec(variant_name)
+    except ValueError:
+        return ""
+    if base.backend != BACKEND_MLX or variant.backend != BACKEND_MLX:
+        return ""
+    root = Path(os.path.abspath(str(registry.MODELS_DIR)))
+    fit = _smaller_variant_fit(base, variant, root, hw)
+    if fit is None or fit.fits is not True:
+        return ""
+    advice = MSG_SMALLER_VARIANT.format(label=_base_label(variant))
+    if _mlx_dir_for(variant, root) is not None:
+        return advice + MSG_SMALLER_VARIANT_INSTALLED
+    engine = registry.ENGINE_FORMATS[variant.format](variant)
+    command = _convert_command_path(engine.convert_hint(root))
+    return advice + MSG_SMALLER_VARIANT_CONVERT.format(command=command)
+
+
+def smaller_variant_note(local_dir: str, config: Any, kv: Optional[hardware.KvShape],
+                         hw: Optional[hardware.HardwareInfo] = None) -> str:
+    """Kurulum sihirbazı için küçük sürüm önerisi: model İNMEDEN; yoksa "".
+
+    ``local_dir`` tam modelin ``models/`` altındaki klasör adı, ``config`` onun
+    ``config.json`` alanlarıdır (sihirbazda manifestten gelir). Küçük sürümün
+    ağırlığı nicemleme formülüyle hesaplanır; öneri yalnız bu Mac'e sığıyorsa
+    verilir. Komut yazılmaz (kurulum henüz bitmemiştir): kılavuza yönlendirir.
+    """
+    for base_name, variant_name in registry.SMALLER_VARIANT.items():
+        base = registry.BUILTIN_SPECS.get(base_name)
+        variant = registry.BUILTIN_SPECS.get(variant_name)
+        if base is None or variant is None or base.local_dir != local_dir:
+            continue
+        quant = quant_variant_of(variant)
+        if quant is None:
+            return ""
+        weights = hardware.mlx_quantized_weights_bytes(config, *quant)
+        if weights is None:
+            return ""
+        fit = hardware.assess(weights, kv, mode=hardware.MODE_BATCHED, hw=hw)
+        if fit.fits is not True:
+            return ""
+        return MSG_SMALLER_VARIANT.format(label=_base_label(variant)) + MSG_SMALLER_VARIANT_GUIDE
+    return ""
+
+
+def missing_model_advice(engine_id: str, hw: Optional[hardware.HardwareInfo] = None, *,
+                         command: bool = True) -> str:
+    """Tam model KURULU DEĞİLKEN ve bu Mac'e sığmayacaksa küçük sürümün iletisi; yoksa "".
+
+    Hüküm model İNMEDEN, tam modelin yayımlanmış config alanlarından verilir
+    (``registry.BUILTIN_MODEL_CONFIGS``; ağırlık ve KV ``core.hardware``
+    formülleriyle). Alanlar bilinmiyorsa, hüküm verilemiyorsa ya da tam model
+    sığıyorsa "" (tam modelin dönüştürme komutu kalır). Küçük sürüm de
+    sığmıyorsa önerilmez. Küçük sürüm kuruluysa "listeden seçin"; değilse
+    *command* ise dönüştürme komutu (çalışan Python'un yanındaki tam yol)
+    eklenir. Ağsızdır; model yüklemez.
+    """
+    variant_name = registry.SMALLER_VARIANT.get(str(engine_id))
+    config = registry.BUILTIN_MODEL_CONFIGS.get(str(engine_id))
+    if not variant_name or not isinstance(config, dict):
+        return ""
+    try:
+        base = registry.resolve_spec(engine_id)
+        variant = registry.resolve_spec(variant_name)
+    except ValueError:
+        return ""
+    quant = quant_variant_of(variant)
+    if base.backend != BACKEND_MLX or variant.backend != BACKEND_MLX or quant is None:
+        return ""
+    counts = hardware.dense_parameter_counts(config)
+    item = hardware._weight_dtype_bytes(config)
+    kv = hardware.kv_shape_from_hf_config(config)
+    if counts is None or not item:
+        return ""
+    full = hardware.assess(sum(counts) * item, kv, mode=hardware.MODE_BATCHED, hw=hw)
+    if full.fits is not False:
+        return ""
+    weights = hardware.mlx_quantized_weights_bytes(config, *quant)
+    if weights is None:
+        return ""
+    if hardware.assess(weights, kv, mode=hardware.MODE_BATCHED, hw=hw).fits is not True:
+        return ""
+    advice = MSG_SMALLER_VARIANT.format(label=_base_label(variant))
+    root = Path(os.path.abspath(str(registry.MODELS_DIR)))
+    if _mlx_dir_for(variant, root) is not None:
+        return advice + MSG_SMALLER_VARIANT_INSTALLED
+    if not command:
+        return advice
+    engine = registry.ENGINE_FORMATS[variant.format](variant)
+    command_text = _convert_command_path(engine.convert_hint(root))
+    return advice + MSG_SMALLER_VARIANT_CONVERT.format(command=command_text)
+
+
+def too_big_reason(engine_id: str, fit: hardware.MemoryFit,
+                   hw: Optional[hardware.HardwareInfo] = None) -> str:
+    """"Bu Mac'e sığmaz" nedeni + varsa küçük sürüm önerisi (CLI ve arayüz aynı metin)."""
+    reason = hardware.too_big_message(fit)
+    advice = smaller_variant_advice(engine_id, hw)
+    return f"{reason} {advice}" if advice else reason
+
+
 def _finish(model: DiscoveredModel, mem: Optional[_MemInput]) -> DiscoveredModel:
     """Kayda donanım hükmünü uygula (yalnız kullanılabilir kaydı kapatır).
 
@@ -1082,7 +1331,7 @@ def _finish(model: DiscoveredModel, mem: Optional[_MemInput]) -> DiscoveredModel
     if usable and not gate.allowed:
         usable, reason = False, gate.reason
     elif usable and hardware.blocks(fit):
-        usable, reason = False, hardware.too_big_message(fit)
+        usable, reason = False, too_big_reason(model.engine_id, fit, gate.hardware)
     values = {f.name: getattr(model, f.name) for f in fields(DiscoveredModel)}
     values.update(usable=usable, reason=reason)
     if fit is None:
@@ -1090,11 +1339,16 @@ def _finish(model: DiscoveredModel, mem: Optional[_MemInput]) -> DiscoveredModel
     return MemoryAssessedModel(**values, memory=fit)
 
 
-def _gguf_context(spec: Optional[EngineSpec] = None) -> int:
-    """llama.cpp arka ucunun bağlamı: options.n_ctx ya da MT_CONTEXT_TOKENS
-    (llamacpp_backend ile aynı kural; KV bu uzunlukta baştan ayrılır)."""
+def _gguf_context(spec: Optional[EngineSpec] = None,
+                  meta: Optional["GgufMeta"] = None) -> int:
+    """llama.cpp arka ucunun bağlamı: options.n_ctx ya da MT_CONTEXT_TOKENS, GGUF
+    eğitim bağlamıyla sınırlı (B4, 2026-11-11). Arka ucun KENDİ fonksiyonu
+    (``llamacpp_backend.resolve_n_ctx``): KV tahmini gerçek ayırmayla aynı
+    uzunlukta yapılır (KV bu uzunlukta baştan ayrılır)."""
+    from .llamacpp_backend import resolve_n_ctx   # çağrı anında (hafif; döngü yok)
     options = spec.options if spec is not None and isinstance(spec.options, dict) else {}
-    return _positive_size(options.get("n_ctx")) or int(MT_CONTEXT_TOKENS)
+    train = meta.context_length if meta is not None and not meta.error else None
+    return resolve_n_ctx(options, train)
 
 
 def _ollama_mem(item: Optional[dict], show: Any,
@@ -1219,13 +1473,14 @@ def _scan_files(root: Path, excluded: Dict[str, str], llama_ok: bool
             continue   # kayıtlı motorun klasörü ayrıca listelenmez (kendi kaydıyla görünür)
         info = inspect_mlx_dir(directory)
         label = _strip_nosync(directory.name)
+        fmt, _ = model_format_hint(directory)   # B4: ad + şablon (Ek 1)
         mlx_models.append(_finish(DiscoveredModel(
             engine_id=_file_engine_id(PREFIX_MLX, directory, root), label=label,
-            source=SOURCE_MLX, backend=BACKEND_MLX, format_guess=guess_format(label),
+            source=SOURCE_MLX, backend=BACKEND_MLX, format_guess=fmt,
             usable=info.usable, reason=info.reason, size_bytes=info.size_bytes,
             detail=info.detail, location=str(directory), reasoning=info.reasoning,
-            **_thinking_fields(info.thinking, guess_format(label))),
-            _mlx_mem(info, fmt=guess_format(label))))
+            **_thinking_fields(info.thinking, fmt)),
+            _mlx_mem(info, fmt=fmt)))
 
     gguf_models: List[DiscoveredModel] = []
     engine_files: Dict[str, str] = {}     # sayıma giren kayıtlı motor dosyaları
@@ -1254,13 +1509,14 @@ def _scan_files(root: Path, excluded: Dict[str, str], llama_ok: bool
         except OSError:
             size = None
         stem, quant = _gguf_display(path)
+        fmt, _ = model_format_hint(path)   # B4: ad + general.name + şablon (Ek 1)
         gguf_models.append(_finish(DiscoveredModel(
             engine_id=_file_engine_id(PREFIX_GGUF, path, root), label=stem,
-            source=SOURCE_GGUF, backend=BACKEND_LLAMACPP, format_guess=guess_format(path.name),
+            source=SOURCE_GGUF, backend=BACKEND_LLAMACPP, format_guess=fmt,
             usable=reason is None, reason=reason or "", size_bytes=size,
             detail=_join_detail(meta.size_label, quant), location=str(path),
-            reasoning=meta.reasoning, **_thinking_fields(meta.thinking, guess_format(path.name))),
-            _MemInput(size, meta.kv, hardware.MODE_CONTEXT, _gguf_context())))
+            reasoning=meta.reasoning, **_thinking_fields(meta.thinking, fmt)),
+            _MemInput(size, meta.kv, hardware.MODE_CONTEXT, _gguf_context(meta=meta))))
 
     # F4-08: sayım models/'daki TÜM MLX klasörleridir; yerleşik / kayıtlı
     # motorun klasörü "mlx:" kaydı olarak ayrıca listelenmez ama sayılır
@@ -1497,8 +1753,15 @@ def _run_probe(kind: str, url: str, timeout: float, sources: Optional[SourcesCon
 def _server_miss(kind: str, spec: EngineSpec, sources: Optional[SourcesConfig]) -> str:
     if kind == SOURCE_LMSTUDIO:
         return MSG_LMSTUDIO_NOT_LOADED.format(model=spec.model)
-    server = (SOURCE_STATUS_LABELS[SOURCE_OLLAMA] if kind == SOURCE_OLLAMA
-              else _openai_server_name(spec.base_url, sources))
+    if kind == SOURCE_OLLAMA:
+        server = SOURCE_STATUS_LABELS[SOURCE_OLLAMA]
+    elif any(s.url == spec.base_url for s in (sources.openai_servers if sources else ())):
+        server = _openai_server_name(spec.base_url, sources)
+    else:
+        # B4 (2026-11-11): adsız genel sunucu arka ucun iletisiyle AYNI ad
+        # (host:port; ``OpenAIBackend.server_name``) — ön kontrol ile koşu içi
+        # ileti aynı olsun, "… sunucu (…) sunucusunda yok" tekrarı olmasın.
+        server = _host_port(spec.base_url)
     return MSG_MODEL_NOT_ON_SERVER.format(model=spec.model, server=server)
 
 
@@ -1514,6 +1777,17 @@ def _probe_lookup(kind: str, probe: _Probe, model: str) -> Optional[DiscoveredMo
 # ---------------------------------------------------------------------------
 def _registered_specs() -> List[EngineSpec]:
     return list(registry.available_engines().values())
+
+
+def _hidden_legacy(spec: EngineSpec, root: Path) -> bool:
+    """Eski yerleşik motor (registry.LEGACY_BUILTINS) kurulu değilse listelenmez (A1).
+
+    HY-MT 1.5 eski kurulumlar için kayıtlıdır: klasörü varsa her zamanki gibi
+    listelenir; yoksa kurulu olmayan herkese "kurulu değil" satırı
+    gösterilmez. ``check_engine`` bu kimliği yine denetler (neden verir).
+    """
+    return (spec.source == SPEC_SOURCE_BUILTIN and spec.name in registry.LEGACY_BUILTINS
+            and spec.backend == BACKEND_MLX and _mlx_dir_for(spec, root) is None)
 
 
 def _registered_realpaths(specs: Sequence[EngineSpec], root: Path) -> Dict[str, str]:
@@ -1564,7 +1838,7 @@ def _registered_model(spec: EngineSpec, root: Path, llama_ok: bool,
                                                           spec.format),
                                        **common),
                        _MemInput(size, meta.kv if meta else None, hardware.MODE_CONTEXT,
-                                 _gguf_context(spec)))
+                                 _gguf_context(spec, meta)))
     kind = _server_kind(spec)
     probe = probes.get((kind, spec.base_url))
     if probe is None or not probe.ok:
@@ -1610,8 +1884,9 @@ def discover_all(*, http_timeout: float = DISCOVERY_HTTP_TIMEOUT_S,
 
     Sıra: yerleşik, kayıtlı (mt_engines.json), MLX, GGUF, Ollama, LM Studio,
     OpenAI uyumlu sunucular. Sunucu kapalıysa o sunucunun modeli yoktur;
-    yalnız ``sources``'ta durum satırı. Yerleşik motor her zaman listededir
-    (kullanılamıyorsa nedeniyle).
+    yalnız ``sources``'ta durum satırı. Varsayılan yerleşik motor her zaman
+    listededir (kullanılamıyorsa nedeniyle); eski yerleşik motor
+    (``registry.LEGACY_BUILTINS``, HY-MT 1.5) yalnız kuruluysa (A1).
     """
     sources = load_sources(sources_path) if sources_path is not None else load_sources()
     root = Path(os.path.abspath(str(models_dir if models_dir is not None
@@ -1643,7 +1918,8 @@ def discover_all(*, http_timeout: float = DISCOVERY_HTTP_TIMEOUT_S,
         probes = {key: fut.result() for key, fut in probe_futures.items()}
 
     models: List[DiscoveredModel] = [
-        _registered_model(spec, root, llama_ok, probes, sources) for spec in specs]
+        _registered_model(spec, root, llama_ok, probes, sources) for spec in specs
+        if not _hidden_legacy(spec, root)]
     models += mlx_models + gguf_models
     statuses: List[SourceStatus] = [mlx_status, gguf_status]
     for key in dict.fromkeys(listed):
@@ -1679,7 +1955,7 @@ def _spec_problem(spec: EngineSpec, http_timeout: float
         if reason:
             return reason, "", None
         return None, "", _MemInput(_gguf_size(path), meta.kv if meta else None,
-                                   hardware.MODE_CONTEXT, _gguf_context(spec))
+                                   hardware.MODE_CONTEXT, _gguf_context(spec, meta))
     started = time.monotonic()
 
     def remaining() -> float:
@@ -1771,7 +2047,7 @@ def check_engine(engine_id: str, *,
     fit = _mem_fit(mem, gate.hardware)
     if hardware.blocks(fit):
         return EngineCheck(engine_id=engine_id, ok=False, label=label,
-                           reason=hardware.too_big_message(fit))
+                           reason=too_big_reason(engine_id, fit, gate.hardware))
     # MT-12: sunucu modelinin kaba tahmini "sığmayabilir" diyorsa engel değil uyarı.
     warning = hardware.fit_warning(fit)
     if warning:
@@ -1795,7 +2071,8 @@ def _local_mem(spec: EngineSpec) -> Optional[_MemInput]:
         meta = read_gguf_meta(path)
         if meta.error:
             return None
-        return _MemInput(_gguf_size(path), meta.kv, hardware.MODE_CONTEXT, _gguf_context(spec))
+        return _MemInput(_gguf_size(path), meta.kv, hardware.MODE_CONTEXT,
+                         _gguf_context(spec, meta))
     return None
 
 
@@ -1833,7 +2110,7 @@ def hardware_check(engine_id: str, *, hint: str = "") -> EngineCheck:
     fit = _mem_fit(_local_mem(spec), gate.hardware)
     if hardware.blocks(fit):
         return EngineCheck(engine_id=engine_id, ok=False, label=label,
-                           reason=hardware.too_big_message(fit))
+                           reason=too_big_reason(engine_id, fit, gate.hardware))
     return EngineCheck(engine_id=engine_id, ok=True, label=label)
 
 

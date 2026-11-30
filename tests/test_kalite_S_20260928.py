@@ -193,12 +193,16 @@ class TestR6cGeriEkleme:
         assert out == _R6C_TR
         assert fixes == []
 
-    def test_gercekten_eksik_ifade_duzyaziya_eklenir(self):
+    def test_gercekten_eksik_ifade_eklenmez_raporlanir(self, caplog):
+        # Çevrilmiş cümlede eksik formülün yeri bilinemez; sezgisel ekleme
+        # display'in öbür yanına taşınmış formülü ikinci kez basıyordu.
+        # Formül eklenmez, günlüğe yazılır (kayıp QC'de görünür).
         en = "The value $v$ grows with $t$ here.\nNext line."
         tr = "Değer zamanla artar.\nSonraki satır."
-        out, fixes = _restore(en, tr, "en=2,tr=0")
-        assert "$v$" in out.split("\n")[0] and "$t$" in out.split("\n")[0]
-        assert fixes and fixes[0].method == "restore"
+        with caplog.at_level("WARNING", logger="latex_pipeline.autofix"):
+            out, fixes = _restore(en, tr, "en=2,tr=0")
+        assert out == tr and fixes == []
+        assert "$v$" in caplog.text and "$t$" in caplog.text
 
     @pytest.mark.parametrize("expr,ok", [
         ("{}^{1}", False),

@@ -52,7 +52,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +166,10 @@ OK_DOKUNMA_PT = 0.6
 DIKEY_CIZGILER = frozenset("|∣│")
 # Sayı belirteci: rakam grupları ve aralarındaki tek ayraç ("0.24", "1,5").
 _SAYI_RE = re.compile(r"\d+(?:[.,]\d+)*")
+# C5/B-19 (2026-11-11): matematikte kaynağa geri getirilen ondalık virgül.
+# Küme içindeki virgül TeX'te sıradan simgedir (ardına boşluk konmaz);
+# şablonun akıllı virgülüne bağlı kalmaz ("3{,}3", G1c düz ifadesiyle aynı).
+MATEMATIK_ONDALIK_VIRGUL = "{,}"
 # RAPOR MT-8 (FX2): TeX matematik italiği yazı tipleri (Computer Modern /
 # Latin Modern math italic). Bu yazı tipindeki harf yalnız matematikte
 # kullanılır; Marker onu Markdown italiği ("d*t*", "*w*") yazınca dönüştürücü
@@ -382,6 +386,84 @@ def _pdf_akisi_kur(pdf_path: str) -> Optional[_PdfAkis]:
         _AKIS_ONBELLEGI.clear()
         _AKIS_ONBELLEGI[anahtar] = _pdf_akisi_kur_ham(pdf_path)
     return _AKIS_ONBELLEGI[anahtar]
+
+
+def metin_katmani_var(pdf_path: Optional[str]) -> bool:
+    """PDF'in kullanılabilir bir metin katmanı var mı? Taranmış (yalnız
+    görüntü) PDF'te, açılamayan ya da parolalı dosyada ``False``. Sonuç
+    ``_pdf_akisi_kur`` önbelleğinden gelir; dönüştürücü aynı akışı yeniden
+    kurmaz."""
+    if not pdf_path:
+        return False
+    try:
+        return _pdf_akisi_kur(str(pdf_path)) is not None
+    except Exception:  # noqa: BLE001 - okunamayan PDF metinsiz sayılır
+        return False
+
+
+def taranmis_pdf(pdf_path: Optional[str]) -> bool:
+    """PDF taranmış mı (Marker sayfaları OCR'dan geçirir)?
+
+    Kullanılabilir metin katmanı yok (``metin_katmani_var`` False) ve en az
+    bir sayfada OCR'ın okuyacağı bir şey (görüntü ya da çizim) var. Metin
+    katmanlı PDF'te içerik OCR uydurması olamaz; hiçbir görüntüsü ve çizimi
+    olmayan (boş) PDF'te de OCR çalışmamıştır. Açılamayan PDF'te ``False``.
+    """
+    if not pdf_path or metin_katmani_var(pdf_path):
+        return False
+    try:
+        import fitz  # PyMuPDF
+        doc = fitz.open(str(pdf_path))
+    except Exception:  # noqa: BLE001 - açılamayan PDF taranmış sayılmaz
+        return False
+    try:
+        if getattr(doc, "needs_pass", False):
+            return False
+        for page in doc:
+            try:
+                if page.get_images(full=False) or page.get_drawings():
+                    return True
+            except Exception:  # noqa: BLE001 - tek sayfa okunamazsa sonrakine
+                continue
+        return False
+    finally:
+        doc.close()
+
+
+def kaynakta_var_denetcisi(pdf_path: Optional[str]) -> Optional[Callable[[str], bool]]:
+    """PDF'in metninde (görünmez metin dahil, bütün sayfalar) bir parçanın
+    geçip geçmediğini söyleyen işlev; PDF'te hiç metin yoksa ya da PDF
+    okunamıyorsa None. Karşılaştırma boşlukları teke indirerek yapılır."""
+    if not pdf_path:
+        return None
+    try:
+        import fitz  # PyMuPDF
+        with fitz.open(str(pdf_path)) as doc:
+            if getattr(doc, "needs_pass", False):
+                return None
+            metin = " ".join(page.get_text("text") for page in doc)
+    except Exception:  # noqa: BLE001 - okunamayan PDF: denetim yok
+        return None
+    duz = " ".join(metin.split())
+    if not duz:
+        return None
+
+    def kaynakta_var(parca: str) -> bool:
+        aranan = " ".join(str(parca).split())
+        return bool(aranan) and aranan in duz
+
+    return kaynakta_var
+
+
+def gorselsiz_dict(page) -> dict:
+    """``page.get_text("dict")``'in görüntü blokları olmayan hâli. Varsayılan
+    bayraklar her görüntünün verisini de çıkarır; taranmış kitapta bu sayfa
+    başına ~0,2 sn ve hiç kullanılmayan onlarca MB demektir (ölçüm: 386
+    sayfalık taramada iki adımda ~95 sn)."""
+    import fitz  # PyMuPDF
+    bayrak = getattr(fitz, "TEXTFLAGS_DICT", 0) & ~getattr(
+        fitz, "TEXT_PRESERVE_IMAGES", 0)
+    return page.get_text("dict", flags=bayrak)
 
 
 def _pdf_akisi_kur_ham(pdf_path: str) -> Optional[_PdfAkis]:
@@ -1527,6 +1609,430 @@ def _simge_ve_harf_duzelt(md: str, pdf: _PdfAkis, rapor: OnarimRaporu) -> str:
     return _uygula(md, duz, rapor) if duz else md
 
 
+# ---------------------------------------------------------------------------
+# A4 (2026-10-17): metne düşmüş satır içi matematik — şapka ve düz ifade
+# ---------------------------------------------------------------------------
+# Kanıt: YEREL_MODEL_BETA_CIKIS_RAPORU kusur #10 ("ˆp1", "i =1,2,...,n",
+# "n-1", "FV P"). Marker bu satır içi matematiği düz metne indiriyor;
+# dönüştürücü düz (dik) harf ve kısa çizgi basıyor, çevirmen de değişkeni
+# sözcük sanabiliyor. PDF'te harf TeX matematik italiğindeyse (CMMI/LMMath
+# Italic/MTMI) ve yalnız aşağıdaki kesin biçimlerde "$…$" içine alınır;
+# karakterler korunur (kayıpsızlık ağı: yalnız "$", "\hat{", "\bm{" ve
+# aralıklı şapka "ˆ" eklenir/atılır).
+
+# PDF'te şapka glifi (TeX \hat: CMR10 "ˆ", U+02C6; normalleştirmede yok sayılır).
+SAPKA = "ˆ"
+_SAPKA_ONCE_RE = re.compile(r"(?<![A-Za-z0-9ˆ~\\$])ˆ(?P<x>[A-Za-z])(?![A-Za-z0-9])")
+_SAPKA_SONRA_RE = re.compile(r"(?<![A-Za-z0-9ˆ~\\$])(?P<x>[A-Za-z])ˆ(?![A-Za-z0-9ˆ])")
+# Kalın matematik italiği (TeX \bm / \boldsymbol: CMMIB10).
+KALIN_MATEMATIK_FONT_RE = re.compile(r"(?:^|\+)(?:CMMIB|MTMIB)\d*|Bold", re.IGNORECASE)
+# Düz değişkenli ifade: tek harf ya da sayı belirteçleri işleçle bağlı
+# ("n-1", "i = 1", "k+1", "p < 0.001"); ardından isteğe bağlı virgüllü
+# öğeler (sayı, üç nokta ya da yine işleçli ifade: "i =1,2,...,n",
+# "i=2,3,...,n-1", "e = 0.249, i = 17.14"); ya da arasında boşluk kalmış en
+# çok dört büyük harf ("FV P": PDF'te kerning boşluğu). Harf belirteci sözcük
+# olmamalı; ifade bir işlecin hemen önünde bitmemeli (yarıda kesilmesin).
+_IFADE_ISLEC = r"[=+−\-<>≤≥≠]"
+_IFADE_BELIRTEC = r"(?:[A-Za-z](?![A-Za-z])|\d+(?:[.,]\d+)*)"
+_IFADE_UC_NOKTA = r"(?:\.\.\.|…|\.[ ]\.[ ]\.)"
+_IFADE_OGE = (r"(?:" + _IFADE_BELIRTEC + r"(?:[ ]?" + _IFADE_ISLEC + r"[ ]?"
+              + _IFADE_BELIRTEC + r")*|" + _IFADE_UC_NOKTA + r")")
+_IFADE_GOVDE = (r"[A-Za-z](?![A-Za-z])(?:[ ]?" + _IFADE_ISLEC + r"[ ]?"
+                + _IFADE_BELIRTEC + r")+(?:[ ]?,[ ]?" + _IFADE_OGE + r")*")
+_DUZ_IFADE_RE = re.compile(
+    r"(?<![\w$\\/.\-−*`'’<>=+])"
+    r"(?P<e>" + _IFADE_GOVDE + r"|[A-Z]{1,3} [A-Z]{1,3}(?![A-Za-z]))"
+    r"(?![\w$\-−`<>=+_^]|[.,]\d|[ ]?" + _IFADE_ISLEC + r")")
+# Metin virgülüyle bölünen parçanın kendisi de ifade olmalı.
+_IFADE_PARCA_RE = re.compile(_IFADE_GOVDE)
+# Düz ifadede harf ve virgül dışında izin verilen karakterler (norm biçimi).
+_IFADE_ISARETLERI = frozenset("=+<>≤≥≠.")
+
+
+def _sapka_var(pdf: _PdfAkis, k: int) -> bool:
+    """PDF karakteri k'nin üstünde şapka (U+02C6) var mı? (Komşu karakter,
+    aynı satır, yatay ortası harfin genişliği içinde.)"""
+    for t in (k - 1, k - 2, k + 1, k + 2):
+        if 0 <= t < len(pdf.ch) and pdf.ch[t] == SAPKA \
+                and pdf.satir[t] == pdf.satir[k]:
+            orta = (pdf.x0[t] + pdf.x1[t]) / 2.0
+            genis = max(pdf.x1[k] - pdf.x0[k], 1.0)
+            if pdf.x0[k] - genis <= orta <= pdf.x1[k] + genis:
+                return True
+    return False
+
+
+def _sapka_duzelt(md: str, pdf: _PdfAkis, rapor: OnarimRaporu) -> str:
+    """"ˆp<sub>1</sub>" / "eˆ<sub>A</sub>" / "ˆn" -> "$\\hat{p}_{1}$" …:
+    PDF'te harfin üstünde şapka var ve harf matematik italiğinde."""
+    if SAPKA not in md:
+        return md
+    ak = _md_akisi_kur(md)
+    duz: List[Tuple[int, int, str, Degisiklik]] = []
+    for rx in (_SAPKA_ONCE_RE, _SAPKA_SONRA_RE):
+        for m in rx.finditer(md):
+            x = _md_indeksi(ak, m.start("x"))
+            if x is None or ak.sinif[x] != "N" or ak.etiket[x] != -1:
+                continue
+            pj = _md_den_pdf_e(pdf, ak, x, x + 1)
+            if pj is None:
+                rapor.atla("sapka_baglam_bulunamadi")
+                continue
+            k = pdf.kaynak[pj]
+            if not _sapka_var(pdf, k):
+                rapor.atla("sapka_pdfte_yok")
+                continue
+            if not MATEMATIK_ITALIK_FONT_RE.search(pdf.font[k]):
+                rapor.atla("sapka_matematik_yazi_tipi_degil")
+                continue
+            harf = m.group("x")
+            ic = f"\\bm{{{harf}}}" if KALIN_MATEMATIK_FONT_RE.search(pdf.font[k]) else harf
+            sonuc = _matematige_al(md, m.start(), m.end(), f"\\hat{{{ic}}}")
+            if sonuc is None:
+                rapor.atla("sapka_bitisik_matematik")
+                continue
+            son, yeni = sonuc
+            duz.append((m.start(), son, yeni, Degisiklik(
+                "sapka", m.start(), son, md[m.start():son], yeni, pdf.sayfa[k], k, k)))
+    return _uygula(md, duz, rapor) if duz else md
+
+
+def _duz_ifade_duzelt(md: str, pdf: _PdfAkis, rapor: OnarimRaporu) -> str:
+    """Düz metne inmiş kısa matematik ifadesi ("n-1", "i =1,2,...,n",
+    "FV P") -> "$…$". Kesinlik: ifade PDF'te iki yanlı benzersiz bağlamla
+    bulunur, tek satırdadır, simge değildir; HER harfi matematik
+    italiğindedir; Markdown'daki "-" PDF'te matematik eksisidir (U+2212;
+    metin tiresi "n-th" gibi sözcükleri ayırır).
+
+    Virgül: TeX matematiğinde virgül matematik italiği yazı tipindendir
+    (metinde düz). PDF'te düz yazı tipli virgül ifadeyi böler ("$e$ = 0.249,
+    $i$ = 17.14" -> iki ayrı matematik); sayı içindeki düz virgüllü ifadeye
+    ("R = 384,400": yazar sayıyı metin kipinde yazmış) dokunulmaz.
+    Matematikte sayı içi virgül (PDF'te ardında boşluk yok) "{,}" yazılır:
+    yoksa TeX virgülden sonra boşluk koyar."""
+    import bisect
+    if not any(MATEMATIK_ITALIK_FONT_RE.search(f) for f in set(pdf.font)):
+        return md
+    ak = _md_akisi_kur(md)
+    duz: List[Tuple[int, int, str, Degisiklik]] = []
+    for m in _DUZ_IFADE_RE.finditer(md):
+        s, e = m.span("e")
+        i0, i1 = bisect.bisect_left(ak.bas, s), bisect.bisect_left(ak.bas, e)
+        if i1 <= i0 or "".join(ak.norm[i0:i1]) != _norm_birlestir(md[s:e]):
+            continue   # bağlantı adresi, etiket, matematik içi
+        if any(ak.sinif[x] != "N" or ak.etiket[x] != -1 for x in range(i0, i1)):
+            continue
+        j = _md_den_pdf_e(pdf, ak, i0, i1)
+        if j is None:
+            rapor.atla("ifade_baglam_bulunamadi")
+            continue
+        ks = [pdf.kaynak[t] for t in range(j, j + (i1 - i0))]
+        bolme: List[int] = []          # metin virgülleri (md ofseti)
+        sayi_ici: List[int] = []       # matematikte sayı içi virgül (md ofseti)
+        uygun = True
+        for n, (x, k) in enumerate(zip(range(i0, i1), ks)):
+            c = ak.norm[x]
+            if pdf.satir[k] != pdf.satir[ks[0]] or pdf.sinif[k] != "N":
+                uygun = False
+            elif c.isalpha():
+                uygun = bool(MATEMATIK_ITALIK_FONT_RE.search(pdf.font[k]))
+            elif c == "-":
+                uygun = pdf.ch[k] == "−"
+            elif c == ",":
+                o = ak.bas[x]
+                sayi = (0 < n < len(ks) - 1 and ak.norm[x - 1].isdigit()
+                        and ak.norm[x + 1].isdigit() and md[o + 1:o + 2] != " ")
+                if MATEMATIK_ITALIK_FONT_RE.search(pdf.font[k]):
+                    if sayi and not pdf.bosluk_once[ks[n + 1]]:
+                        sayi_ici.append(o)
+                elif sayi:
+                    uygun = False      # metin kipindeki sayı ("384,400")
+                else:
+                    bolme.append(o)
+            else:
+                uygun = c.isdigit() or c in _IFADE_ISARETLERI
+            if not uygun:
+                break
+        if not uygun:
+            rapor.atla("ifade_pdfte_matematik_degil")
+            continue
+        sinirlar = [s] + [o + 1 for o in bolme]
+        bitisler = bolme + [e]
+        for pb, ps in zip(sinirlar, bitisler):
+            while pb < ps and md[pb] == " ":
+                pb += 1
+            while ps > pb and md[ps - 1] == " ":
+                ps -= 1
+            parca = md[pb:ps]
+            if not (_IFADE_PARCA_RE.fullmatch(parca) or (pb, ps) == (s, e)):
+                continue           # bölünmüş liste öğesi ("2"): işleçsiz
+            govde = "".join("{,}" if pb + t in sayi_ici else ch
+                            for t, ch in enumerate(parca))
+            sonuc = _matematige_al(md, pb, ps, govde)
+            if sonuc is None:
+                rapor.atla("ifade_bitisik_matematik")
+                continue
+            son, yeni = sonuc
+            duz.append((pb, son, yeni, Degisiklik(
+                "duz_ifade", pb, son, md[pb:son], yeni, pdf.sayfa[ks[0]], ks[0], ks[-1])))
+    return _uygula(md, duz, rapor) if duz else md
+
+
+# ---------------------------------------------------------------------------
+# C5/B-10 (2026-11-11): düzyazıya düşmüş tek harfli değişken
+# ---------------------------------------------------------------------------
+
+# Açık/kapalı. G1c (30 Eyl) ve A4 (17 Eki) tek harfi bilerek sarmıyordu:
+# o zaman harfin yazı tipine bakılmıyordu. Ölçüm (11 Kas, C5 RAPOR B-10):
+# astro20, astro107, dl160, sent_de, sent_ru, AI/ML ve JRD üzerinde yanlış
+# sarma oranı raporda; kabul ölçütü yanlış sarma en çok %1, aşılırsa False.
+TEK_HARF_SARMA = True
+# Düzyazıda tek başına duran ASCII harf. Önünde/ardında harf, rakam,
+# matematik, kod, simge etiketi, Markdown vurgusu (G1c kararı: "*w*"
+# \textit olarak doğru basılır, dokunulmaz) ya da kesme işareti olmamalı.
+# Ardında "-" olabilir ("n-body", "i-th": $n$-body).
+_TEK_HARF_RE = re.compile(
+    r"(?<![\w$\\/.\-−*`'’<>=+_^&#~@|])(?P<x>[A-Za-z])"
+    r"(?![\w$`'’<>=+_^~@\\]|[.,]\w)")
+
+
+# Komşusu bu yazı tiplerinden biriyle basılmış harf daha büyük bir matematik
+# ifadesinin parçasıdır ("$D, M, Y$" virgülü CMMI'dan, "≪" CMSY'den): tek
+# harf olarak sarılmaz (ifade A4 ``_duz_ifade_duzelt`` alanı).
+MATEMATIK_YAZI_TIPI_RE = re.compile(
+    r"(?:^|\+)(?:CMMI|CMSY|CMEX|CMBSY|LMMath|MTMI|MTSY|MTEX|MSAM|MSBM|RSFS|EUFM"
+    r"|STIXMath|CambriaMath|LatinModernMath)", re.IGNORECASE)
+# Boşlukla ayrılmış olsa da komşu olarak ifade sayılan işaretler (ölçüm,
+# astro107: "m ≪ M", "r/d = e", "∆v"; parça parça sarmak "$r$/d" gibi
+# tutarsız sonuç verir, dokunulmaz).
+TEK_HARF_ISLECLER = frozenset("=+−<>≤≥≠≈≃∼≪≫×·∗/∕∈∉⊂⊃⊆⊇∝→←↔⇒⇐⇔∆∂∇∑∏∫√±∓∞|‖^_′″!")
+# Harfe boşluksuz bitişik olabilen noktalama ("n-body", "(m)", "m,").
+TEK_HARF_BITISIK_NOKTALAMA = frozenset("()[],.;:?\"'“”‘’«»-–—")
+# Kaynak dizgi hatası "are$M$": PDF'te matematik harfi metin sözcüğüne
+# boşluksuz yapışık ("areM"), Markdown ise "are M" yazar. Yazı tipi
+# değişimi (metin -> matematik harfi) sözcük sınırıdır; Markdown o yanda
+# boşluk gösteriyorsa ve yapışık komşu en az bu kadar harfli bir metin
+# sözcüğüyse harf yine tek başına sayılır. Tek harfli komşu ("\mathrm{d}t"
+# -> "dt") ifade parçasıdır.
+TEK_HARF_YAPISIK_SOZCUK_EN_AZ = 2
+# TeX işleç adları: "\sin x", "\log n" PDF'te ince boşlukla (sözcük
+# boşluğu eşiğinin altında) yapışık basılır; harf işlecin bağımsız
+# değişkenidir, tek başına sarılmaz (ifade A4 alanı).
+TEK_HARF_ISLEC_ADLARI = frozenset({
+    "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
+    "sinh", "cosh", "tanh", "coth", "sh", "ch", "th", "tg", "ctg", "arctg",
+    "log", "ln", "lg", "exp", "max", "min", "sup", "inf", "lim", "liminf",
+    "limsup", "det", "dim", "ker", "deg", "gcd", "lcm", "arg", "hom", "mod",
+    "pr", "tr", "rank", "diag", "sgn", "sign", "erf", "var", "cov", "argmax",
+    "argmin", "span", "grad", "div", "rot", "curl", "re", "im",
+})
+# Matematik harfini METİN italiğiyle basan belgeler (Springer'ın Times
+# düzeni, ölçüm dl160: "Times-Italic"): belgenin matematik harfi yazı tipi,
+# Marker'ın doğru tanıdığı satır içi matematikten öğrenilir. Bir aile en az
+# bu kadar harf ve bölgelerdeki harflerin en az bu payıyla kabul edilir.
+MATEMATIK_HARF_AILESI_EN_AZ = 20
+MATEMATIK_HARF_AILESI_PAY = 0.2
+# Yazı tipi adında italik işareti (öğrenilen aile ve komşu sözcük için).
+ITALIK_AD_RE = re.compile(r"Italic|Oblique|Ital|-It\b|\.I\b|(?:^|\+)CMTI|(?:^|\+)CMMI|MTMI",
+                          re.IGNORECASE)
+
+
+def _yazi_tipi_ailesi(font: str) -> str:
+    """Alt küme öneki ve sondaki sürüm rakamı atılmış yazı tipi adı
+    ("ABCDEF+Times-Italic7" -> "Times-Italic")."""
+    return re.sub(r"\d+$", "", re.sub(r"^[A-Z]{6}\+", "", font))
+
+
+def _matematik_harf_aileleri(pdf: _PdfAkis, ak: _MdAkis, md: str) -> FrozenSet[str]:
+    """Belgede matematik harfi basan METİN italiği aileleri (CMMI/MTMI
+    zaten ``MATEMATIK_ITALIK_FONT_RE`` ile tanınır, burada sayılmaz)."""
+    sayim: Dict[str, int] = defaultdict(int)
+    toplam = 0
+    for bas, son, pa, pb in _matematik_bolgeleri(pdf, ak, md):
+        if not _harfler_tutuyor_mu(pdf, pa, pb, md[bas:son]):
+            continue
+        for t in range(pa, pb):
+            c = pdf.norm[t]
+            k = pdf.kaynak[t]
+            if not (c.isascii() and c.isalpha()) or pdf.sinif[k] != "N":
+                continue
+            toplam += 1
+            f = pdf.font[k]
+            if ITALIK_AD_RE.search(f) and not MATEMATIK_ITALIK_FONT_RE.search(f):
+                sayim[_yazi_tipi_ailesi(f)] += 1
+    return frozenset(a for a, n in sayim.items()
+                     if n >= MATEMATIK_HARF_AILESI_EN_AZ
+                     and n >= MATEMATIK_HARF_AILESI_PAY * toplam)
+
+
+def _komsu(pdf: _PdfAkis, k: int, yon: int) -> Tuple[Optional[int], bool]:
+    """k'nin aynı sayfadaki ilk boşluk olmayan komşusu ve aralarında boşluk
+    (karakter ya da geometrik) olup olmadığı."""
+    t, bosluk = k + yon, False
+    while 0 <= t < len(pdf.ch) and pdf.sayfa[t] == pdf.sayfa[k] and not pdf.ch[t].strip():
+        t += yon
+        bosluk = True
+    if not (0 <= t < len(pdf.ch)) or pdf.sayfa[t] != pdf.sayfa[k]:
+        return None, True
+    bosluk = bosluk or (pdf.bosluk_once[k] if yon < 0 else pdf.bosluk_once[t])
+    return t, bosluk
+
+
+def _yapisik_metin_sozcugu_mu(pdf: _PdfAkis, k: int, t: int, yon: int) -> bool:
+    """Matematik harfi k'ye boşluksuz yapışık t komşusu, başka yazı
+    tipinde basılmış bir metin sözcüğünün ucu mu? Sözcük: t'den yon
+    yönünde aynı sayfada, arada boşluk olmadan, matematik yazı tipinde
+    olmayan ASCII harfler. En az ``TEK_HARF_YAPISIK_SOZCUK_EN_AZ`` harf ve
+    işleç adı (``TEK_HARF_ISLEC_ADLARI``) değil."""
+    if _yazi_tipi_ailesi(pdf.font[t]) == _yazi_tipi_ailesi(pdf.font[k]):
+        return False
+    harfler: List[str] = []
+    u = t
+    while 0 <= u < len(pdf.ch) and pdf.sayfa[u] == pdf.sayfa[k]:
+        c = pdf.ch[u]
+        if not (c.isascii() and c.isalpha()) or pdf.sinif[u] != "N" \
+                or MATEMATIK_YAZI_TIPI_RE.search(pdf.font[u]):
+            break
+        harfler.append(c)
+        # Sözcük içinde boşluk (karakter ya da geometrik) sözcüğü bitirir.
+        sonraki = u + yon
+        if yon > 0 and (sonraki >= len(pdf.ch) or pdf.bosluk_once[sonraki]):
+            break
+        if yon < 0 and pdf.bosluk_once[u]:
+            break
+        u = sonraki
+    if len(harfler) < TEK_HARF_YAPISIK_SOZCUK_EN_AZ:
+        return False
+    sozcuk = "".join(harfler if yon > 0 else reversed(harfler))
+    return sozcuk.lower() not in TEK_HARF_ISLEC_ADLARI
+
+
+def _tek_harf_yalniz_mi(pdf: _PdfAkis, k: int,
+                        md_bosluk: Tuple[bool, bool] = (False, False)) -> bool:
+    """PDF karakteri k tek başına bir matematik mi? İki komşusu da simge
+    (alt/üst) değil, matematik yazı tipinde değil, işleç değil; boşluksuz
+    bitişikse yalnız noktalama ("mv" çarpımı, "m′", "∆v", "$D, M$" ve
+    "m ≪ M" gibi ifadeler dokunulmaz).
+
+    ``md_bosluk``: Markdown'da harfin solunda/sağında boşluk var mı. Varsa
+    ve PDF'teki yapışık komşu başka yazı tipinde bir metin sözcüğüyse
+    (kaynak dizgi hatası "areM"), o yan da sözcük sınırı sayılır
+    (``_yapisik_metin_sozcugu_mu``)."""
+    for i, yon in enumerate((-1, 1)):
+        t, bosluk = _komsu(pdf, k, yon)
+        if t is None:
+            continue
+        c = pdf.ch[t]
+        if pdf.sinif[t] != "N" or MATEMATIK_YAZI_TIPI_RE.search(pdf.font[t]):
+            return False
+        if c in TEK_HARF_ISLECLER:
+            return False
+        if not bosluk and c not in TEK_HARF_BITISIK_NOKTALAMA:
+            if not (md_bosluk[i] and _yapisik_metin_sozcugu_mu(pdf, k, t, yon)):
+                return False
+    return True
+
+
+def _italik_cevrede_mi(pdf: _PdfAkis, k: int) -> bool:
+    """Harfin iki yanındaki ilk harf (aynı sayfa) italik yazı tipinde mi?
+    Metin italiği belgede italik bir tümcenin ortasındaki "a" tanımlık olabilir
+    ("there exists a network"): komşu sözcüklerden biri italikse dokunulmaz.
+    Hiç komşu harf yoksa da (yalnız harften oluşan satır) dokunulmaz."""
+    komsu_var = False
+    for yon in (-1, 1):
+        t = k + yon
+        while 0 <= t < len(pdf.ch) and pdf.sayfa[t] == pdf.sayfa[k] \
+                and not pdf.ch[t].isalpha():
+            t += yon
+        if not (0 <= t < len(pdf.ch)) or pdf.sayfa[t] != pdf.sayfa[k]:
+            continue
+        komsu_var = True
+        if ITALIK_AD_RE.search(pdf.font[t]):
+            return True
+    return not komsu_var
+
+
+# Sıralama etiketi: "(i) … (ii)", "(a) … (b)". Metin italiğiyle basılan
+# etiket harfi değişken değildir (ölçüm dl160 s. 118: "3 sub-steps: (i)
+# message computation, (ii) …").
+_SIRALAMA_ETIKETI_RE = re.compile(r"\((?:[A-Za-z]|[ivxIVX]{2,4})\)")
+
+
+def _siralama_etiketi_mi(md: str, bas: int, son: int) -> bool:
+    """md[bas:son] parantez içinde tek başına mı ve aynı paragrafta başka
+    bir sıralama etiketi var mı?"""
+    if not (bas > 0 and md[bas - 1] == "(" and md[son:son + 1] == ")"):
+        return False
+    p0 = md.rfind("\n\n", 0, bas)
+    p1 = md.find("\n\n", son)
+    paragraf = md[p0 + 1 if p0 >= 0 else 0:p1 if p1 >= 0 else len(md)]
+    return len(_SIRALAMA_ETIKETI_RE.findall(paragraf)) >= 2
+
+
+def _tek_harf_duzelt(md: str, pdf: _PdfAkis, rapor: OnarimRaporu) -> str:
+    """Düzyazıda tek başına duran harf PDF'te matematik harfi olarak
+    basılmışsa "$m$" olur (B-10: "For a constant mass m").
+
+    Matematik harfi: TeX/MathTime matematik italiği (CMMI, LMMathItalic,
+    MTMI) ya da belgenin satır içi matematiğinden öğrenilen metin italiği
+    ailesi (``_matematik_harf_aileleri``; bu yolda harfin iki yanındaki
+    sözcükler italik olmamalı). Kesinlik: harf PDF'te iki yanlı benzersiz
+    bağlamla bulunur (G1c ``_md_den_pdf_e``), PDF'teki karakter aynı harftir,
+    taban çizgisindedir (simge değil) ve tek başına bir matematiktir
+    (``_tek_harf_yalniz_mi``). TeX belgesindeki CMTI (vurgu) ve düz yazı
+    tipi dokunulmaz. Sarma görünür içeriği değiştirmez (G1c kayıpsızlık ağı
+    içinde)."""
+    if not TEK_HARF_SARMA or not pdf.font:
+        return md
+    ak = _md_akisi_kur(md)
+    tex_mat = any(MATEMATIK_ITALIK_FONT_RE.search(f) for f in set(pdf.font))
+    aileler = _matematik_harf_aileleri(pdf, ak, md)
+    if not tex_mat and not aileler:
+        return md
+    duz: List[Tuple[int, int, str, Degisiklik]] = []
+    for m in _TEK_HARF_RE.finditer(md):
+        x = _md_indeksi(ak, m.start("x"))
+        if x is None or ak.norm[x] != m.group("x"):
+            continue   # matematik, bağlantı adresi, etiket içi
+        if ak.sinif[x] != "N" or ak.etiket[x] != -1:
+            continue
+        pj = _md_den_pdf_e(pdf, ak, x, x + 1)
+        if pj is None:
+            rapor.atla("tek_harf_baglam_yok")
+            continue
+        k = pdf.kaynak[pj]
+        if pdf.norm[pj] != m.group("x"):
+            continue
+        font = pdf.font[k]
+        if MATEMATIK_ITALIK_FONT_RE.search(font):
+            pass
+        elif _yazi_tipi_ailesi(font) in aileler:
+            if _italik_cevrede_mi(pdf, k):
+                rapor.atla("tek_harf_italik_tumce")
+                continue
+            if _siralama_etiketi_mi(md, m.start("x"), m.end("x")):
+                rapor.atla("tek_harf_siralama_etiketi")
+                continue
+        else:
+            continue
+        bas, son_x = m.start("x"), m.end("x")
+        md_bosluk = (bas == 0 or md[bas - 1].isspace(),
+                     son_x >= len(md) or md[son_x].isspace())
+        if pdf.sinif[k] != "N" or not _tek_harf_yalniz_mi(pdf, k, md_bosluk):
+            rapor.atla("tek_harf_ifade_parcasi")
+            continue
+        harf = m.group("x")
+        govde = f"\\bm{{{harf}}}" if KALIN_MATEMATIK_FONT_RE.search(font) else harf
+        sonuc = _matematige_al(md, m.start("x"), m.end("x"), govde)
+        if sonuc is None:
+            rapor.atla("tek_harf_bitisik_matematik")
+            continue
+        son, yeni = sonuc
+        duz.append((m.start("x"), son, yeni, Degisiklik(
+            "tek_harf", m.start("x"), son, md[m.start("x"):son], yeni, pdf.sayfa[k], k, k)))
+    return _uygula(md, duz, rapor) if duz else md
+
+
 def _pdf_dipnot_isaretleri(pdf: _PdfAkis) -> Dict[str, List[Tuple[str, str, str]]]:
     """Metin içi üst simge rakamlar: rakam -> (önceki sözcük, soldaki sözcük,
     sağdaki sözcük) bağlamlarının listesi (norm biçim; yoksa "").
@@ -2054,12 +2560,50 @@ def _latex_oklari(tex: str, taban: int) -> List[Tuple[int, int, str]]:
     return out
 
 
+_KIRIL_LATIN_ESLERI: Optional[Dict[str, frozenset]] = None
+
+
+def _kiril_latin_esleri() -> Dict[str, frozenset]:
+    """Kiril harf -> karıştırılabildiği Latin harfler (küçük harfle).
+
+    Tek kaynak ``kiril_indis.BENZER`` (biçim benzerliği; JRD ölçümü). Geç
+    içe aktarılır: kiril_indis -> matematik_onarim -> bu modül zinciri
+    modül yüklenirken döngü kurar."""
+    global _KIRIL_LATIN_ESLERI
+    if _KIRIL_LATIN_ESLERI is None:
+        from latex_pipeline.kiril_indis import BENZER
+        esler: Dict[str, set] = defaultdict(set)
+        for latin, kirilceler in BENZER.items():
+            if len(latin) == 1 and latin.isascii() and latin.isalpha():
+                for k in kirilceler:
+                    esler[k.lower()].add(latin.lower())
+        _KIRIL_LATIN_ESLERI = {k: frozenset(v) for k, v in esler.items()}
+    return _KIRIL_LATIN_ESLERI
+
+
+def _bicim_esi_mi(p: str, l: str) -> bool:
+    """PDF harfi p ile LaTeX harfi l aynı mı ya da Kiril/Latin biçim eşi mi?
+    (C5/B-19: PDF'te Kiril indis "Iу", Marker'da Latin "I_{\\rm y}".)"""
+    if p == l:
+        return True
+    esler = _kiril_latin_esleri()
+    return (l.lower() in esler.get(p.lower(), ())
+            or p.lower() in esler.get(l.lower(), ()))
+
+
 def _harfler_tutuyor_mu(pdf: _PdfAkis, a: int, b: int, tex: str) -> bool:
     """Bölge doğrulaması: PDF bölgesinin harfleri LaTeX'inkilerle aynı ya da
-    (en az DENKLEM_EN_AZ_ESLESEN_HARF aynı harfle) en çok bir farklı parça."""
+    (en az DENKLEM_EN_AZ_ESLESEN_HARF aynı harfle) en çok bir farklı parça.
+
+    C5/B-19 (2026-11-11): harf sayısı eşitse ve her çift aynı ya da
+    Kiril/Latin biçim eşiyse (Marker Kiril indisi Latin okur: у -> y,
+    к -> k) bölge tutar; eskiden Rusça kitapta indisli her bölge
+    reddediliyor, ondalık virgül geri gelmiyordu."""
     ph = [pdf.norm[t] for t in range(a, b) if pdf.norm[t].isalpha()]
     lh = [x[1] for x in _latex_harfleri(tex, 0)]
     if not ph and not lh:
+        return True
+    if len(ph) == len(lh) and all(_bicim_esi_mi(p, l) for p, l in zip(ph, lh)):
         return True
     sm = difflib.SequenceMatcher(None, ph, lh, autojunk=False)
     farklar = [op for op in sm.get_opcodes() if op[0] != "equal"]
@@ -2080,7 +2624,9 @@ def _matematik_duzelt(md: str, pdf: _PdfAkis, rapor: OnarimRaporu) -> str:
             rapor.atla("matematik_bolgesi_tutmadi")
             continue
         # Ondalık ayraç: sayı belirteçlerinin rakamları birebir aynıysa
-        # LaTeX'teki "." PDF'te "," olan yerde "," olur.
+        # LaTeX'teki "." PDF'te "," olan yerde virgül olur (C5/B-19:
+        # MATEMATIK_ONDALIK_VIRGUL, "3{,}3"). Yalnız sadakat: PDF'te nokta
+        # olan sayıya dokunulmaz.
         ls = [(m.start(), m.group(0)) for m in _SAYI_RE.finditer(tex)]
         ps = [m.group(0) for m in _SAYI_RE.finditer(pdf.norm[pa:pb])]
         if ls and len(ls) == len(ps) and all(
@@ -2089,8 +2635,9 @@ def _matematik_duzelt(md: str, pdf: _PdfAkis, rapor: OnarimRaporu) -> str:
                 for t, (cx, cy) in enumerate(zip(x, y)):
                     if cx == "." and cy == ",":
                         o = bas + ofs + t
-                        duz.append((o, o + 1, ",", Degisiklik(
-                            "ondalik_virgul", o, o + 1, ".", ",", pdf.sayfa[k], k, k)))
+                        duz.append((o, o + 1, MATEMATIK_ONDALIK_VIRGUL, Degisiklik(
+                            "ondalik_virgul", o, o + 1, ".", MATEMATIK_ONDALIK_VIRGUL,
+                            pdf.sayfa[k], k, k)))
         # Ok simgesi: sayıları eşitse farklı olanlar PDF'teki ok olur.
         po = _pdf_oklari(pdf, pa, pb)
         lo = _latex_oklari(tex, bas)
@@ -2112,7 +2659,7 @@ def _matematik_duzelt(md: str, pdf: _PdfAkis, rapor: OnarimRaporu) -> str:
 
 def _yalniz_kayitli_matematik_mi(once: str, sonra: str,
                                  degisiklikler: Sequence[Degisiklik]) -> bool:
-    """sonra, once'e kaydedilen matematik değişiklikleri (yalnız "." -> ","
+    """sonra, once'e kaydedilen matematik değişiklikleri (yalnız "." -> "{,}"
     ve ok komutu -> ok komutu, yalnız matematik içinde) uygulanmış hâli mi?"""
     ak = _md_akisi_kur(once)
     araliklar = [(ak.bas[e], ak.son[e]) for e, ch in enumerate(ak.norm)
@@ -2125,7 +2672,7 @@ def _yalniz_kayitli_matematik_mi(once: str, sonra: str,
         if not any(a <= d.md_bas and d.md_son <= b for a, b in araliklar):
             return False
         if d.tur == "ondalik_virgul":
-            if (d.once, d.sonra) != (".", ","):
+            if (d.once, d.sonra) != (".", MATEMATIK_ONDALIK_VIRGUL):
                 return False
         elif d.tur == "denklem_ok":
             if d.once.lstrip("\\") not in _LATEX_OK and d.once not in OK_KARAKTERLERI:
@@ -2161,7 +2708,8 @@ def _yalniz_harf_ikamesi_mi(once: str, sonra: str,
 # kırığı, matematik sınırlayıcısı, \vec/\mathcal/\dot/\ddot sarmalı, vurgu,
 # boşluk) atılır; gösterim eşdeğerleri (◦/∘ = °, − = -) birleştirilir.
 _KAYIPSIZ_ATILAN_RE = re.compile(
-    r"</?su[pb]>|<br\s*/?\s*>|\\(?:vec|mathcal|mathrm|text|dot|ddot)\{|[\s*_$~{}^˙¨]",
+    r"</?su[pb]>|<br\s*/?\s*>|\\(?:vec|mathcal|mathrm|text|dot|ddot|hat|bm)\{"
+    r"|[\s*_$~{}^˙¨ˆ]",
     re.IGNORECASE)
 _KAYIPSIZ_ESDEGER = str.maketrans({"◦": DERECE, "∘": DERECE, "−": "-"})
 
@@ -2208,6 +2756,9 @@ def onar_raporlu(markdown: str, pdf_path: Optional[str]
     md = _tablo_hucre_duzelt(md, pdf, rapor)
     md = _simge_duzelt(md, pdf, rapor)
     md = _simge_ve_harf_duzelt(md, pdf, rapor)
+    # A4 (2026-10-17): şapkalı harf ve düz metne inmiş kısa ifade.
+    md = _sapka_duzelt(md, pdf, rapor)
+    md = _duz_ifade_duzelt(md, pdf, rapor)
     if not _kayipsiz_mi(markdown, md):
         # Güvenlik ağı: görünür içerik değiştiyse hiçbir düzenleme uygulanmaz.
         logger.warning("G1c: kayıpsızlık denetimi tutmadı; Markdown aynen "
@@ -2246,6 +2797,53 @@ def onar(markdown: str, pdf_path: Optional[str]) -> str:
         return onar_raporlu(markdown, pdf_path)[0]
     except Exception as exc:  # noqa: BLE001 - onarım boru hattını durdurmaz
         logger.warning("G1c: PDF metin onarımı atlandı (%s): %s",
+                       type(exc).__name__, exc, exc_info=True)
+        return markdown
+
+
+# ---------------------------------------------------------------------------
+# C5/B-10 (2026-11-11): tek harfli değişken — ayrı giriş
+# ---------------------------------------------------------------------------
+
+def tek_harf_onar_raporlu(markdown: str, pdf_path: Optional[str]
+                          ) -> Tuple[str, OnarimRaporu]:
+    """``tek_harf_onar`` + rapor.
+
+    ``onar``dan AYRI giriştir: dönüştürücüde PDF vurgu onarımından
+    (vurgu_onarim) SONRA çağrılır. Eklenen "$" vurgu koşularının eşleme
+    bağlamına girince Marker'ın düşürdüğü italik/kalın geri gelmiyordu
+    (ölçüm astro20: italik 30 -> 28, kalın 15 -> 14). Görünür içerik
+    değişmez (yalnız "$" ve "\\bm{}"); G1c kayıpsızlık denetiminden geçer."""
+    rapor = OnarimRaporu()
+    if not TEK_HARF_SARMA or not markdown or not pdf_path:
+        return markdown, rapor
+    p = Path(str(pdf_path))
+    if p.suffix.lower() != ".pdf" or not p.is_file():
+        return markdown, rapor
+    pdf = _pdf_akisi_kur(str(p))
+    if pdf is None:
+        return markdown, rapor
+    rapor.pdf_var = True
+    md = _tek_harf_duzelt(markdown, pdf, rapor)
+    if md is not markdown and not _kayipsiz_mi(markdown, md):
+        logger.warning("C5/B-10: tek harf sarmada kayıpsızlık denetimi tutmadı; "
+                       "%d düzenleme geri alındı", len(rapor.degisiklikler))
+        rapor.atla("kayipsizlik_denetimi")
+        rapor.degisiklikler.clear()
+        return markdown, rapor
+    if rapor.degisiklikler:
+        logger.info("C5/B-10: %d tek harfli değişken matematiğe alındı",
+                    len(rapor.degisiklikler))
+    return md, rapor
+
+
+def tek_harf_onar(markdown: str, pdf_path: Optional[str]) -> str:
+    """Düzyazıya düşmüş tek harfli değişkeni (PDF'te matematik harfi)
+    "$m$" yap. PDF yoksa / metinsizse ya da hata olursa Markdown aynen döner."""
+    try:
+        return tek_harf_onar_raporlu(markdown, pdf_path)[0]
+    except Exception as exc:  # noqa: BLE001 - onarım boru hattını durdurmaz
+        logger.warning("C5/B-10: tek harf onarımı atlandı (%s): %s",
                        type(exc).__name__, exc, exc_info=True)
         return markdown
 

@@ -187,14 +187,20 @@ class TestYanlisKarsilikMuafiyeti:
         assert _bulgular(rapor) == []
 
     def test_sabit_desen_de_kitap_secimine_uyar(self):
-        """Kod içindeki "bilinen yanlış çeviri" deseni de kitap seçimine uyar."""
+        """Kod içindeki "bilinen yanlış çeviri" deseni de kitap seçimine uyar.
+
+        Desen yalnız kaynak "neural network" derken yanlıştır ("computer
+        network"ün doğru karşılığıdır, orada bulgu çıkmaz); kontrol kaynağı
+        bu yüzden "neural network" kullanır."""
         tr = "\\chapter{Ağlar}\n\nVeriler bilgisayar ağı üzerinden taşınır.\n"
-        en = "\\chapter{Networks}\n\nData travels over the computer network.\n"
+        en = "\\chapter{Networks}\n\nData travels over the neural network.\n"
         kural = QCEngine().analyze(tr, en)
         assert _bulgular(kural), "kontrol: desen bu metinde bulgu üretmeli"
         rapor = QCEngine(kitap_sozlugu=_sozluk(
-            ("computer network", "bilgisayar ağı"))).analyze(tr, en)
+            ("neural network", "bilgisayar ağı"))).analyze(tr, en)
         assert _bulgular(rapor) == []
+        dogru = "\\chapter{Networks}\n\nData travels over the computer network.\n"
+        assert _bulgular(QCEngine().analyze(tr, dogru)) == []
 
 
 class TestBeklenenKarsilikCelismesi:

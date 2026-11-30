@@ -102,6 +102,9 @@ from latex_pipeline.epub_output import EPUB_REPORT_NAME, EPUB_SKIP_NOTE_NAME  # 
 from ui.branding import TEX_COMPILE_BUTTON, TEX_TITLE  # noqa: E402
 # qc_top: en çok bulgu veren kaç kontrol raporlanır (S4).
 QC_TOP_N = 3
+# Konsol özetinde konumuyla yazılan en çok kayıp (kalanı yalnız sayılır;
+# tam döküm qc_report.txt'te).
+QC_LOSS_TOP_N = 5
 # Bu koşuda yazılmış sayılma toleransı (sn): dosya sistemi zaman damgası
 # çözünürlüğü için. Önceki koşudan kalan rapor/not sonuçmuş gibi okunmaz.
 _FRESH_TOLERANCE_S = 2.0
@@ -137,6 +140,34 @@ def _read_qc_summary(output_dir: Path, since: float) -> dict:
         return {**empty, "qc_report": str(path)}
     return {"qc_score": parsed["score"], "qc_report": str(path),
             "qc_top": parsed["top"]}
+
+
+def _read_qc_losses(output_dir: Path, since: float) -> dict:
+    """Bu koşunun kayıpsızlık özeti (B2, 2026-11-11): ``{"qc_kayip",
+    "qc_artik", "kayiplar"}``.
+
+    Kaynak: ``qc_report.txt``'in "KAYIPSIZLIK DENETİMİ" bölümü (okuyucusu
+    ``qc_engine.parse_qc_report_losses``). ``qc_kayip`` içerik kaybı sayısı
+    (kapıyı düşürür), ``qc_artik`` sayfalama artığı sayısı (düşürmez),
+    ``kayiplar`` ilk birkaç kaybın ``{"kind", "where", "message"}`` kaydı
+    (yalnız konsol özeti için). Rapor bu koşuda yazılmadıysa sayılar null.
+    """
+    empty = {"qc_kayip": None, "qc_artik": None, "kayiplar": []}
+    path = output_dir / QC_REPORT_NAME
+    if not _fresh_file(path, since):
+        return empty
+    try:
+        from latex_pipeline.qc_engine import parse_qc_report_losses
+        parsed = parse_qc_report_losses(
+            path.read_text(encoding="utf-8", errors="replace"),
+            top=QC_LOSS_TOP_N)
+    except (OSError, ImportError):
+        parsed = None
+    if not parsed:
+        return empty
+    return {"qc_kayip": parsed["loss_count"],
+            "qc_artik": parsed["residue_count"],
+            "kayiplar": parsed["items"]}
 
 
 def _read_epub_skip_note(output_dir: Path, since: float) -> str | None:
@@ -271,6 +302,10 @@ def _print_json_line(enabled: bool, **fields) -> None:
         "qc_score": None, "qc_report": None, "qc_top": [],
         "epub_note": None,
         "tex_hatalari": 0, "eksik_glif": 0, "epub_kapsam": None,
+        # B2 (2026-11-11): kayıpsızlık kapısı. qc_kayip = içerik kaybı
+        # sayısı (0'dan büyükse çıkış 3), qc_artik = sayfalama artığı sayısı
+        # (kapıyı düşürmez); QC bu koşuda çalışmadıysa null.
+        "qc_kayip": None, "qc_artik": None,
     }
     payload.update(fields)
     print(json.dumps(payload, ensure_ascii=False))
@@ -463,6 +498,9 @@ def main() -> int:
             epub_note = _read_epub_skip_note(output_dir, run_started) or epub_error
 
     qc = _read_qc_summary(output_dir, run_started)
+    # (B2) Kayıpsızlık kapısı: kayıp ve sayfalama artığı sayıları.
+    qc_loss = _read_qc_losses(output_dir, run_started)
+    loss_items = qc_loss.pop("kayiplar")
     # (R5) Derleme günlüğündeki gerçek TeX hatası / eksik glif sayısı.
     counts = _read_compile_counts(output_dir, run_started)
     issue_line = _compile_issue_line(counts)
@@ -476,6 +514,11 @@ def main() -> int:
     print(f"\n{'='*60}")
     if exit_code == 0 and final_pdf:
         print(f"  ✓ PDF hazır: {final_pdf}")
+        if qc_loss["qc_artik"]:
+            # (B2) Sayfalama artıkları sayılır ve raporlanır; kapıyı düşürmez.
+            print(f"    Sayfalama artığı: {qc_loss['qc_artik']} (sayfa "
+                  "numarası, üst bilgi vb.; çeviride yok, içerik değil). "
+                  f"Döküm: {output_dir / QC_REPORT_NAME}")
         if brace_line:
             print(f"    UYARI: {brace_line}")
             print(f"    Günlük: {output_dir / PIPELINE_LOG_NAME}")
@@ -494,9 +537,26 @@ def main() -> int:
         if brace_line:
             print(f"    UYARI: {brace_line}")
             print(f"    Günlük: {output_dir / PIPELINE_LOG_NAME}")
-        # (S4) Dil-nötr: kaynak İngilizce olmak zorunda değil (altı dil).
-        print("    Olası neden: çeviri eksik ya da kaynak dilde kalmış olabilir")
-        print("    veya bölüm/denklem sayısı kaynakla eşleşmiyor olabilir.")
+        if qc_loss["qc_kayip"]:
+            # (B2) Kayıpsızlık kapısı düştü: kaynaktaki içerik çeviride yok
+            # (ya da kaynakta olmayan metin eklenmiş). İlk kayıplar konumuyla.
+            print(f"    Kayıpsızlık kapısı: {qc_loss['qc_kayip']} içerik kaybı "
+                  "(kaynaktaki içerik çeviride yok ya da kaynakta olmayan "
+                  "metin eklenmiş).")
+            for item in loss_items:
+                print(f"      - [{item['kind']}] {item['where']}")
+                if item["message"]:
+                    print(f"        {item['message']}")
+            if qc_loss["qc_kayip"] > len(loss_items):
+                print(f"      ... ve {qc_loss['qc_kayip'] - len(loss_items)} "
+                      "kayıp daha")
+            print("    Kayıpları kaynaktan çeviriye geri ekleyip yeniden "
+                  "derleyin.")
+        else:
+            # (S4) Dil-nötr: kaynak İngilizce olmak zorunda değil (altı dil).
+            print("    Olası neden: çeviri eksik ya da kaynak dilde kalmış "
+                  "olabilir")
+            print("    veya bölüm/denklem sayısı kaynakla eşleşmiyor olabilir.")
         print(f"    Ayrıntı: {output_dir / QC_REPORT_NAME}")
         if issue_line:
             print(f"    Günlük: {_compile_log_path(output_dir)}")
@@ -544,6 +604,7 @@ def main() -> int:
         epub_kapsam=epub_report["kapsam"] if epub_report else None,  # (S7)
         **counts,                                        # (R5)
         **qc,                                            # (S4)
+        **qc_loss,                                       # (B2)
     )
 
     # (#9) exit 3 artık 0'a ÇEVRİLMEZ: QC eşiği altı (bölüm kaybı /

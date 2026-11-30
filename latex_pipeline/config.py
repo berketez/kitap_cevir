@@ -8,6 +8,7 @@ from typing import Optional, List
 # Merkezi config (magic number tek kaynak — KURAL §11)
 from config.defaults import (
     MAX_SEGMENT_LENGTH,
+    QC_MIN_SCORE,
     SEGMENT_TIMEOUT_S,
     XELATEX_TIMEOUT_S,
 )
@@ -61,7 +62,8 @@ class PipelineConfig:
     translate_table_cells: bool = True
 
     # Quality control
-    min_qc_score: float = 90.0  # Minimum acceptable QC score (0-100)
+    # Çıkış 3 eşiği (0-100). Tek kaynak: config.defaults.QC_MIN_SCORE.
+    min_qc_score: float = QC_MIN_SCORE
     max_autofix_iterations: int = 3  # Max convergence loop iterations
     max_outer_iterations: int = 3   # Max outer QC loop iterations (Phase 5.5-5.8)
 

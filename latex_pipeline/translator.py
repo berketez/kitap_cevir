@@ -21,13 +21,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time as _time
+import unicodedata
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from pathlib import Path
 
@@ -40,6 +42,12 @@ from latex_pipeline.config import PipelineConfig
 # ("Çeviri/Çevirmen notu" MT-only kalıpları dahil; A-1, 2026-07-27).
 from latex_pipeline.patterns import ALL_PROMPT_LEAK_PATTERNS as PROMPT_LEAK_PATTERNS
 from latex_pipeline.kutu_onarim import ORTAM as _KUTU_ORTAMI
+# B1 (2026-11-11): modelden bağımsız kurtarma ve Türkçe dizgi yardımcıları.
+from latex_pipeline import yerel_display as _display
+from latex_pipeline import yerel_dizgi as _dizgi
+from latex_pipeline import yerel_kisaltma as _kisaltma
+from latex_pipeline import yerel_kurtarma as _kurtarma
+from latex_pipeline import yerel_tablo as _tablo
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +209,14 @@ def _heading_is_echo(source: str, result: str) -> bool:
         if not w.isdigit() and not _HEADING_ECHO_PLACEHOLDER_TOKEN_RE.fullmatch(w)
     )
     return n_words >= 2 and key == _heading_echo_key(source, drop_articles=True)
+
+
+def _heading_dotted_i_only_diff(source: str, result: str) -> bool:
+    """*result*, *source*'tan yalnız Türkçe noktalı büyük İ ile mi ayrılıyor
+    (kaynaktaki I yerine İ; baş/son boşluk ve nokta sayılmaz)?"""
+    if "İ" not in result:
+        return False
+    return result.replace("İ", "I").strip(" .") == (source or "").strip(" .")
 
 
 def _heading_exempt_words(source: str) -> set:
@@ -387,6 +403,34 @@ class TranslationStats:
     recovered_by_retry: int = 0
     recovered_by_simplified: int = 0
     kept_source_segments: int = 0
+    # B1 (2026-11-11) — yalnız gerçek sayım:
+    # çeviri sonucu kaynak dilde kaldığı (yankı / çevrilmemiş cümle) için
+    # kurtarma sırasına giren parça; kenar soymayla (baştaki / sondaki yer
+    # tutucu ayrılıp çekirdek çevrildi) ve cümle düzeyinde (her cümle ayrı)
+    # kurtarılan parça;
+    untranslated_detected: int = 0
+    # çeviri kaynağa göre açıkça kısaldı (kesik / ret) ya da şişti (uydurma
+    # ek) diye kurtarma sırasına giren parça (uzunluk bekçisi);
+    shrunk_detected: int = 0
+    bloated_detected: int = 0
+    recovered_by_peel: int = 0
+    recovered_by_sentences: int = 0
+    # C1 (2026-11-11, dalga C; okuma bulgusu B-2): modelin düşürdüğü yer
+    # tutucunun içeriği açık gösterilerek kurtarılan parça.
+    recovered_by_open: int = 0
+    # modelin çevirdiği / büktüğü yer tutucu kanonik biçime geri yazıldı;
+    placeholders_repaired: int = 0
+    # "Ikinci" → "İkinci"; satır içi matematiğe ek kesme işaretiyle
+    # bitiştirildi; tek başına bağlaç paragrafı tablodan çevrildi; çok
+    # display'li bağlam grubu tek display'li alt gruplara bölündü;
+    capital_i_fixed: int = 0
+    math_suffix_attached: int = 0
+    connective_table_used: int = 0
+    context_groups_split: int = 0
+    # matematik içindeki düzyazı (\text{…}): tabloyla çevrilen / tabloda
+    # olmadığı için kaynak dilde korunan.
+    math_text_translated: int = 0
+    math_text_kept: int = 0
     # FX3 (2026-10-05, V2 Y3): model düşünme payı dolup cevap üretemediği
     # için (bekçinin tek yeniden denemesinden sonra) özgün dilde kalan ya da
     # yarı çevrilmiş kalan parça; kurtarma zinciri bunlarda koşmaz.
@@ -407,6 +451,60 @@ class TranslationStats:
     # FX3 (2026-10-05): tam grup tutmadı, devam paragrafının yalnız İLK
     # cümlesiyle daraltılmış grup tuttu (context_groups'un alt sayımı).
     context_groups_reduced: int = 0
+    # A3 (2026-10-17, kalem 1): grup çevirisinde display'in ardından gelen
+    # noktalama display'in sonuna alındı / display zaten aynı noktalamayla
+    # bittiği için tekrar yazılmadı; kesme işaretli ekle başlayan parça
+    # display'e boş satırsız bitiştirildi.
+    display_punct_moved: int = 0
+    display_punct_merged: int = 0
+    display_suffix_attached: int = 0
+    # C1 (2026-11-11, dalga C; okuma bulgusu B-1): gövde yazılmadan önce
+    # display'den sonra satır başında kalan kesme işaretli ek display'in
+    # sonuna metin kipinde alındı ("\text{'tür.}") / tek başına noktalama
+    # display'in sonuna alındı (display_punct_moved'a eklenir) / display'in
+    # başka noktalaması çevirininkiyle değişti / alınamadı (kapanışı
+    # bulunamayan display; beklenmez).
+    display_suffix_moved: int = 0
+    display_punct_replaced: int = 0
+    display_tail_unfixed: int = 0
+    # C1 (2026-11-11, dalga C; okuma bulgusu B-7): Latince kısaltma
+    # (i.e., e.g., cf., etc., viz.) — kaynakta italik kabuğu açıldı (modele
+    # düz metin gitti) / çıktıda kalan kısaltma tablodan Türkçeye çevrildi /
+    # yanında modelin karşılığı olduğu için silindi (yineleme) / ek
+    # bitiştiği için dokunulmadı.
+    latin_abbrev_unwrapped: int = 0
+    latin_abbrev_translated: int = 0
+    latin_abbrev_deduped: int = 0
+    latin_abbrev_left: int = 0
+    # C1 (2026-11-11, dalga C; okuma bulgusu B-17): tablo hücreleri —
+    # çevrilen hücre / kaynak dilde kaldığı görülüp yeniden denemede çevrilen
+    # hücre / kurtarılamadığı için kaynak olarak korunan hücre (işaret
+    # kaydına da girer) / "nicelik bağlaç birim" başlığı kuralla çevrildi
+    # ("ρ in kg/m³" → "ρ (kg/m³)").
+    table_cells_translated: int = 0
+    table_cells_recovered: int = 0
+    table_cells_kept_source: int = 0
+    table_unit_connectives: int = 0
+    # C1 (2026-11-11, dalga C; okuma bulgusu B-8): düz metindeki Yunan
+    # harfi — modelin okunuşuna çevirdiği harf geri yazıldı ("Nu'nun" →
+    # "ν'nun") / çeviride eksik kalan harf / eksik kalan tek simge (∞, ±,
+    # → …). Eksikler varsayılan kipte yalnız sayılır (yerel_dizgi.
+    # SIMGE_BEKCISI_ORTAM_DEGISKENI = geri_al: parça geri alınır).
+    greek_letters_restored: int = 0
+    greek_letters_lost: int = 0
+    symbols_lost: int = 0
+    # C1 (2026-11-11, dalga C; kalem 6): özgün dilde bırakılan parçanın /
+    # cümlenin ayrı çevrilmiş vurgulu terimi özgün hâline döndürüldü
+    # (melez cümle basılmaz: kaynak birebir).
+    kept_source_terms_restored: int = 0
+    # C1 (2026-11-11, dalga C): modelin kaçışsız yazdığı yüzde işareti
+    # ("%37") kaçışlı yapıldı ("\\%37"; çıplak "%" LaTeX'te yorumdur).
+    percent_escapes_fixed: int = 0
+    # A3 (2026-10-17, kalem 3): son bekçi — yer tutucu kalıntılı paragraf
+    # özgün dilinde bırakıldı (işaretli) / restore sonrası gövdede kalıntı
+    # bulundu (beklenmez; \detokenize ile etkisizleştirildi).
+    placeholder_remnant_reverts: int = 0
+    placeholder_remnants_final: int = 0
     # Türkçe düzyazıda ondalık ayırıcı virgüle çevrildi (MT-14/MT-15).
     decimal_separators_localized: int = 0
     # FX3 (2026-10-05, mt okuma MT-18): modelin eklediği, kaynakta olmayan
@@ -439,6 +537,21 @@ class TranslationStats:
     # ({source, output, used, limit}); translate_book kesik_parcalar.json'a
     # yazar, arayüz ve QC okur. Yalnız gerçek kayıt (uydurma yok).
     truncated_segments: list = field(default_factory=list)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Geçici dosyaya yaz, tek adımda yerine koy (B3, K8 e): kesinti yarım
+    dosya bırakmaz. Hata (OSError) çağırana çıkar."""
+    tmp = path.with_name(path.name + ".yaziliyor")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 # FINAL checkpoint dosyasının adı (checkpoint_dir altında). translate_book
@@ -571,6 +684,12 @@ _TABULAR_ENV_RE = re.compile(
     r"\\end\{\1\}",
     re.DOTALL,
 )
+# Stash öğesi tablo bloğu mu (C1, 2026-11-11: öğenin içinde yerinde işlem).
+_TABULAR_ITEM_RE = re.compile(r"\s*\\begin\{(?:tabular|tabularx|longtable)\}")
+# Tablo satırında sütun ayracı: kaçışsız '&'. "R\&D", "Smith \& Sons" hücre
+# içi metindir; düz split('&') hücreyi ikiye bölüyor, modele yarım hücre
+# gidiyor ve ters bölü düşerse sütun kayıyordu.
+_CELL_SEPARATOR_RE = re.compile(r"(?<!\\)&")
 
 # Code environments
 _CODE_ENV_RE = re.compile(
@@ -579,6 +698,10 @@ _CODE_ENV_RE = re.compile(
     r"\\end\{\1\}",
     re.DOTALL,
 )
+# Geri yazım sonrası boşluk daraltmasında kod bloğunun geçici maskesi (özel
+# kullanım alanı karakteri; gövdede geçmez).
+_CODE_MASK_MARK = "\uE210"
+_CODE_MASK_RE = re.compile(_CODE_MASK_MARK + r"(\d+)" + _CODE_MASK_MARK)
 
 # Inline code: \texttt{...} (handles nested braces one level deep)
 _TEXTTT_RE = re.compile(r"\\texttt\{(?:[^{}]|\{[^{}]*\})*\}")
@@ -612,6 +735,9 @@ _SHORT_ITALIC_MATH_NAMES = frozenset((
 _SHORT_ITALIC_WORD_RE = re.compile(r"[^\W\d_]+(?:['’\-][^\W\d_]+)?")
 _GREEK_LETTER_RE = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
 _CYRILLIC_LETTER_RE = re.compile(r"[\u0400-\u052F]")
+# Herhangi bir alfabeden harf (ba\u015Fl\u0131k temizli\u011Finin ba\u015Fl\u0131\u011F\u0131 bo\u015Falt\u0131p
+# bo\u015Faltmad\u0131\u011F\u0131 denetimi).
+_HAS_LETTER_RE = re.compile(r"[^\W\d_]")
 _LATIN_VOWELS = frozenset("aeiouyàáâãäåæèéêëìíîïòóôõöøœùúûüýÿ")
 
 
@@ -1013,6 +1139,21 @@ def _translate_local_xref(match: re.Match, category: str) -> str:
     return f"{tr_label}\u00a0{number_part}"
 
 
+def _restore_xref_stash(out: str, protected: str, original: str,
+                        ref_stash: List[str]) -> str:
+    """\u00c7eviriye at\u0131f belirte\u00e7lerinin (``<<REF_n>>``) T\u00fcrk\u00e7e bi\u00e7imini yaz.
+
+    Par\u00e7a \u00f6zg\u00fcn dilinde b\u0131rak\u0131ld\u0131ysa (\u00e7\u0131kt\u0131, modele giden korunmu\u015f metnin
+    kendisi) kaynak metin AYNEN d\u00f6ner: \u00f6zg\u00fcn dilde kalan dipnot / vurgu
+    i\u00e7ine T\u00fcrk\u00e7e at\u0131f etiketi ("B\u00f6l\u00fcm 4.2") yaz\u0131lmaz.
+    """
+    if ref_stash and " ".join(out.split()) == " ".join(protected.split()):
+        return original
+    for idx, tr_ref in enumerate(ref_stash):
+        out = out.replace(f"<<REF_{idx}>>", tr_ref)
+    return out
+
+
 # 2026-09-30 (F1, MT-10): k\u0131sa \textsuperscript{..} / \textsubscript{..}
 # (dipnot i\u015fareti, \u00fcs, "1\textsuperscript{er}") MT'ye HAM LaTeX olarak
 # gidiyordu; model komutu \u00e7evirip ('\d\u00fczlem{1}') ya da d\u00fcz metne '^{1}'
@@ -1105,6 +1246,41 @@ _TITLEPAGE_ENV_RE = re.compile(
     r"\\begin\{titlepage\}.*?\\end\{titlepage\}",
     re.DOTALL,
 )
+# Yeniden kurulan başlık sayfasının tek satırlık grubu: "{<boyut> metin\par}".
+# Kitap adı ve alt başlık satırları (dönüştürücü: BASLIK_SAYFASI_AD /
+# BASLIK_SAYFASI_ALT) yer tutucudaki blok içinde çevrilir; yazar / kurum /
+# yayıncı satırları ve eski biçim ("{\Huge\bfseries X}\par") dokunulmaz.
+_TITLEPAGE_LINE_RE = re.compile(
+    r"^(?P<pre>[ \t]*\{(?P<cmd>\\[A-Za-z]+(?:\\[A-Za-z]+)*)[ \t]+)"
+    r"(?P<text>[^\n]*?)(?P<post>\\par\}[ \t]*)$",
+    re.MULTILINE,
+)
+# Modele düz metin gider: dönüştürücünün kaçışladığı simgeler açılır,
+# çeviriden sonra yeniden kaçışlanır. Başka LaTeX içeren satır çevrilmez.
+_TITLEPAGE_UNESCAPE = (("\\&", "&"), ("\\%", "%"), ("\\#", "#"), ("\\_", "_"))
+_TITLEPAGE_ESCAPE = {"\\": "\\textbackslash{}", "&": "\\&", "%": "\\%",
+                     "#": "\\#", "_": "\\_", "$": "\\$", "{": "\\{",
+                     "}": "\\}", "~": "\\textasciitilde{}",
+                     "^": "\\textasciicircum{}"}
+_TITLEPAGE_ESCAPE_RE = re.compile(r"[\\&%#_${}~^]")
+
+
+def _titlepage_plain(text: str) -> Optional[str]:
+    """Başlık sayfası satırının modele gidecek düz metni; kaçışlı simge
+    dışında LaTeX (komut, matematik, ayraç) içeriyorsa None."""
+    plain = text
+    for src, dst in _TITLEPAGE_UNESCAPE:
+        plain = plain.replace(src, dst)
+    if any(c in plain for c in "\\${}~^") or not plain.strip():
+        return None
+    return plain.strip()
+
+
+def _titlepage_escape(text: str) -> str:
+    """Çevirinin başlık sayfasına yazılacak biçimi: tek satır, TeX özel
+    karakterleri tek geçişte kaçışlı."""
+    return _TITLEPAGE_ESCAPE_RE.sub(lambda m: _TITLEPAGE_ESCAPE[m.group(0)],
+                                    " ".join(text.split()))
 
 # Bibliography: the entire thebibliography block should be stashed
 # so that author names, titles, journal names are never translated.
@@ -1200,47 +1376,176 @@ def bibliography_regions(text: str) -> List[Tuple[int, int, str]]:
     return regions
 
 
-def _stash_bibliography_sections(text: str, push) -> Tuple[str, int]:
+# Kaynakça GİRDİSİ ölçütü (2026-11-16). Başlık adı kaynakça adıyla aynı olan
+# gerçek bölüm vardır ("\chapter{Literatur}" edebiyat, "Литература",
+# programlama kitabında "2.3 References" başvuru türleri); eskiden adı
+# eşleşen bölgenin bütün düzyazısı modele gitmeden kaynak dilde kalıyordu.
+# Artık yalnız girdi yapısındaki paragraf korunur. Satır düzeyi:
+#   * güçlü girdi: \bibitem, numaralı girdi ("[3]", "3.", "3)"), ya da yazar
+#     adı + ayraç içinde yayın yılı ("Hartwig, K. (2019)", "North DW (2012)");
+#   * zayıf girdi: yayın yılı + yazar adı ya da kısa künye satırı;
+#   * çok cümleli uzun satır düzyazıdır (yıl geçse de).
+# Bölge düzeyi: içerik paragraflarının en az yarısı girdiyse bölge kaynakçadır
+# (girdi paragrafları korunur, başlık kaynakça adıyla çevrilir); değilse
+# düzyazı bölümüdür (yalnız güçlü girdi paragrafı korunur, gerisi ve başlık
+# olağan yoldan çevrilir). Derlem ölçümü (output/ + kutuphane/, 471 tekil
+# gövde): gerçek kaynakça paragraflarının girdi sayılmayanı yalnız bölgeye
+# karışmış dizin / sayfa artığı; kaynakça dışı düzyazı paragraflarının
+# %1,4'ü (çoğu yıl anan kısa cümle) zayıf girdi görünür, bölge kapısı
+# bunları düzyazı bölümünde korumaz.
+_BIB_ENTRY_STRONG_RE = re.compile(
+    r"\\bibitem|^\s*(?:\\item\s*)?(?:\[\s*\d{1,4}\s*\]|\d{1,4}[.)]\s)")
+_BIB_YEAR_RE = re.compile(r"(?<![\d.,])(?:1[5-9]\d\d|20\d\d)[a-z]?(?!\d)")
+# Ayraç içinde yayın yılı: "(2012)", "(2018 Nov 3)", "(2013, April)".
+_BIB_PAREN_YEAR_RE = re.compile(r"\((?:1[5-9]|20)\d\d[a-z]?\b[^()\n]{0,15}\)")
+# Yazar adı: "K. Hartwig", "J. R. Smith", "Hartwig, K.", "Левашов А. К.",
+# baş harfi noktasız yazar-yıl biçimi "North DW (2012)", "Brauer M, …".
+_BIB_AUTHOR_RE = re.compile(
+    r"\b[A-ZÄÖÜÉÀ-ÞА-ЯЁ]\.\s?(?:[A-ZÄÖÜÉÀ-ÞА-ЯЁ]\.\s?)*[A-ZÄÖÜÉÀ-ÞА-ЯЁ][\w'’-]+"
+    r"|\b[A-ZÄÖÜÉÀ-ÞА-ЯЁ][\w'’-]+,\s+[A-ZÄÖÜÉÀ-ÞА-ЯЁ]\."
+    r"|\b[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\."
+    r"|\b[A-ZÄÖÜÉÀ-Þ][\w'’-]+\s+[A-Z]{1,3}\b(?=,|\s*\(|\s+et\s+al)")
+# Düzyazı cümle sınırı: küçük harfle biten sözcük + nokta + büyük harf (yazar
+# baş harfi "A. K." tek büyük harf olduğu için sayılmaz).
+_BIB_PROSE_BOUNDARY_RE = re.compile(
+    r"[a-zäöüßàâçéèêëîïôûùüÿñа-яё]{2,}[.!?]\s+[A-ZÄÖÜÀ-ÞА-ЯЁ]")
+# Düzyazı sayılan satır: en az bu kadar cümle sınırı ve sözcük.
+_BIB_PROSE_MIN_BOUNDARIES = 2
+_BIB_PROSE_MIN_WORDS = 25
+# Yalnız yıl taşıyan (yazar biçimi görünmeyen) satır en çok bu kadar sözcükse
+# künye sayılır; daha uzunu yıl anan düzyazıdır.
+_BIB_YEAR_ONLY_MAX_WORDS = 40
+_BIB_STRUCTURAL_LINE_RE = re.compile(
+    r"^\s*(?:\\(?:begin|end)\{[^}]*\}(?:\[[^\]]*\])?|\\item|\\(?:small|"
+    r"footnotesize|noindent|par|medskip|bigskip|smallskip))\s*$")
+_BIB_PARAGRAPH_SPLIT_RE = re.compile(r"(\n[ \t]*\n)")
+
+
+# Satır / paragraf girdi düzeyleri.
+_BIB_NOT_ENTRY, _BIB_WEAK_ENTRY, _BIB_STRONG_ENTRY = 0, 1, 2
+
+
+def _bibliography_entry_level(line: str) -> int:
+    """Satırın kaynakça girdisi düzeyi (yok / zayıf / güçlü)."""
+    if _BIB_ENTRY_STRONG_RE.search(line):
+        return _BIB_STRONG_ENTRY
+    if not _BIB_YEAR_RE.search(line):
+        return _BIB_NOT_ENTRY
+    author = bool(_BIB_AUTHOR_RE.search(line))
+    # Yazar + ayraç içinde yıl: künye (birleşmiş çok girdili satır da).
+    if author and _BIB_PAREN_YEAR_RE.search(line):
+        return _BIB_STRONG_ENTRY
+    words = len(line.split())
+    if (len(_BIB_PROSE_BOUNDARY_RE.findall(line)) >= _BIB_PROSE_MIN_BOUNDARIES
+            and words >= _BIB_PROSE_MIN_WORDS):
+        return _BIB_NOT_ENTRY
+    if author or words <= _BIB_YEAR_ONLY_MAX_WORDS:
+        return _BIB_WEAK_ENTRY
+    return _BIB_NOT_ENTRY
+
+
+def _bibliography_paragraph_level(paragraph: str) -> Optional[int]:
+    """Paragrafın girdi düzeyi: satırlarının en az yarısının ulaştığı en
+    yüksek düzey. Yalnız yapı satırından (``\\begin{itemize}`` …) oluşan
+    paragrafta None (içerik yok)."""
+    levels = [_bibliography_entry_level(ln) for ln in paragraph.splitlines()
+              if ln.strip() and not _BIB_STRUCTURAL_LINE_RE.match(ln)]
+    if not levels:
+        return None
+    for level in (_BIB_STRONG_ENTRY, _BIB_WEAK_ENTRY):
+        if 2 * sum(1 for lv in levels if lv >= level) >= len(levels):
+            return level
+    return _BIB_NOT_ENTRY
+
+
+def _stash_bibliography_sections(text: str, push,
+                                 prose_titles: Optional[set] = None,
+                                 bib_titles: Optional[set] = None,
+                                 ) -> Tuple[str, int]:
     """Kaynakça bölgelerinin girdilerini yer tutucuya al (G2a-2).
 
-    İç başlık satırları gövdede kalır; aralarındaki her öbek boşluk kenarları
-    korunarak tek yer tutucu olur (paragraf ayrımı ve geri dönüş birebir).
+    İç başlık satırları gövdede kalır; aralarındaki öbek, bütün içerik
+    paragrafları girdiyse boşluk kenarları korunarak tek yer tutucu olur
+    (paragraf ayrımı ve geri dönüş birebir), değilse her girdi paragrafı ayrı
+    yer tutucu olur ve düzyazı paragrafı gövdede kalıp çevrilir. Kaynakça
+    sayılmayan bölgenin (bkz. modül notu) başlığı *prose_titles*'a yazılır
+    (başlık kaynakça adı sayılmadan çevrilir) ve bölge sayılmaz; kaynakça
+    bölgesinin başlığı *bib_titles*'a.
     Döner ``(metin, bölge_sayısı)``."""
     regions = bibliography_regions(text)
     if not regions:
         return text, 0
 
-    def flush(chunk: List[str], out: List[str]) -> None:
-        block = "".join(chunk)
+    def wrap(block: str) -> str:
         core = block.strip()
-        if not core:
-            out.append(block)
-            return
         lead = block[:len(block) - len(block.lstrip())]
         trail = block[len(block.rstrip()):]
-        out.append(lead + push(core) + trail)
+        return lead + push(core) + trail
+
+    def paragraphs(block: str) -> List[Tuple[str, Optional[int]]]:
+        """``[(parça, düzey)]``; ayraç / boş parçada düzey -1."""
+        parts = []
+        for part in _BIB_PARAGRAPH_SPLIT_RE.split(block):
+            if not part:
+                continue
+            if not part.strip() or _BIB_PARAGRAPH_SPLIT_RE.fullmatch(part):
+                parts.append((part, -1))
+            else:
+                parts.append((part, _bibliography_paragraph_level(part)))
+        return parts
 
     out: List[str] = []
     pos = 0
+    n_regions = 0
     for start, end, title in regions:
         out.append(text[pos:start])
+        # Başlık satırları ("h") ve aralarındaki öbekler ("b").
+        pieces: List[Tuple[str, str]] = []
         chunk: List[str] = []
         n_lines = 0
         for line in text[start:end].splitlines(keepends=True):
             if _BIB_LINE_HEADING_RE.match(line):
-                flush(chunk, out)
+                pieces.append(("b", "".join(chunk)))
                 chunk = []
-                out.append(line)
+                pieces.append(("h", line))
                 continue
             chunk.append(line)
             n_lines += bool(line.strip())
-        flush(chunk, out)
+        pieces.append(("b", "".join(chunk)))
+        split = [(kind, s, paragraphs(s) if kind == "b" else [])
+                 for kind, s in pieces]
+        levels = [lv for _k, _s, parts in split for _p, lv in parts
+                  if lv is not None and lv >= 0]
+        is_bib = (not levels
+                  or 2 * sum(1 for lv in levels if lv >= _BIB_WEAK_ENTRY)
+                  >= len(levels))
+        min_level = _BIB_WEAK_ENTRY if is_bib else _BIB_STRONG_ENTRY
+        for kind, s, parts in split:
+            if kind == "h" or not s.strip():
+                out.append(s)
+            elif is_bib and all(lv is None or lv < 0 or lv >= min_level
+                                for _p, lv in parts):
+                out.append(wrap(s))           # bütün öbek girdi (eski biçim)
+            else:
+                for p, lv in parts:
+                    keep = lv is not None and lv >= min_level
+                    out.append(wrap(p) if keep else p)
         pos = end
-        logger.info("Kaynakça bölümü korundu (girdiler modele gitmez, "
-                    "yalnız başlık çevrilir): '%s', %d satır.",
-                    title.strip(), n_lines)
+        if is_bib:
+            n_regions += 1
+            if bib_titles is not None:
+                bib_titles.add(" ".join(title.split()))
+            logger.info("Kaynakça bölümü korundu (girdiler modele gitmez, "
+                        "yalnız başlık çevrilir): '%s', %d satır.",
+                        title.strip(), n_lines)
+        else:
+            if prose_titles is not None:
+                prose_titles.add(" ".join(title.split()))
+            logger.info("Adı kaynakça olan bölümün çoğu kaynakça girdisi "
+                        "değil, düzyazı olarak çevrilir: '%s', %d satır.",
+                        title.strip(), n_lines)
     out.append(text[pos:])
-    return "".join(out), len(regions)
+    return "".join(out), n_regions
 
 
 # #57 (2026-07-17) sınır kuralının belgesi: bölüm içi \section{References}
@@ -1358,17 +1663,31 @@ def _without_placeholders(text: str) -> str:
     return _ANY_PLACEHOLDER_RE.sub(" ", text)
 
 
+# Çeviride binlik ayırıcıyla gruplanmış sayı: "26.000", "26 000", "26\,000",
+# "150~000", bölünemez / ince boşluklu biçimler. Her grup tam üç hane; virgül
+# ayırıcı DEĞİL (Türkçede ondalık işaretidir: "26,000" 26 okunur).
+_THOUSANDS_GROUPED_RE = re.compile(
+    r"(?<![\d.])\d{1,3}(?:(?:\.|[    ]|\\,|~)\d{3})+(?!\d)")
+
+
 def missing_numbers(source: str, translated: str) -> set:
     """Kaynaktaki 2+ haneli sayılardan çeviride bulunmayanlar (boş = tamam).
 
     Türkçe ondalık virgül noktaya çevrilerek karşılaştırılır (eski davranış).
+    Kaynaktaki ayırıcısız sayının çeviride binlik ayırıcılı yazımı ("26000"
+    -> "26.000" / "26 000") aynı rakam dizisidir, kayıp sayılmaz; yalnız
+    karşılaştırma hoşgörülüdür, metin değişmez (yazım kaynağa sadık kalır).
     """
     src = set(_SIGNIFICANT_NUMBER_RE.findall(_without_placeholders(source)))
     if not src:
         return set()
-    out = set(_SIGNIFICANT_NUMBER_RE.findall(
-        _without_placeholders(translated).replace(",", ".")))
-    return src - out
+    plain = _without_placeholders(translated)
+    out = set(_SIGNIFICANT_NUMBER_RE.findall(plain.replace(",", ".")))
+    missing = src - out
+    if missing:
+        missing -= {re.sub(r"\D", "", m.group(0))
+                    for m in _THOUSANDS_GROUPED_RE.finditer(plain)}
+    return missing
 
 
 def new_relation_symbols(source: str, translated: str) -> Counter:
@@ -1424,6 +1743,29 @@ def latex_skeleton(text: str) -> Tuple[Tuple[str, ...], Tuple[bool, ...]]:
     return tuple(seq), tuple(filled)
 
 
+# C1 (2026-11-11, dalga C): kaçışlı yüzde işareti ve Türkçe sözcük karşılığı.
+ESCAPED_PERCENT = "\\%"
+PERCENT_WORDS_TR = ("yüzde",)
+_ESCAPED_PERCENT_RE = re.compile(r"\\%")
+_BARE_PERCENT_RE = re.compile(r"(?<!\\)%")
+_PERCENT_WORD_RE = re.compile(
+    r"(?<![^\W\d_])(?:" + "|".join(PERCENT_WORDS_TR) + r")(?![^\W\d_])",
+    re.IGNORECASE)
+
+
+def percent_deficit(source: str, translated: str) -> Tuple[int, int]:
+    """``(kaynaktaki, çevirideki)`` yüzde işareti sayısı; çeviride ``\\%`` ve
+    "yüzde" sözcüğü birlikte sayılır. Çevirideki kaynaktakinden azsa yüzde
+    işareti düşmüştür (içerik kaybı)."""
+    src = len(_ESCAPED_PERCENT_RE.findall(_without_placeholders(source)))
+    if not src:
+        return 0, 0
+    flat = _without_placeholders(translated)
+    out = (len(_ESCAPED_PERCENT_RE.findall(flat))
+           + len(_PERCENT_WORD_RE.findall(flat)))
+    return src, out
+
+
 def latex_skeleton_problem(source: str, translated: str) -> Optional[str]:
     """Çeviri kaynağın LaTeX iskeletini bozduysa kısa Türkçe neden, yoksa None.
 
@@ -1438,6 +1780,14 @@ def latex_skeleton_problem(source: str, translated: str) -> Optional[str]:
     """
     s_seq, s_fill = latex_skeleton(source)
     t_seq, t_fill = latex_skeleton(translated)
+    # C1 (2026-11-11, dalga C): kaçışlı yüzde işareti ("\\%") yapı değil
+    # metindir; Türkçede sayının önüne geçer ("37 \\%" → "\\%37") ya da sözcükle
+    # yazılır ("yüzde 37"). Dizide sayılınca doğru çeviri reddediliyordu (11
+    # Kasım ölçümü: "komut/ayraç dizisi değişti (\\% \\% → -)", sekiz deneme,
+    # cümle özgün dilde kaldı). İşaretin tümden düşmesini
+    # LatexTranslator._structure_problem ayrıca görür (percent_deficit).
+    s_seq = tuple(t for t in s_seq if t != ESCAPED_PERCENT)
+    t_seq = tuple(t for t in t_seq if t != ESCAPED_PERCENT)
     if s_seq != t_seq:
         return "komut/ayraç dizisi değişti (%s → %s)" % (
             " ".join(s_seq[:_SKELETON_LOG_ITEMS]) or "-",
@@ -1732,6 +2082,13 @@ NO_ANSWER_REASON = "cevap yok (düşünme payı doldu)"
 # FX3 (2026-10-05, V2 Y6): arka uç kullanılamıyorken (devre açık) bırakılan
 # parçanın işaret nedeni.
 BACKEND_DOWN_REASON = "model kullanılamıyor (devre açık)"
+# A3 (2026-10-17, kalem 3): son bekçinin yer tutucu kalıntısı yüzünden özgün
+# dilinde bıraktığı paragrafın işaret nedeni.
+PLACEHOLDER_REMNANT_REASON = "yer tutucu kalıntısı"
+# B1 (2026-11-11): isteği arka uç hatasıyla (sunucu hatası, zaman aşımı)
+# dönen parçanın işaret nedeni. Bu parçada çevrilmemiş-parça kurtarma sırası
+# koşmaz (hatalı sunucuya istek yağdırıp devre kesiciyi tetiklemesin).
+MT_ERROR_REASON = "model hatası (istek başarısız)"
 # Yankı (model girdiyi aynen döndürdü) ancak bu kadar 2+ harfli sözcük taşıyan
 # yer tutuculu metinde hatadır; daha azı (sayı/sembol satırı) meşru yankıdır
 # (B-11, 2026-07-27 _count_identical_result ile aynı eşik).
@@ -2117,14 +2474,354 @@ def localize_decimal_separators(translated: str, source: str,
 CONTEXT_FRAGMENT_MAX_WORDS = 8
 # Zincirdeki en çok display (segment boyu sınırlı kalsın).
 CONTEXT_GROUP_MAX_DISPLAYS = 3
+# A3 (2026-10-17, kalem 5; beta raporu kusur #5): display'den SONRA küçük
+# harfle başlayan devam paragrafı ("where …", "that is,", "so that …",
+# "which …") cümlenin devamıdır; giriş paragrafı 8 sözcükten uzunsa grup
+# kurulmuyor, devam modele TEK BAŞINA gidiyordu (bir model denemesinde
+# "where Eq. (1.3) was applied." → "Denk. (1.3)’nin uygulandığı yerlerde.").
+# Kural: devam küçük harfle başlıyorsa giriş paragrafının SON cümlesi (en
+# çok CONTEXT_LEAD_MAX_WORDS sözcük, cümle sonu noktalaması yok) display ve
+# devamla grup olur; önceki cümleler ("baş") ayrı çevrilip aynı paragrafta
+# kalır. Ölçüt (astro örneğinin 20 sayfası, kaynak gövde): bu yapıdaki 39
+# girişin 11'i gruplanıyordu (tek cümle, ≤ 8 sözcük); son cümle sözcük
+# sayıları 1–23 arasında 35 giriş, 35/38/56/66 sözcükle 4 giriş. Sınır 30:
+# 35 giriş (%90) gruplanır, segment boyu sınırlı kalır.
+CONTEXT_LEAD_MAX_WORDS = 30
 # Stash öğesi display matematik mi (\[...\], $$...$$, equation/align/... ortamı).
+# C1 (2026-11-11): ortam kümesinin tek kaynağı yerel_display.DISPLAY_ORTAMLARI.
 _DISPLAY_STASH_RE = re.compile(
-    r"\s*(?:\\\[|\$\$|\\begin\{(?:equation|align|gather|multline|flalign"
-    r"|alignat|eqnarray|displaymath)\*?\})")
+    r"\s*(?:\\\[|\$\$|\\begin\{(?:" + "|".join(_display.DISPLAY_ORTAMLARI)
+    + r")\*?\})")
 # Cümle sonu noktalaması (iki nokta ve noktalı virgül cümleyi bitirmez:
 # "The solution is:" display'e bağlanır).
 _FRAGMENT_END_RE = re.compile(r"[.!?…][\"'”’)»\]]*\Z")
 _LONE_PLACEHOLDER_RE = re.compile(r"\s*(<<LATEX_(\d+)>>)\s*")
+
+# A3 (2026-10-17, kalem 1; beta raporu kusur #4): bağlam grubunun çevirisinde
+# display'in HEMEN ardından gelen parça. Türkçe söz dizimi cümle sonunu
+# display'e taşıyınca model noktalamayı yer tutucunun arkasına koyuyor
+# ("yani, <<LATEX_9>>. Eğer …", "<<LATEX_7>>; burada …") ya da eki
+# yer tutucuya bağlıyor ("<<LATEX_4>>’ın alanı"); bölme o parçayı kaynağın
+# devam yuvasına yazınca dizgide satır başı (hatta yeni paragraf) ".",
+# ";" ya da "’ın" ile başlıyordu (bir model denemesinde 4 sayfada). Kural
+# (deterministik, kayıpsız): noktalama display'in SONUNA (kapanış
+# ayracından, \label/\tag/\\ kuyruğundan önce) alınır; display zaten AYNI
+# noktalamayla bitiyorsa tekrar yazılmaz; başka noktalamayla bitiyorsa ya
+# da sonu yorum satırıysa (güvenle eklenemez) parça display'e boş satırsız
+# bitişik kalır. Kesme işaretli ekle başlayan parça da display'e boş
+# satırsız bitişir. Display'in sonuna alınan biçim: ':' matematikte ilişki
+# simgesidir (önüne kalın boşluk girer), '{:}' sıradan atom olarak dizilir.
+_DISPLAY_TRAILING_PUNCT = {".": ".", ",": ",", ";": ";", ":": "{:}"}
+# Parçanın başındaki TEK noktalama (üç nokta ve ".5" gibi ondalık değil).
+_LEADING_DISPLAY_PUNCT_RE = re.compile(r"([.,;:])(?![.,;:\d])\s*")
+# Kesme işaretli ek: ardından küçük harf gelir (alıntı açan tırnak değil).
+_LEADING_SUFFIX_MARKS = _display.KESME_ISARETLERI
+# Display'in kapanış ayracı (stash öğesinin sonunda).
+_DISPLAY_CLOSE_RE = re.compile(r"(?:\\\]|\$\$|\\end\{[A-Za-z]+\*?\})\s*\Z")
+# Display gövdesinin sonunda noktalamanın ÖNÜNDE kalacak kuyruk: boşluk,
+# satır sonu (\\ [aralık]), \label, \tag, \nonumber/\notag.
+_DISPLAY_BODY_TAIL_RE = re.compile(
+    r"(?:\s+|\\\\(?:\[[^\]\n]*\])?|\\label\{[^{}]*\}|\\tag\*?\{[^{}]*\}"
+    r"|\\nonumber|\\notag)\Z")
+
+
+def display_with_trailing_punct(display: str, punct: str) -> Tuple[str, Optional[str]]:
+    """Display matematiğin sonuna *punct* ekle (A3, 2026-10-17, kalem 1).
+
+    Döner ``(durum, yeni_display)``: ``"moved"`` (eklendi), ``"duplicate"``
+    (display zaten aynı noktalamayla bitiyor; değişmez), ``"conflict"``
+    (başka noktalamayla bitiyor) ya da ``"unsupported"`` (kapanış ayracı
+    bulunamadı, gövde boş ya da son satırı yorum). Yalnız ``"moved"``
+    durumunda yeni metin döner, diğerlerinde None.
+    """
+    form = _DISPLAY_TRAILING_PUNCT.get(punct)
+    close = _DISPLAY_CLOSE_RE.search(display)
+    if form is None or close is None:
+        return "unsupported", None
+    end = close.start()
+    while True:
+        tail = _DISPLAY_BODY_TAIL_RE.search(display, 0, end)
+        if tail is None or tail.start() == end:
+            break
+        end = tail.start()
+    head = display[:end]
+    opening = _DISPLAY_STASH_RE.match(head)
+    if not head.strip() or (opening is not None and opening.end() >= len(head)):
+        return "unsupported", None
+    last_line = head.rsplit("\n", 1)[-1]
+    if re.search(r"(?<!\\)%", last_line):
+        return "unsupported", None
+    # Komut adına bitişik işaret noktalama değildir: '\right.' görünmez
+    # ayraç, '\,' / '\;' / '\:' boşluk komutu.
+    command_mark = re.search(r"\\(?:[A-Za-z]+)?[.,;:]\Z", head) is not None
+    for existing, existing_form in _DISPLAY_TRAILING_PUNCT.items():
+        if (existing_form != existing and head.endswith(existing_form)) or (
+                head.endswith(existing) and not command_mark):
+            return ("duplicate" if existing == punct else "conflict"), None
+    return "moved", head + form + display[end:]
+
+
+# A3 (2026-10-17, kalem 2): bütün öğe olarak stash'lenen vurgu (\textit /
+# \textbf / \emph); geri yazımda kapanışından sonraki boşluk kuralı.
+_EMPHASIS_ITEM_RE = re.compile(r"\\(?:textit|textbf|emph)\{.*\}", re.S)
+# Vurgulu sözcüğe bitişik yazılan Türkçe çekim eki dizisi: çoğul, iyelik,
+# durum (belirtme, yönelme, bulunma, ayrılma, ilgi, vasıta), -ki, ek-fiil
+# ("lar", "ları", "tan", "ndan", "yı", "nin", "deki", "dır"). Bitişik harf
+# dizisinin TAMAMI kalıba uyarsa ek sayılır; uymazsa ("her", "noktası",
+# "olan") ayrı sözcüktür. Bağımsız sözcük olup kalıba uyanlar dışlanır.
+_TR_SUFFIX_RUN_RE = re.compile(
+    r"(?:l[ae]r)?"
+    r"(?:s?[ıiuü]|[ıiuü]?m[ıiuü]z|[ıiuü]?n[ıiuü]z|[ıiuü]?m|[ıiuü]?n)?"
+    r"(?:n?[ıiuü]n|y?[ıiuü]|n[ıiuü]|y?[ae]|n[ae]|n?[dt][ae]n?|y?l[ae])?"
+    r"(?:ki)?"
+    r"(?:[dt][ıiuü]r|y?d[ıiuü])?")
+_TR_SUFFIX_STANDALONE = frozenset({"ile"})
+_LETTER_RUN_RE = re.compile(r"[^\W\d_]+")
+
+
+def glued_turkish_suffix(text: str, pos: int) -> bool:
+    """*text*'in *pos* konumundan başlayan bitişik harf dizisi (küçük harf)
+    bir Türkçe çekim eki dizisi mi? (A3, 2026-10-17, kalem 2)"""
+    m = _LETTER_RUN_RE.match(text, pos)
+    if m is None:
+        return False
+    run = m.group(0)
+    if run != run.lower() or run in _TR_SUFFIX_STANDALONE:
+        return False
+    return _TR_SUFFIX_RUN_RE.fullmatch(run) is not None
+
+
+# ---------------------------------------------------------------------------
+# A3 (2026-10-17, kalem 3; beta raporu kusur #2): yer tutucu kalıntısı.
+# Model yer tutucunun ADINI çevirip ayraçlarını bozabiliyor: "[[FORMÜLA_0]]"
+# (çekirdeğin onarım deseni FX3'te genişledi), altı kaynak dilin biçimleri
+# ("[[FÓRMULA_0]]", "[[FORMULE_0]]", "[[ФОРМУЛА_0]]", "[[FORMEL 1]]"),
+# "<<LATEKS_3>>", "«LATEX_3»", ayracı düşmüş "LATEX_3". Gövdeye geçen tek
+# kalıntı TeX'te '_' yüzünden bütün paragrafı matematik kipine düşürür
+# (bir model denemesinde paragraf boşluksuz italik basıldı, sayfadan taştı).
+# Biçim genel tutuldu (ad + rakam); KAYNAKTA aynı sayıda geçen biçim kalıntı
+# sayılmaz. Geçerli <<LATEX_n>> / <<CMD_n>> kalıntı değildir (kümeleri
+# _placeholder_mismatch denetler).
+_VALID_PLACEHOLDER_RE = re.compile(r"<<(?:LATEX|CMD)_\d+>>")
+# Biçimler öncelik sırasıyla TEK desende (soldan ilk eşleşme; iç içe biçim
+# — "<<LATEKS_3>>" içindeki "<LATEKS_3>" — iki kez sayılmaz).
+_REMNANT_SHAPES: Tuple[str, ...] = (
+    # Çift köşeli/açılı ayraç: ad + rakam ya da yalnız rakam.
+    r"\[\[\s*(?:[^\W\d_][^\[\]\n]{0,30}?)?[\s_-]*\d+\s*\]\]",
+    r"<<\s*(?:[^\W\d_][^<>\n]{0,30}?)?[\s_-]*\d+\s*>>",
+    # Tırnak ya da tek açılı ayraç: ad + rakam.
+    r"(?:[«‹《〈⟨]{1,2}|<)\s*[^\W\d_]{2,}[\s_-]*\d+\s*(?:[»›》〉⟩]{1,2}|>)",
+    # Tel biçimi adayları (kalem 4): ayarlanınca model sınırında kalan
+    # biçim de kalıntıdır.
+    r"\{\{\s*\d+\s*\}\}",
+    r"<\s*ph\b[^<>\n]{0,24}?/?\s*>",
+    r"【\s*\d+\s*】",
+)
+# Ayracı düşmüş ad: BÜYÜK harfli (her alfabe) ya da bilinen yer tutucu adı
+# + '_' + rakam ('\_' kaçışlı biçim düzyazıdır).
+_REMNANT_RE = re.compile("|".join(
+    ["(?:" + shape + ")" for shape in _REMNANT_SHAPES]
+    + [r"(?<![\\\w])(?P<bare>[^\W\d_]{3,})_\d+(?!\w)"]))
+_PLACEHOLDER_NAME_STEMS = frozenset({
+    "latex", "lateks", "латекс", "cmd", "komut", "formula", "formul",
+    "formule", "formel", "формула", "unit", "birim", "einheit", "unite",
+    "unidad", "unita", "единица", "ref", "pgref", "term", "terim",
+    "termine", "термин",
+})
+
+
+def _plain_name(name: str) -> str:
+    """Küçük harf, aksansız ad ("BİRİM" → "birim", "Fórmula" → "formula")."""
+    folded = unicodedata.normalize("NFD", name.casefold())
+    return "".join(c for c in folded if not unicodedata.combining(c))
+
+
+def _remnant_matches(text: str):
+    """*text* içindeki yer tutucu kalıntısı eşleşmeleri (geçerli
+    <<LATEX_n>>/<<CMD_n>> maskelenir; konumlar *text*'e göredir)."""
+    if not text:
+        return
+    masked = _VALID_PLACEHOLDER_RE.sub(lambda m: " " * len(m.group(0)), text)
+    for m in _REMNANT_RE.finditer(masked):
+        name = m.group("bare")
+        if name is not None and not (
+                name.isupper() or _plain_name(name) in _PLACEHOLDER_NAME_STEMS):
+            continue
+        yield m
+
+
+def _remnant_tokens(text: str) -> List[str]:
+    """Kalıntı belirteçleri (iç boşluk tekleştirilmiş)."""
+    return [" ".join(m.group(0).split()) for m in _remnant_matches(text)]
+
+
+def placeholder_remnants(translated: str, original: str) -> Counter:
+    """Çeviride kaynaktakinden FAZLA görünen yer tutucu kalıntıları
+    (çoklu küme; boşsa kalıntı yok). A3 (2026-10-17, kalem 3).
+
+    Retranslator / AutoFix gibi başka katmanlar da aynı ölçütü kullanabilir
+    (kalıntılı parça özgün diline döner)."""
+    out = Counter(_remnant_tokens(translated))
+    if not out:
+        return out
+    return out - Counter(_remnant_tokens(original))
+
+
+# ---------------------------------------------------------------------------
+# A3 (2026-10-17, kalem 4): yer tutucu TEL BİÇİMİ (modelin gördüğü biçim).
+# Katman içinde yer tutucular hep <<LATEX_n>> / <<CMD_n>> kalır (yüzlerce
+# desen buna bağlı); seçilen biçim yalnız MODEL SINIRINDA uygulanır: metin
+# çekirdeğe giderken yer tutucular segment içinde 1'den numaralanıp biçime
+# çevrilir, dönüşte geri çevrilir (_PlaceholderWire). Bellek ve cevapsızlık
+# anahtarları aynı kodlamayla tutarlı kalır. Varsayılan "latex" kodlama
+# YAPMAZ: bugünkü davranış ve İngilizce kilit testi birebir aynıdır.
+# Seçim gerçek model ölçümüne bağlı (A3/sonda/yer_tutucu_sonda.py; Hy-MT2
+# kartının "Delimiters" istem kipiyle birlikte ölçülecek).
+#
+# Adaylar (gerekçe: modelin aynen kopyalama olasılığı, çevrilecek sözcük
+# taşımaması, LaTeX'te güvenlik):
+#   latex  <<LATEX_n>>  bugünkü; "LATEX" sözcüğü çevrilebiliyor/çekimlenebiliyor
+#                       ("[[FORMÜLA_0]]" ailesi), büyük kimlik (LATEX_1234)
+#                       rakam bozulmasına açık; kalıntıdaki '_' TeX'i bozar.
+#   suslu  {{n}}        Hy-MT2 kartının "Structured Data" isteminin ÇEVRİLMEZ
+#                       dediği değişken yer tutucusu biçimi ("{{var}}");
+#                       sözcük yok, küçük yerel numara; kalıntı TeX'te '{}'
+#                       grubu olur (paragrafı matematik kipine düşürmez).
+#   xliff  <ph id="n"/> yerelleştirme verisinin (XLIFF/TMX) satır içi etiketi;
+#                       çeviri modellerinin eğitiminde etiketi aynen taşıma
+#                       örüntüsü yaygın; kalıntı TeX'te düz metin (güvenli).
+#   kose   【n】         Çince metinde etiket/atıf ayracı; Hunyuan ailesinin
+#                       eğitim verisinde sık, "Delimiters" isteminin "ayraç"
+#                       tanımına en yakın; sözcük yok; kalıntı TeX'te yalnız
+#                       eksik glif uyarısı.
+# Ortam değişkeni koşu başına seçer (kitap_sozlugu'nun istem anahtarıyla
+# aynı düzen); LatexTranslator.placeholder_format özniteliği onu ezer.
+YER_TUTUCU_BICIMI_VARSAYILAN = "latex"
+YER_TUTUCU_ORTAM_DEGISKENI = "KITAPCEVIR_YER_TUTUCU_BICIMI"
+
+
+@dataclass(frozen=True)
+class PlaceholderWireFormat:
+    """Bir tel biçimi: kodlama şablonu (``{n}`` = segment içi 1'den numara),
+    çözme deseni (grup 1 = numara; modelin ekleyebileceği iç boşluklara
+    toleranslı) ve çekirdeğin yer tutucu cümlesindeki örnek belirteç."""
+    name: str
+    template: str
+    decode_re: "re.Pattern[str]"
+    example: str
+
+
+PLACEHOLDER_WIRE_FORMATS: Dict[str, Optional[PlaceholderWireFormat]] = {
+    "latex": None,  # kodlama yok (bugünkü <<LATEX_n>> / <<CMD_n>>)
+    "suslu": PlaceholderWireFormat(
+        "suslu", "{{{{{n}}}}}", re.compile(r"\{\{\s*(\d+)\s*\}\}"), "{{1}}"),
+    "xliff": PlaceholderWireFormat(
+        "xliff", '<ph id="{n}"/>',
+        re.compile(r"<\s*ph\s+id\s*=\s*[\"'“”]?\s*(\d+)\s*[\"'“”]?\s*/?\s*>"),
+        '<ph id="1"/>'),
+    "kose": PlaceholderWireFormat(
+        "kose", "【{n}】", re.compile(r"【\s*(\d+)\s*】"), "【1】"),
+}
+_WIRE_SOURCE_TOKEN_RE = re.compile(r"<<(?:LATEX|CMD)_\d+>>")
+
+
+def placeholder_wire_format_name(value: Optional[str] = None) -> str:
+    """Geçerli tel biçimi adı: *value* > ortam değişkeni > varsayılan.
+    Bilinmeyen ad uyarıyla varsayılana döner."""
+    for raw, source in ((value, "ayar"),
+                        (os.environ.get(YER_TUTUCU_ORTAM_DEGISKENI), "ortam")):
+        name = (raw or "").strip().lower()
+        if not name:
+            continue
+        if name in PLACEHOLDER_WIRE_FORMATS:
+            return name
+        logger.warning("Bilinmeyen yer tutucu biçimi %r (%s); geçerli: %s. "
+                       "Varsayılan %r kullanılıyor.", raw, source,
+                       ", ".join(PLACEHOLDER_WIRE_FORMATS),
+                       YER_TUTUCU_BICIMI_VARSAYILAN)
+        return YER_TUTUCU_BICIMI_VARSAYILAN
+    return YER_TUTUCU_BICIMI_VARSAYILAN
+
+
+def encode_placeholder_wire(text: str, fmt: Optional[PlaceholderWireFormat]
+                            ) -> Tuple[str, Optional[Dict[int, str]]]:
+    """Segmentin <<LATEX_n>>/<<CMD_n>> yer tutucularını tel biçimine çevir.
+
+    Döner ``(kodlu_metin, tablo)``; tablo yerel numara → özgün belirteç.
+    Biçim yoksa, metinde yer tutucu yoksa ya da metin biçimin desenini
+    ZATEN içeriyorsa (çözmede karışırdı) metin aynen döner, tablo None."""
+    if fmt is None or not text or "<<" not in text:
+        return text, None
+    tokens = _WIRE_SOURCE_TOKEN_RE.findall(text)
+    if not tokens or fmt.decode_re.search(text):
+        return text, None
+    table: Dict[int, str] = {}
+    local: Dict[str, int] = {}
+    for tok in tokens:
+        if tok not in local:
+            local[tok] = len(local) + 1
+            table[local[tok]] = tok
+    encoded = _WIRE_SOURCE_TOKEN_RE.sub(
+        lambda m: fmt.template.format(n=local[m.group(0)]), text)
+    return encoded, table
+
+
+def decode_placeholder_wire(text, fmt: Optional[PlaceholderWireFormat],
+                            table: Optional[Dict[int, str]]):
+    """Tel biçimindeki belirteçleri özgün yer tutuculara geri çevir.
+    Tabloda olmayan numara aynen kalır (yer tutucu kalıntısı bekçisi
+    görür); metin değilse aynen döner."""
+    if fmt is None or not table or not isinstance(text, str):
+        return text
+    return fmt.decode_re.sub(
+        lambda m: table.get(int(m.group(1)), m.group(0)), text)
+
+
+class _PlaceholderWire:
+    """Çekirdek çevirmenin önüne konan ince sarmalayıcı (A3, kalem 4).
+
+    ``translate_text`` / ``translate_batch_protected`` /
+    ``_translate_batch_hymt`` metni kodlayıp çözer; ``memory_commit`` /
+    ``memory_reject`` / ``no_answer_for`` anahtarı aynı kodlamayla iletir;
+    diğer her öznitelik (okuma ve yazma) çekirdeğe geçer. Çekirdekte
+    olmayan yöntem burada da yoktur (``hasattr`` sözleşmesi korunur)."""
+
+    _TEXT_IN_OUT = frozenset({"translate_text"})
+    _TEXT_KEY = frozenset({"memory_commit", "memory_reject", "no_answer_for"})
+    _LIST_IN_OUT = frozenset({"translate_batch_protected", "_translate_batch_hymt"})
+
+    def __init__(self, inner, fmt: PlaceholderWireFormat):
+        object.__setattr__(self, "_wire_inner", inner)
+        object.__setattr__(self, "wire_format", fmt)
+
+    def __getattr__(self, name):
+        inner = object.__getattribute__(self, "_wire_inner")
+        fmt = object.__getattribute__(self, "wire_format")
+        attr = getattr(inner, name)
+        if not callable(attr):
+            return attr
+        if name in self._TEXT_IN_OUT:
+            def _text(text, *args, **kwargs):
+                enc, table = encode_placeholder_wire(text, fmt)
+                return decode_placeholder_wire(attr(enc, *args, **kwargs), fmt, table)
+            return _text
+        if name in self._TEXT_KEY:
+            def _key(text, *args, **kwargs):
+                return attr(encode_placeholder_wire(text, fmt)[0], *args, **kwargs)
+            return _key
+        if name in self._LIST_IN_OUT:
+            def _list(texts, *args, **kwargs):
+                pairs = [encode_placeholder_wire(t, fmt) for t in texts]
+                out = attr([p[0] for p in pairs], *args, **kwargs)
+                if not isinstance(out, list) or len(out) != len(pairs):
+                    return out
+                return [decode_placeholder_wire(o, fmt, p[1])
+                        for o, p in zip(out, pairs)]
+            return _list
+        return attr
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_wire_inner"), name, value)
 
 
 class _ContextGroup(str):
@@ -2139,6 +2836,10 @@ class _ContextGroup(str):
         obj.items = items
         obj.joined = joined
         obj.displays = displays
+        # B1 (2026-11-11, kalem 4): grup, önceki grubun devam paragrafının
+        # SON cümlesiyle başlıyorsa (giriş devri) iki cümle arasındaki özgün
+        # boşluk; çıktıda grubun önüne yazılır (_group_output).
+        obj.join_ws = ""
         return obj
 
 
@@ -2324,6 +3025,12 @@ class LatexTranslator:
         # G2c (KARAR 25): kitap sözlüğü (glossary_shared.tsv; kaynak dilde).
         # Yüklü çevirmene geçer: segment istemine terim karşılıkları eklenir.
         self.kitap_sozlugu = kitap_sozlugu
+        # A3 (2026-10-17, kalem 4): modelin gördüğü yer tutucu biçimi
+        # (PLACEHOLDER_WIRE_FORMATS). None: ortam değişkeni
+        # YER_TUTUCU_ORTAM_DEGISKENI, o da yoksa varsayılan "latex" (kodlama
+        # yok, bugünkü davranış).
+        self.placeholder_format: Optional[str] = getattr(
+            pipeline_config, "placeholder_format", None)
 
         # Lazy-loaded
         self._translator: Optional[object] = None
@@ -2422,7 +3129,30 @@ class LatexTranslator:
                 if callable(defer):
                     defer(True)
                 logger.info("BookTranslator ready.")
+        # A3 (2026-10-17, kalem 4): varsayılan biçimde (ayar ve ortam
+        # değişkeni yok) hiçbir şey yapılmaz.
+        if (getattr(self, "placeholder_format", None)
+                or os.environ.get(YER_TUTUCU_ORTAM_DEGISKENI)):
+            self._apply_placeholder_wire()
         return self._translator
+
+    def _apply_placeholder_wire(self) -> None:
+        """Seçili tel biçimini çekirdek çevirmene uygula (A3, kalem 4):
+        varsayılanda sarmalayıcı kaldırılır, başka biçimde çekirdek
+        :class:`_PlaceholderWire` ile sarılır (biçim değişmişse yenisiyle)."""
+        name = placeholder_wire_format_name(getattr(self, "placeholder_format", None))
+        fmt = PLACEHOLDER_WIRE_FORMATS.get(name)
+        current = self._translator
+        inner = (object.__getattribute__(current, "_wire_inner")
+                 if isinstance(current, _PlaceholderWire) else current)
+        if fmt is None:
+            self._translator = inner
+            return
+        if isinstance(current, _PlaceholderWire) and current.wire_format is fmt:
+            return
+        self._translator = _PlaceholderWire(inner, fmt)
+        logger.info("Yer tutucu tel biçimi: %s (modele giden örnek %s).",
+                    name, fmt.example)
 
     def _raise_cached_translator_error(self) -> None:
         """Önbellekteki yükleme hatasını (varsa) yeni bir örnek olarak fırlat.
@@ -2633,6 +3363,13 @@ class LatexTranslator:
         self._no_answer_texts = set()
         self._backend_down_logged = set()
         self._backend_down_suppressed = 0
+        # C1 (B-2): modelin bu koşuda en az bir kez düşürdüğü yer tutucular
+        # (kimlikler gövdede tektir); açık içerik stratejisi bunlara bakar.
+        self._lost_placeholder_tokens = set()
+        # Adı kaynakça olan bölgelerin sınıfı (düzyazı / girdi) — başlık
+        # çevirisi buna bakar (_bibliography_heading_tr).
+        self._bib_prose_titles = set()
+        self._bib_entry_titles = set()
         self._snapshot_model_stats()
         self._checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
         self._checkpoint_counter = 0
@@ -2656,6 +3393,9 @@ class LatexTranslator:
         # yer tutucudayken; kaynakta geçen işaret meşru içeriktir).
         stashed_source = body
         self._stash_list = stash  # keep ref for checkpoint
+        # C1 (kalem 6): özgün öğeler — özgün dilde bırakılan parçanın ayrı
+        # çevrilmiş vurgulu terimleri buradan geri yazılır.
+        self._stash_originals = list(stash)
         self.stats.placeholders_stashed = len(stash)
         logger.info("Stashed %d protected fragments.", len(stash))
 
@@ -2673,6 +3413,10 @@ class LatexTranslator:
 
         # 3. Segment and translate free-form paragraphs
         body = self._translate_paragraphs(body)
+
+        # 3a. B1 (2026-11-11, kalem 6): matematik içindeki düzyazı
+        #     (\text{const.}) kapalı tabloyla çevrilir (model çağrısı yok).
+        self._translate_math_text(stash)
 
         # 3b. Stash integrity check: verify placeholder count in body
         #     matches stash list size.  If MT consumed or duplicated
@@ -2758,6 +3502,11 @@ class LatexTranslator:
         # 4. Restore LaTeX placeholders (reverse order for nesting safety)
         body = self._restore_stash(body, stash)
 
+        # 4a. A3 (2026-10-17, kalem 3): gövde yazılmadan önce yer tutucu
+        #     kalıntısı son taraması (paragraf bekçisi ve öğe doğrulaması
+        #     onu zaten durdurur; burada bulgu yeni bir yol demektir).
+        body = self._final_remnant_guard(body, latex_body)
+
         # 4b. Glossary verify: KALDIRILDI (GLS-D5). inject_terms artık
         #     çağrılmadığından glossary_term_map her zaman boştu ve bu blok
         #     hiç çalışmıyordu. Terminoloji zorlaması Phase 5.75
@@ -2765,6 +3514,22 @@ class LatexTranslator:
 
         # 5. Post-processing: fix brace imbalances introduced by translation
         body = self._fix_line_brace_balance(body)
+
+        # 5a. C1 (2026-11-11, dalga C; okuma bulgusu B-1): display'den
+        #     sonraki satır kesme işaretli ekle ya da noktalamayla
+        #     başlamasın (ek ve noktalama display'in sonuna alınır).
+        body = self._settle_display_tails(body)
+
+        # 5b. C1 (2026-11-11, dalga C; B-7): özgün dilde bırakılan parçada
+        #     açılmış vurgu kabuğu geri yazılır (\\textit{i.e.}): çevrilemeyen
+        #     parça kaynakla BİREBİR kalır.
+        if (getattr(self.stats, "latin_abbrev_unwrapped", 0)
+                and self.stats.kept_source_segments):
+            body, _n_shell = _kisaltma.ozgun_kalanda_kabugu_geri_yaz(
+                body, latex_body)
+            if _n_shell:
+                logger.info("Özgün dilde kalan parçada %d Latince kısaltmanın "
+                            "vurgu kabuğu geri yazıldı.", _n_shell)
 
         # 5b. (FX3: istem işareti son süpürmesi 3c'ye, restore öncesine taşındı.)
 
@@ -2832,12 +3597,16 @@ class LatexTranslator:
         if self.stats.kept_source_segments:
             logger.warning(
                 "UYARI: %d parça çevrilemedi ve özgün dilinde bırakıldı "
-                "(neden: %s; kurtarma: tekrar %d, sade biçim %d). QC bunları "
+                "(neden: %s; kurtarma: tekrar %d, sade biçim %d, açık "
+                "içerik %d, kenar soyma %d, cümle düzeyi %d). QC bunları "
                 "çevrilmemiş satır olarak raporlar.",
                 self.stats.kept_source_segments,
                 self._kept_source_reasons(),
                 self.stats.recovered_by_retry,
-                self.stats.recovered_by_simplified)
+                self.stats.recovered_by_simplified,
+                self.stats.recovered_by_open,
+                self.stats.recovered_by_peel,
+                self.stats.recovered_by_sentences)
         _suppressed = getattr(self, "_backend_down_suppressed", 0)
         if _suppressed:
             logger.warning(
@@ -2898,7 +3667,11 @@ class LatexTranslator:
                 path = self._checkpoint_dir / FINAL_CHECKPOINT_NAME
             else:
                 path = self._checkpoint_dir / "translated_body_checkpoint.tex"
-            path.write_text(body, encoding="utf-8")
+            # B3 (2026-11-11, K8 e): atomik yazım. Yarım yazılmış FINAL
+            # checkpoint (üst verisi henüz yazılmamış ya da önceki koşunun
+            # aynı kaynaklı üst verisi) --resume'da "bitmiş çeviri" diye
+            # döndürülür, kitabın kalanı kaybolurdu.
+            _atomic_write_text(path, body)
             self._save_checkpoint_meta()
             logger.info(
                 "Checkpoint saved: %s (%d segments translated so far)",
@@ -2953,10 +3726,8 @@ class LatexTranslator:
         }
         meta_path = self._checkpoint_dir / "checkpoint_meta.json"
         try:
-            meta_path.write_text(
-                json.dumps(meta, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            _atomic_write_text(
+                meta_path, json.dumps(meta, indent=2, ensure_ascii=False))
         except OSError:
             pass  # best-effort
 
@@ -3087,7 +3858,16 @@ class LatexTranslator:
         #      modele gitmeden çevrilir (_bibliography_heading_tr). Eskiden
         #      yalnız İngilizce/Türkçe ad tanınıyor ve başlık da korunup
         #      çevrilmiyordu.
-        text, n_bib = _stash_bibliography_sections(text, _push)
+        #      Adı kaynakça olup içeriği düzyazı olan bölüm (2026-11-16)
+        #      korunmaz; başlığı da kaynakça adı sayılmaz (bkz.
+        #      _bibliography_heading_tr).
+        if getattr(self, "_bib_prose_titles", None) is None:
+            self._bib_prose_titles = set()
+        if getattr(self, "_bib_entry_titles", None) is None:
+            self._bib_entry_titles = set()
+        text, n_bib = _stash_bibliography_sections(
+            text, _push, prose_titles=self._bib_prose_titles,
+            bib_titles=self._bib_entry_titles)
         if n_bib:
             stats = getattr(self, "stats", None)
             if stats is not None:
@@ -3112,6 +3892,21 @@ class LatexTranslator:
         # 3. Display math \[...\], 3b. $$...$$, 4. inline $...$ — TeX okuma
         #    sırasıyla (F3-01: bitişik atom ve atıf kaçışı düzyazı yutmaz).
         text = _stash_math_spans(text, _push)
+        # 3z. C1 (2026-11-11, dalga C; okuma bulgusu B-7): vurgu kabuğundaki
+        #     Latince kısaltma (\textit{i.e.}, \textit{e.g.}) düz metne
+        #     açılır. Eskiden "simge" sayılıp BÜTÜN yer tutucuya alınıyordu;
+        #     model anlamını göremediği yer tutucuyu ad gibi çekimliyor ("ve
+        #     i.e.'e dik"), karşılığının yanına bırakıyor ya da düşürüyordu
+        #     (B-2: paragraf özgün dilde kaldı). Matematik ve kod zaten
+        #     stash'te; dipnot, altyazı ve başlık metni henüz gövdede.
+        #     Tablo bloğu 1b'de stash'lendi: öğesi yerinde açılır.
+        if getattr(self, "target_lang", "tr") == "tr":
+            text, _n_abbr = _kisaltma.vurgu_kabugunu_ac(text)
+            for _i, _item in enumerate(stash):
+                if isinstance(_item, str) and _TABULAR_ITEM_RE.match(_item):
+                    stash[_i], _n_cell = _kisaltma.vurgu_kabugunu_ac(_item)
+                    _n_abbr += _n_cell
+            self._bump_stat_by("latin_abbrev_unwrapped", _n_abbr)
         # 4b. Footnotes: stash entire \footnote{...} block.
         #     Runs AFTER math environments so any math inside footnotes
         #     is already stashed.  Inner text is translated later in
@@ -3871,6 +4666,12 @@ class LatexTranslator:
         if key is None:
             return None
         stripped = (text or "").strip()
+        # Bu koşuda içeriği düzyazı bulunan (girdi bölgesi olmayan) bölümün
+        # başlığı kaynakça adı sayılmaz: olağan başlık yolundan çevrilir.
+        flat = " ".join(stripped.split())
+        if (flat in (getattr(self, "_bib_prose_titles", None) or ())
+                and flat not in (getattr(self, "_bib_entry_titles", None) or ())):
+            return None
         m = _BIB_NUM_PREFIX_RE.match(stripped)
         prefix = m.group(0) if m else ""
         name = stripped[len(prefix):]
@@ -3980,8 +4781,17 @@ class LatexTranslator:
             for pattern in self._PROMPT_LEAK_PATTERNS:
                 if pattern.search(result):
                     # FX3 (V2 Y2): kaynakta geçen biçim meşru içeriktir.
-                    result = sub_unless_in_source(
+                    cleaned = sub_unless_in_source(
                         pattern, result, text_for_mt).strip()
+                    # Başlık temizlikle boşaltılamaz: harf bırakmayan silme
+                    # uygulanmaz (başlığın tamamı desene uyuyorsa o başlığın
+                    # kendisidir; "Yorum Ekleme" gibi).
+                    if cleaned != result and not _HAS_LETTER_RE.search(cleaned):
+                        logger.warning(
+                            "Başlık temizliği başlığı boşaltacaktı, "
+                            "uygulanmadı: %r", result)
+                        continue
+                    result = cleaned
             result = self._fix_turkish_ascii(result)
 
             # B-1 fix: DİL KAPISI. MT sonucu hâlâ İngilizce/echo ise kabul etme.
@@ -3994,6 +4804,16 @@ class LatexTranslator:
                 or _heading_is_echo(text_for_mt, result)
                 or _heading_is_echo(text_clean, result)
             )
+            # Kaynakla yalnız Türkçe noktalı büyük İ ile ayrılan sonuç
+            # ("Impuls" -> "İmpuls", "Integral" -> "İntegral") Türkçe
+            # yazımdır, yankı değil: yankı anahtarı İ'yi de I gibi "i"ye
+            # küçültüyor, doğru çeviri atılıp kaynak yazım kalıyordu.
+            # İngilizce kaynakta aynı biçim çoğunlukla çevrilmemiş sözcüktür
+            # ("Input" -> "İnput"): orada kapı değişmez.
+            if (is_echo and not self._source_is_english()
+                    and (_heading_dotted_i_only_diff(text_for_mt, result)
+                         or _heading_dotted_i_only_diff(text_clean, result))):
+                is_echo = False
             # 2026-09-24: yarım çeviri kapısı. is_english_line tek Türkçe
             # karakter görünce "Türkçe" diyor; "İki–Phase Flow Dynamics"
             # (kaynağın 3 ardışık kelimesi aynen duruyor) kapıdan geçiyordu.
@@ -4012,7 +4832,15 @@ class LatexTranslator:
                     "Heading MT half-translated (source run survives), "
                     "rejected: %r -> %r", text_clean, result,
                 )
-            if not is_echo and not keeps_run and not self._heading_is_english(result):
+            # Harfli kaynak başlığın harfsiz (boş) sonucu çeviri değildir:
+            # boş dize dil kapılarının hepsinden "Türkçe" diye geçiyordu.
+            emptied = (not _HAS_LETTER_RE.search(result)
+                       and bool(_HAS_LETTER_RE.search(text_for_mt)))
+            if emptied:
+                logger.warning("Heading MT result has no text, rejected: "
+                               "%r -> %r", text_clean, result)
+            if (not is_echo and not keeps_run and not emptied
+                    and not self._heading_is_english(result)):
                 # MT kabul edildi. HEAD-01 fix: kelime-SINIRLI glossary
                 # post-pass ile MT'nin bıraktığı bilinen İngilizce terimleri
                 # düzelt (substring değil; 'Section' 'Sectional'ı bozmaz).
@@ -4157,6 +4985,9 @@ class LatexTranslator:
 
             body = _CAPTION_RE.sub(_caption_repl, body)
 
+        # Başlık sayfası (yer tutucudaki blok): kitap adı ve alt başlıklar.
+        self._translate_titlepage_texts()
+
         # Handle \href display text inside stashed placeholders.
         # We translate the display_text portion of each stashed \href.
         self._translate_href_display_texts()
@@ -4166,6 +4997,52 @@ class LatexTranslator:
         self._translate_stashed_formatting()
 
         return body
+
+    def _translate_titlepage_texts(self) -> None:
+        """Yer tutucudaki başlık sayfasında kitap adını ve alt başlıkları
+        çevir (yerinde, ``self._stash_list``).
+
+        Başlık sayfası ayraç yapısı bozulmasın diye bütün olarak yer
+        tutucuya alınır; eskiden kitap adı ve alt başlıklar hiç modele
+        gitmiyordu. Kitap adı başlık yoluyla (``_translate_heading_text``:
+        başlık kipi, dil kapısı, Türkçe başlık büyük harfi), alt başlıklar
+        altyazı yoluyla (toplu, kurtarmalı) çevrilir. Yazar, kurum, yayıncı
+        satırları kaynak dilde kalır. Satır biçimi dönüştürücüdedir
+        (``converter.BASLIK_SAYFASI_AD`` / ``BASLIK_SAYFASI_ALT``); eski
+        biçimli blok (önceki çıkarımdan devam) dokunulmadan kalır.
+        """
+        stash = getattr(self, "_stash_list", None)
+        if not stash:
+            return
+        from latex_pipeline.converter import BASLIK_SAYFASI_ALT, BASLIK_SAYFASI_AD
+        for i, item in enumerate(stash):
+            if not isinstance(item, str) or not _TITLEPAGE_ENV_RE.fullmatch(item):
+                continue
+            titles: List[Tuple[Tuple[int, int], str]] = []
+            subtitles: List[Tuple[Tuple[int, int], str]] = []
+            for m in _TITLEPAGE_LINE_RE.finditer(item):
+                plain = _titlepage_plain(m.group("text"))
+                if plain is None:
+                    continue
+                if m.group("cmd") == BASLIK_SAYFASI_AD:
+                    titles.append((m.span("text"), plain))
+                elif m.group("cmd") == BASLIK_SAYFASI_ALT:
+                    subtitles.append((m.span("text"), plain))
+            if not titles and not subtitles:
+                continue
+            new_texts: Dict[Tuple[int, int], str] = {}
+            for span, plain in titles:
+                new_texts[span] = _titlepage_escape(self._translate_heading_text(plain))
+            if subtitles:
+                outs = self._translate_lines_preserving_placeholders_batch(
+                    [plain for _, plain in subtitles])
+                for (span, _plain), out in zip(subtitles, outs):
+                    new_texts[span] = _titlepage_escape(out)
+            for (a, b), text in sorted(new_texts.items(), reverse=True):
+                item = item[:a] + text + item[b:]
+            stash[i] = item
+            logger.info("Başlık sayfası: %d kitap adı, %d alt başlık satırı "
+                        "çevrildi.", len(titles), len(subtitles))
 
     def _translate_href_display_texts(self) -> None:
         """For stashed \\href{URL}{display}, translate the display part.
@@ -4214,6 +5091,7 @@ class LatexTranslator:
                 mt_jobs.append({
                     "i": i, "pre": m.group(1), "post": m.group(3),
                     "ref_stash": _ref_stash, "text": protected,
+                    "display": display,
                 })
             else:
                 mt_jobs.append({
@@ -4227,8 +5105,9 @@ class LatexTranslator:
         # 2. gecis: toplu MT + oge bazinda geri-yazma.
         outs = self._safe_translate_batch([j["text"] for j in mt_jobs])
         for job, translated in zip(mt_jobs, outs):
-            for idx, tr_ref in enumerate(job["ref_stash"]):
-                translated = translated.replace(f"<<REF_{idx}>>", tr_ref)
+            translated = _restore_xref_stash(
+                translated, job["text"], job.get("display", job["text"]),
+                job["ref_stash"])
             self._stash_list[job["i"]] = f"{job['pre']}{translated}{job['post']}"
 
     # Regex for EPUB placeholder hallucinations that MT may inject.
@@ -4297,6 +5176,10 @@ class LatexTranslator:
         like = cls._STASH_ITEM_PH_LIKE_RE.findall(translated)
         exact = cls._STASH_ITEM_LATEX_PH_RE.findall(translated)
         if len(like) != len(exact):
+            return False
+        # A3 (2026-10-17, kalem 3): kaynakta olmayan yer tutucu kalıntısı
+        # ("[[FÓRMULA_0]]", "LATEKS_3") taşıyan öğe kaynak hâliyle kalır.
+        if placeholder_remnants(translated, original):
             return False
         return (Counter(exact)
                 == Counter(cls._STASH_ITEM_LATEX_PH_RE.findall(original)))
@@ -4530,11 +5413,21 @@ class LatexTranslator:
                 tab_begin = tab_m.group(1)
                 tab_body = tab_m.group(2)
                 tab_end = tab_m.group(3)
+                _cells_before = (
+                    getattr(self.stats, "table_cells_translated", 0),
+                    getattr(self.stats, "table_cells_kept_source", 0),
+                ) if getattr(self, "stats", None) is not None else (0, 0)
                 translated_body = self._translate_tabular_body(tab_body)
                 self._stash_list[i] = tab_begin + translated_body + tab_end
-                logger.debug(
-                    "Translated tabular content (item %d, %d chars)",
-                    i, len(tab_body),
+                # C1 (B-17): günlük gerçek sayımı yazar (eskiden hücrelerin
+                # hiçbiri çevrilmese de "Translated tabular content" diyordu).
+                _stats = getattr(self, "stats", None)
+                _n_tr = getattr(_stats, "table_cells_translated", 0) - _cells_before[0]
+                _n_kept = getattr(_stats, "table_cells_kept_source", 0) - _cells_before[1]
+                logger.log(
+                    logging.WARNING if _n_kept else logging.DEBUG,
+                    "Tablo (öğe %d, %d karakter): %d hücre çevrildi, %d hücre "
+                    "kaynak dilde kaldı.", i, len(tab_body), _n_tr, _n_kept,
                 )
 
         if not mt_jobs:
@@ -4551,17 +5444,15 @@ class LatexTranslator:
                     i, job["cmd"], job["inner"], translated, original_item,
                 )
             elif job["kind"] == "fmt_prose":
-                translated = out
                 # Restore cross-ref placeholders
-                for idx, tr_ref in enumerate(job["ref_stash"]):
-                    translated = translated.replace(f"<<REF_{idx}>>", tr_ref)
+                translated = _restore_xref_stash(
+                    out, job["text"], job["inner"], job["ref_stash"])
                 self._commit_fmt_candidate(
                     i, job["cmd"], job["inner"], translated, original_item,
                 )
             else:  # footnote
-                translated = out
-                for idx, tr_ref in enumerate(job["ref_stash"]):
-                    translated = translated.replace(f"<<REF_{idx}>>", tr_ref)
+                translated = _restore_xref_stash(
+                    out, job["text"], job["inner"], job["ref_stash"])
                 self._commit_footnote_candidate(
                     i, job["fn_cmd"], job["opt"], job["inner"],
                     translated, original_item,
@@ -4598,17 +5489,15 @@ class LatexTranslator:
 
     @classmethod
     def _is_unit_like_cell(cls, text: str) -> bool:
-        """Hücre yalnız birim/sembol/sayı mı (çevrilecek sözcük yok)?"""
-        cleaned = re.sub(r"<<(?:LATEX|CMD)_\d+>>", " ", text or "")
-        # FX3 (2026-10-05): komut adı ("\textsuperscript") ve satır içi
-        # matematik sözcük değildir — "km\textsuperscript{3} $s^{-2}$" birim
-        # hücresi modele gidiyor, iskelet bekçisi üç kez geri alıp hücreyi
-        # "özgün dilde bırakıldı" diye işaretliyordu (bir model denemesinde).
-        cleaned = re.sub(r"\$[^$]*\$|\\[A-Za-z@]+\*?", " ", cleaned)
-        for w in cls._CELL_WORD_RE.findall(cleaned):
-            if cls._CELL_VOWEL_RE.search(w):
-                return False
-        return True
+        """Hücre yalnız birim/sembol/sayı mı (çevrilecek sözcük yok)?
+
+        C1 (2026-11-11, dalga C; okuma bulgusu B-17): ölçüt alfabeden
+        bağımsız (:func:`yerel_tablo.birim_gorunumlu`). Eskiden yalnız Latin
+        harfli sözcük aranıyordu (``_CELL_WORD_RE``): Kiril hücre ("Кислород
+        + керосин") birim sayılıp modele HİÇ gitmiyor, Rusça tablonun bütün
+        hücreleri kaynak dilde kalıyordu. Komut adı, satır içi matematik ve
+        yer tutucu sözcük değildir (FX3, 2026-10-05)."""
+        return _tablo.birim_gorunumlu(text)
 
     # B13: Stop words for heading-glossary aware cell translation
     _TABULAR_CELL_STOP_WORDS: Dict[str, str] = {
@@ -4904,28 +5793,141 @@ class LatexTranslator:
     def _translate_cell_keep_rules(self, cell: str) -> str:
         """Tek hücreyi (kural komutları ayrılmış) eski kurallarla çevir."""
         head, core, tail = self._split_cell_rules(cell)
+        special = self._translate_special_cell(core)
+        if special is not None:
+            return head + special + tail
         stripped = core.strip()
         if (len(stripped) < 3
                 or self._TABULAR_SKIP_CELL_RE.match(stripped)
                 or self._TABULAR_STRUCTURAL_RE.match(stripped)
                 or self._is_unit_like_cell(stripped)):
             return cell
-        try:
-            tr = self._translate_cell(core)
-            if tr and tr.strip() and tr.strip() != stripped:
-                return head + tr + tail
-        except Exception as e:
-            logger.debug("Tabular cell translation failed: %s (keeping original)", e)
+        # C1 (B-17): hücre denetimli yoldan çevrilir (kaynak dilde kalma
+        # tespiti + sınırlı yeniden deneme).
+        tr = self._translate_cell_checked(core)
+        if tr and tr.strip() and tr.strip() != stripped:
+            return head + tr + tail
         return cell
+
+    def _translate_special_cell(self, cell: str) -> Optional[str]:
+        """C1 (2026-11-11, dalga C; okuma bulgusu B-17): atlama ölçütlerine
+        takılan ama çevrilmesi gereken iki hücre biçimi; biri değilse None.
+
+        * "nicelik bağlaç birim" başlığı ("ρ in kg/m³" → "ρ (kg/m³)"):
+          kuralla, model çağrısı yok (:func:`yerel_tablo.birim_baglacini_cevir`).
+        * tek vurgu kabuğuna sarılı metin ("\\textbf{shape}"): içi denetimli
+          hücre yolundan çevrilir, kabuk aynen kalır."""
+        if not cell or not cell.strip():
+            return None
+        if getattr(self, "target_lang", "tr") == "tr":
+            converted = _tablo.birim_baglacini_cevir(cell, self._source_code())
+            if converted is not None:
+                self._bump_stat("table_unit_connectives")
+                return converted
+        shell = _tablo.kabuk_ayir(cell)
+        if shell is None:
+            return None
+        head, inner, tail = shell
+        if len(inner.strip()) < 3:
+            return None
+        return head + self._translate_cell_checked(inner) + tail
+
+    def _translate_cell_checked(self, cell: str) -> str:
+        """C1 (2026-11-11, dalga C; okuma bulgusu B-17): hücreyi çevir ve
+        kaynak dilde kalıp kalmadığını denetle.
+
+        Eskiden hücre tek istekle çevriliyor, model onu olduğu gibi
+        döndürünce kimse görmüyordu (kısa hücre düzyazı yankı ölçütünün
+        altında kalır). Artık (:func:`yerel_tablo.hucre_durumu`):
+
+        * kaynak dilde kaldığı kesin olan hücre (kaynak alfabesinden sözcük,
+          işlev sözcüklü yankı, çevrilmemiş cümle) en çok
+          ``TABLO_HUCRE_DENEME_BUTCESI`` kez yeniden denenir: önce başlık
+          kipinde ("çevirisi zorunlu" talimatı), sonra bellek atlanarak düz
+          tekrar. Tutmazsa kaynak hücre BİREBİR korunur, sayılır ve işaret
+          kaydına girer (``ozgun_dilde_kalanlar.json``).
+        * küçük harfli cins ad yankısı ("shape") bir kez başlık kipinde
+          denenir; tutmazsa kaynak kalır, SAYILMAZ (özel ad / ortak sözcük
+          olabilir).
+        * sayı, simge, birim ve özel ad hücresi alarm vermez.
+        """
+        stripped = cell.strip()
+        try:
+            tr = self._translate_cell(cell)
+        except Exception as exc:
+            logger.debug("Tabular cell translation failed: %s (keeping "
+                         "original)", exc)
+            tr = cell
+        if not tr or not tr.strip():
+            tr = cell
+        if getattr(self, "target_lang", "tr") != "tr":
+            return tr
+        lang = self._source_code()
+        state = _tablo.hucre_durumu(stripped, tr, lang,
+                                    cumle_dedektoru=self._is_english_sentence)
+        if state == _tablo.HUCRE_TAMAM:
+            if tr.strip() != stripped:
+                self._bump_stat("table_cells_translated")
+            return tr
+        leading = cell[:len(cell) - len(cell.lstrip())]
+        trailing = cell[len(cell.rstrip()):]
+        budget = (1 if state == _tablo.HUCRE_SUPHELI_YANKI
+                  else _tablo.TABLO_HUCRE_DENEME_BUTCESI)
+        if self.backend_health() or self._had_no_answer(stripped):
+            budget = 0                 # model kullanılamıyor: yeniden deneme yok
+        for attempt in range(budget):
+            cand = self._retry_cell(stripped, heading=(attempt == 0))
+            if cand is None:
+                continue
+            if (" ".join(cand.split()) != " ".join(stripped.split())
+                    and _tablo.hucre_durumu(
+                        stripped, cand, lang,
+                        cumle_dedektoru=self._is_english_sentence)
+                    == _tablo.HUCRE_TAMAM):
+                self._bump_stat("table_cells_recovered")
+                self._bump_stat("table_cells_translated")
+                logger.info("Tablo hücresi yeniden denemede çevrildi: %.60s",
+                            stripped)
+                return leading + cand.strip() + trailing
+        if state == _tablo.HUCRE_KAYNAK_DILDE:
+            self._bump_stat("table_cells_kept_source")
+            self._keep_source(stripped, _tablo.TABLO_HUCRESI_NEDENI)
+            return cell                # kaynak hücre birebir
+        return tr                      # şüpheli yankı: kaynak kalır, sayılmaz
+
+    def _retry_cell(self, text: str, *, heading: bool) -> Optional[str]:
+        """Tablo hücresinin tek yeniden denemesi (bellek okunmaz). *heading*
+        True: başlık kipi (kısa metin, "çevirisi zorunlu" talimatı); False:
+        tekli yol. Sonuç yapısal denetimden (yer tutucu, LaTeX iskeleti,
+        sayı / ilişki simgesi) geçmezse ya da boşsa None."""
+        try:
+            with self._memory_bypassed():
+                if heading:
+                    raw = self._mt_call_with_timeout(text, is_heading=True)
+                    if not raw or not raw.strip():
+                        return None
+                    out = self._post_process_translation(
+                        raw.strip(), text, _skip_retranslation=True)
+                else:
+                    out, _ok, _ = self._attempt_translation(text, None)
+        except Exception as exc:
+            logger.debug("Tablo hücresi yeniden denemesi başarısız: %s", exc)
+            return None
+        if not isinstance(out, str) or not out.strip():
+            return None
+        if self._output_problem(out, text) is not None:
+            return None
+        return out.strip()
 
     def _tabular_label_columns(self, rows: List[str]) -> set:
         """FX3 (MT-15): başlık satırında atıf/numara etiketi (Section, No.,
         Page, Bölüm…) taşıyan sütunların sırası — o sütundaki "1.10" bir
         numaradır, ondalık değil. Başlık: harf içeren ilk '&'li satır."""
         for row in rows:
-            if "&" not in row or not re.search(r"[^\W\d_]{2,}", row):
+            if (not _CELL_SEPARATOR_RE.search(row)
+                    or not re.search(r"[^\W\d_]{2,}", row)):
                 continue
-            cells = row.split("&")
+            cells = _CELL_SEPARATOR_RE.split(row)
             label_re = _cell_header_label_re()
             return {i for i, c in enumerate(cells) if label_re.search(c)}
         return set()
@@ -4970,8 +5972,9 @@ class LatexTranslator:
                 translated_rows.append(row_part)
                 continue
 
-            # Check if row contains & (i.e. it has cells)
-            if '&' not in row_part:
+            # Check if row contains & (i.e. it has cells). Kaçışlı "\&"
+            # hücre içi metindir ("R\&D"), sütun ayracı değildir.
+            if not _CELL_SEPARATOR_RE.search(row_part):
                 # Single-cell row or structural command -- check if
                 # it's a structural line (hline etc.)
                 stripped = row_part.strip()
@@ -4985,8 +5988,8 @@ class LatexTranslator:
                 translated_rows.append(self._translate_cell_keep_rules(row_part))
                 continue
 
-            # Split into cells by &
-            cells = row_part.split('&')
+            # Split into cells by & (kaçışsız ayraç; birleştirme '&' ile)
+            cells = _CELL_SEPARATOR_RE.split(row_part)
             translated_cells: List[str] = []
             for col, cell in enumerate(cells):
                 # F3-10 (2026-09-29): '\\' ile bölünen satırda ayrı satırdaki
@@ -5011,6 +6014,16 @@ class LatexTranslator:
                         translated_cells.append(localized)
                         continue
 
+                # C1 (2026-11-11, dalga C; B-17): vurgu kabuklu hücre
+                # ("\textbf{shape}") ve "nicelik bağlaç birim" başlığı ("ρ
+                # in kg/m³") aşağıdaki atlama ölçütlerinden ÖNCE ele alınır
+                # (ikisi de eskiden "salt komut" / "birim" sayılıp
+                # çevrilmeden kalıyordu).
+                special = self._translate_special_cell(cell)
+                if special is not None:
+                    translated_cells.append(special)
+                    continue
+
                 # Skip empty cells, short cells, numbers-only, LaTeX commands,
                 # unit/symbol-only cells (2026-09-24, H1)
                 if (
@@ -5024,15 +6037,13 @@ class LatexTranslator:
                 # This cell has translatable text content.
                 # B13: _translate_cell tries _HEADING_GLOSSARY first (exact,
                 # numbered, partial) then falls back to _safe_translate.
-                try:
-                    tr = self._translate_cell(cell)
-                    if tr and tr.strip() and tr.strip() != cell_stripped:
-                        translated_cells.append(tr)
-                    else:
-                        translated_cells.append(cell)
-                except Exception as e:
-                    logger.debug("Tabular cell translation failed: %s (keeping original)", e)
-                    translated_cells.append(cell)  # keep original on failure
+                # C1 (B-17): denetimli yol — kaynak dilde kalan hücre
+                # görülür, sınırlı yeniden denenir, kurtarılamazsa sayılır.
+                tr = self._translate_cell_checked(cell)
+                if tr and tr.strip() and tr.strip() != cell_stripped:
+                    translated_cells.append(tr)
+                else:
+                    translated_cells.append(cell)
 
             translated_rows.append('&'.join(translated_cells))
 
@@ -5108,14 +6119,17 @@ class LatexTranslator:
 
         for i, part in enumerate(paragraphs):
             if isinstance(part, _ContextGroup):
-                translated_parts.append(self._translate_context_group(part))
+                translated_parts.append(self._group_output(
+                    part, translated_parts[-1] if translated_parts else ""))
                 paragraph_count += 1
                 continue
             if re.fullmatch(r"\n\s*\n", part):
                 translated_parts.append(part)
                 continue
 
-            translated_block = self._translate_paragraph_block(part)
+            # A3 (2026-10-17, kalem 3): son bekçi (paragraf düzeyi).
+            translated_block = self._guard_remnants(
+                self._translate_paragraph_block(part), part)
             translated_parts.append(translated_block)
             paragraph_count += 1
 
@@ -5166,6 +6180,12 @@ class LatexTranslator:
 
         para_entries: List[Optional[List]] = []  # None = blank separator
         all_segments: List[Dict] = []  # [{text, inline_cmds, ...}, ...]
+
+        def _temiz_boy(text: str) -> int:
+            """Satır içi komutlar ve yer tutucular çıkınca kalan metnin boyu
+            (parça eklemeden önce kısa parçayı ayırmak için)."""
+            stashed, _cmds = self._stash_inline_commands(text)
+            return len(re.sub(r"<<(?:LATEX|CMD)_\d+>>", "", stashed).strip())
 
         def _add_segment(text: str) -> int:
             """Stash inline commands and add to segment list.
@@ -5222,11 +6242,14 @@ class LatexTranslator:
                     prefix = item_match.group(1)
                     text = item_match.group(2)
                     if text and not self._is_placeholder_only(text):
-                        seg_idx = _add_segment(text)
-                        if all_segments[seg_idx]["clean_len"] < 3:
-                            # Nothing left after stash
+                        if _temiz_boy(text) < 3:
+                            # Nothing left after stash. Parça eklenmez:
+                            # eskiden modele gidip sonucu atılıyor ama
+                            # "çevrildi" sayılıyordu (kısa hücreyle aynı:
+                            # sayılmaz, satır aynen kalır).
                             line_list.append((line, None))
                         else:
+                            seg_idx = _add_segment(text)
                             line_list.append((
                                 line,
                                 [("item", seg_idx, prefix, leading)],
@@ -5243,10 +6266,10 @@ class LatexTranslator:
 
                 if "<<LATEX_" not in stripped:
                     # Whole line translatable
-                    seg_idx = _add_segment(stripped)
-                    if all_segments[seg_idx]["clean_len"] < 3:
+                    if _temiz_boy(stripped) < 3:
                         line_list.append((line, None))
                     else:
+                        seg_idx = _add_segment(stripped)
                         line_list.append((
                             line,
                             [("full", seg_idx, leading, stripped)],
@@ -5303,6 +6326,12 @@ class LatexTranslator:
                 deadline=_time.monotonic() + timeout,
                 reason=seg.get("fail_reason"),
                 whole_line=bool(seg.get("whole_line")))
+            # Toplu geçiş parçayı bir kez saymıştı (bekçinin geri aldığı
+            # sonuç "çevrilen", yankı "başarısız"); sayım kurtarmanın son
+            # sonucuna göre düzeltilir: kaynaktan farklıysa çevrilen,
+            # kaynak dilde kaldıysa başarısız (toplam değişmez).
+            self._birim_duzelt(seg.get("sayac"), seg["original"],
+                               translated[seg_idx])
 
         # ---- Reconstruct pass ----
         result_parts: List[str] = []
@@ -5314,7 +6343,8 @@ class LatexTranslator:
                 result_parts.append(paragraphs[entry_i])
                 continue
             if isinstance(entry, tuple):            # ("group", _ContextGroup)
-                result_parts.append(self._translate_context_group(entry[1]))
+                result_parts.append(self._group_output(
+                    entry[1], result_parts[-1] if result_parts else ""))
                 paragraph_count += 1
                 continue
 
@@ -5341,11 +6371,15 @@ class LatexTranslator:
                     if tr != orig_stripped:
                         rlines.append(f"{leading}{tr}")
                     else:
-                        self.stats.segments_skipped += 1
+                        # Parça toplu geçişte zaten sayıldı (atlanan ya da
+                        # başarısız); burada ikinci kez sayılmaz.
                         rlines.append(original_line)
                     self._fire_line_progress(rlines[-1])
 
-            result_parts.append("\n".join(rlines))
+            # A3 (2026-10-17, kalem 3): son bekçi — kalıntılı paragraf
+            # özgün diline döner ve işaretlenir.
+            result_parts.append(self._guard_remnants(
+                "\n".join(rlines), paragraphs[entry_i]))
             paragraph_count += 1
 
             # BATCH-13: intermediate checkpoint yazımı KALDIRILDI.
@@ -5399,14 +6433,47 @@ class LatexTranslator:
     def _join_context_groups(self, paragraphs: List[str]) -> List[str]:
         """``re.split(r"(\\n\\s*\\n)", body)`` listesinde parça + display (+
         devam) dizilerini tek :class:`_ContextGroup` öğesine indir. Liste
-        içerik/ayraç sırasını korur (grup bir içerik öğesidir)."""
+        içerik/ayraç sırasını korur (grup bir içerik öğesidir).
+
+        B1 (2026-11-11, kalem 4; beta raporu kusur #5): bir grubun devam
+        paragrafı aynı zamanda SONRAKİ display'in girişiyse (cümle sonu
+        noktalaması yok, ardından display + küçük harfli devam) sonraki
+        devam eskiden modele tek başına gidiyordu (bir model denemesinde
+        "where all the derivatives are taken …" → "… alındığı durum.").
+          * Ara paragraf TEK cümleyse zincir uzar (en çok
+            CONTEXT_GROUP_MAX_DISPLAYS display).
+          * Çok cümleliyse son cümlesi sonraki grubun girişi olur ("giriş
+            devri"): önceki cümleler bu grubun devamında kalır, iki grup
+            aynı kaynak paragrafını paylaşır (``join_ws``: aradaki boşluk).
+        """
         out: List[str] = []
         n = len(paragraphs)
         i = 0
+        carried: Optional[Tuple[int, str, str]] = None   # (indeks, boşluk, giriş)
         while i < n:
-            if i % 2 == 0 and self._is_context_fragment(paragraphs[i]):
-                items = [("text", paragraphs[i])]
+            lead = None
+            fragment = False
+            taken = carried if carried is not None and carried[0] == i else None
+            carried = None
+            if i % 2 == 0:
+                if taken is not None:
+                    lead = ("", taken[2])
+                elif self._is_context_fragment(paragraphs[i]):
+                    fragment = True
+                else:
+                    # A3 (2026-10-17, kalem 5): uzun giriş + küçük harfli devam.
+                    lead = self._context_lead_parts(paragraphs, i)
+            if lead is not None or fragment:
+                if lead is not None and lead[0]:
+                    # Baş cümleler modele gitmez; grup çevrilince ayrı
+                    # çevrilir (_with_head), tutmazsa paragraf bütün çevrilir.
+                    items = [("head", lead[0]), ("text", lead[1])]
+                elif lead is not None:
+                    items = [("text", lead[1])]
+                else:
+                    items = [("text", paragraphs[i])]
                 displays: List[str] = []
+                handoff: Optional[Tuple[int, str, str]] = None
                 j = i
                 while j + 2 < n:
                     disp = self._display_placeholder(paragraphs[j + 2])
@@ -5417,24 +6484,110 @@ class LatexTranslator:
                     j += 2
                     if j + 2 < n and self._is_plain_text_para(paragraphs[j + 2]):
                         nxt = paragraphs[j + 2]
+                        is_frag = self._is_context_fragment(nxt)
+                        nxt_lead = (None if is_frag
+                                    else self._context_lead_parts(paragraphs, j + 2))
+                        if nxt_lead is not None and nxt_lead[0]:
+                            # Giriş devri: son cümle sonraki grubun girişi.
+                            tail = nxt_lead[0].rstrip()
+                            items += [("sep", paragraphs[j + 1]), ("text", tail)]
+                            handoff = (j + 2, nxt_lead[0][len(tail):], nxt_lead[1])
+                            j += 2
+                            break
                         items += [("sep", paragraphs[j + 1]), ("text", nxt)]
                         j += 2
-                        if (self._is_context_fragment(nxt)
+                        if ((is_frag or nxt_lead is not None)
                                 and len(displays) < CONTEXT_GROUP_MAX_DISPLAYS):
                             continue
                     break
                 if displays:
-                    joined = " ".join(t.strip() for k, t in items if k != "sep")
-                    out.append(_ContextGroup(items, joined, displays))
-                    i = j + 1
+                    joined = " ".join(t.strip() for k, t in items
+                                      if k not in ("sep", "head"))
+                    group = _ContextGroup(items, joined, displays)
+                    if taken is not None:
+                        group.join_ws = taken[1]
+                    out.append(group)
+                    if handoff is not None:
+                        carried = handoff
+                        i = handoff[0]
+                    else:
+                        i = j + 1
+                    continue
+                if taken is not None:
+                    # Giriş devredildi ama grup kurulamadı (beklenmez):
+                    # cümle kaybolmasın, boşluğuyla düz metin olarak kalır.
+                    out.append(taken[1] + taken[2])
+                    i += 1
                     continue
             out.append(paragraphs[i])
             i += 1
         return out
 
+    def _group_output(self, group: "_ContextGroup", prev: str) -> str:
+        """Bağlam grubunun çıktısı (son bekçiyle). Giriş devriyle kurulan
+        grupta (``join_ws``) çıktı önceki grubun devam paragrafına eklenir:
+        önceki çıktı display ile bitiyorsa (Türkçe söz dizimi devamı
+        display'in önüne taşıdı) giriş kendi paragrafını kurar."""
+        out = self._guard_remnants(
+            self._translate_context_group(group), str(group))
+        join = getattr(group, "join_ws", "")
+        if not join:
+            return out
+        tail = re.search(r"(<<LATEX_\d+>>)\s*\Z", prev or "")
+        if tail is not None and self._display_placeholder(tail.group(1)):
+            return "\n\n" + out.lstrip()
+        return join + out
+
+    def _context_lead_parts(self, paragraphs: List[str],
+                            i: int) -> Optional[Tuple[str, str]]:
+        """A3 (2026-10-17, kalem 5): ``paragraphs[i]`` display'e giriş mi?
+        Koşul: ardından display ve KÜÇÜK harfle başlayan tek satırlık devam
+        paragrafı gelir; paragrafın son cümlesi harfle başlar, cümle sonu
+        noktalamasıyla bitmez, en çok CONTEXT_LEAD_MAX_WORDS sözcüktür.
+        Döner ``(baş, giriş)``: baş = önceki cümleler + ayırıcı boşluk (tek
+        cümlede ""); ``baş + giriş`` paragrafın BİREBİR kendisidir."""
+        para = paragraphs[i]
+        if i + 4 >= len(paragraphs) or not self._is_plain_text_para(para):
+            return None
+        if self._display_placeholder(paragraphs[i + 2]) is None:
+            return None
+        cont = paragraphs[i + 4]
+        # Devam kendisi kısa bağlaç parçasıysa ("where" + display + …) o
+        # parça kendi grubunu kurar (G2a-2), bağlamı oradan gelir.
+        if not self._is_plain_text_para(cont) or self._is_context_fragment(cont):
+            return None
+        c = cont.lstrip()[:1]
+        if not (c.isalpha() and c.islower()):
+            return None
+        s = para.rstrip()
+        if _FRAGMENT_END_RE.search(s):
+            return None
+        cut = 0
+        for m in self._source_sentence_split_re().finditer(s):
+            cut = m.end()
+        head, lead = para[:cut], para[cut:]
+        if not re.match(r"\s*[^\W\d_]", lead):
+            return None
+        words = [w for w in lead.split() if not _ANY_PLACEHOLDER_RE.fullmatch(w)]
+        if not 0 < len(words) <= CONTEXT_LEAD_MAX_WORDS:
+            return None
+        return head, lead
+
     def _translate_group_text(self, joined: str) -> Optional[str]:
         """Grubun birleşik satırını çevir: tek deneme + kurtarma (tekrar, sade
-        biçim) — özgün dilde BIRAKMADAN; tutmazsa None."""
+        biçim) — özgün dilde BIRAKMADAN; tutmazsa None.
+
+        Parça sayaçlarına yazmaz: grup ancak çevirisi bölünüp kullanılınca
+        bir parça sayılır (çağıran; tutmazsa parçalar kendi yollarında
+        sayılır)."""
+        anlik = self._sayac_anlik()
+        try:
+            return self._translate_group_text_dene(joined)
+        finally:
+            self._sayac_geri_yukle(anlik)
+
+    def _translate_group_text_dene(self, joined: str) -> Optional[str]:
+        """:meth:`_translate_group_text`'in denemesi (sayaçlar çağıranda)."""
         timeout = getattr(getattr(self, "pipeline_config", None),
                           "segment_timeout", SEGMENT_TIMEOUT_S)
         started = _time.monotonic()
@@ -5446,17 +6599,22 @@ class LatexTranslator:
         if self._core_no_answer_count() != na_before:
             self._note_no_answer(joined)        # FX3 (V2 Y3)
         reason = self._revert_reason(before)
+        # B1 (kalem 2): grup kaynak dilde kaldıysa kabul edilmez.
+        if reason is None and not self._had_no_answer(joined):
+            reason = self._untranslated_reason(result, joined)
         if (reason is None and not is_failed_echo(result, joined)
                 and self._output_problem(result, joined) is None):
             return result
         return self._recover_segment(joined, deadline=started + timeout,
                                      reason=reason, keep_source=False)
 
-    @staticmethod
-    def _split_context_group(group: "_ContextGroup", result: str) -> Optional[str]:
+    def _split_context_group(self, group: "_ContextGroup", result: str) -> Optional[str]:
         """Çeviriyi display yer tutucularından geri böl; display'ler birebir
         ve sırayla. Tutarsızlıkta (eksik/kopya/yer değiştirmiş display, hiç
-        metin yok) None."""
+        metin yok) None. A3 (2026-10-17): display'in hemen ardından gelen
+        noktalama display'in sonuna alınır, kesme işaretli ek display'e
+        bitişir (:meth:`_settle_after_display`; yalnız bölme kesinleşince
+        çalışır — stash'e yan etki yalnız kabul edilen bölmede)."""
         positions = []
         for ph in group.displays:
             if result.count(ph) != 1:
@@ -5483,7 +6641,14 @@ class LatexTranslator:
         # puan 0) ve dizgide fiil yeni paragraf girintisiyle başlıyordu. Bu
         # parça aynı paragrafın devamıdır: display'e BOŞ SATIRSIZ eklenir.
         has_tail_slot = group.items[-1][0] == "text"
-        seg_iter = iter(segs)
+        # A3 (2026-10-17, kalem 1): display'in ardından gelen her parça
+        # (yuva k, display k-1'in arkası) noktalama/ek kuralından geçer;
+        # attach[k]: parça display'e boş satırsız bitişir.
+        attach = [False] * len(segs)
+        for k in range(1, len(segs)):
+            segs[k], attach[k] = self._settle_after_display(
+                group.displays[k - 1], segs[k])
+        seg_iter = iter(enumerate(segs))
         pieces: List[str] = []
         sep_before = ""
         for kind, text in group.items:
@@ -5491,8 +6656,12 @@ class LatexTranslator:
                 sep_before = text if pieces else ""
                 continue
             if kind == "text":
-                seg = next(seg_iter)
+                k, seg = next(seg_iter)
                 if not seg:
+                    continue
+                if attach[k] and pieces:
+                    pieces[-1] = pieces[-1].rstrip() + "\n" + seg
+                    sep_before = ""
                     continue
                 lead = text[:len(text) - len(text.lstrip())]
                 text = lead + seg
@@ -5502,6 +6671,92 @@ class LatexTranslator:
         if tail:
             pieces[-1] = pieces[-1].rstrip() + "\n" + tail
         return "".join(pieces)
+
+    def _settle_after_display(self, display_ph: str, seg: str) -> Tuple[str, bool]:
+        """A3 (2026-10-17, kalem 1): display'in hemen ardından gelen çeviri
+        parçası. Döner ``(parça, bitişik_mi)``.
+
+        Baştaki tek noktalama display'in sonuna alınır (stash öğesi yerinde
+        değişir) ya da display zaten aynı noktalamayla bitiyorsa tekrar
+        yazılmaz; ikisi de olmazsa (başka noktalama, yorumlu son satır)
+        parça olduğu gibi display'e bitişik kalır. Kesme işaretli ekle
+        başlayan parça display'e bitişir. Kayıpsız: parçanın metni değişmez,
+        yalnız baştaki noktalamanın yeri değişir."""
+        m = _LEADING_DISPLAY_PUNCT_RE.match(seg)
+        if m:
+            status = self._move_punct_into_display(display_ph, m.group(1))
+            if status == "moved":
+                self._bump_stat("display_punct_moved")
+            elif status == "duplicate":
+                self._bump_stat("display_punct_merged")
+            else:
+                logger.info("Display'den sonra gelen noktalama display'e "
+                            "alınamadı (%s); parça display'e bitişik kaldı: "
+                            "%.60s", status, seg)
+                return seg, True
+            seg = seg[m.end():]
+        if (len(seg) > 1 and seg[0] in _LEADING_SUFFIX_MARKS
+                and seg[1].isalpha() and seg[1].islower()):
+            self._bump_stat("display_suffix_attached")
+            return seg, True
+        return seg, False
+
+    def _move_punct_into_display(self, display_ph: str, punct: str) -> str:
+        """*display_ph* yer tutucusunun stash öğesinin sonuna *punct* ekle;
+        :func:`display_with_trailing_punct` durumunu döndür."""
+        m = _LONE_PLACEHOLDER_RE.fullmatch(display_ph)
+        stash = getattr(self, "_stash_list", None) or []
+        if m is None:
+            return "unsupported"
+        idx = int(m.group(2))
+        if idx >= len(stash) or not isinstance(stash[idx], str):
+            return "unsupported"
+        status, new = display_with_trailing_punct(stash[idx], punct)
+        if status == "moved" and new is not None:
+            stash[idx] = new
+        return status
+
+    def _settle_display_tails(self, body: str) -> str:
+        """C1 (2026-11-11, dalga C; okuma bulgusu B-1): SON GEÇİŞ — yer
+        tutucular geri yazıldıktan sonra display matematiğin ardından satır
+        başında kalan kesme işaretli ek ("'tür.", "’nin …") ve noktalama
+        ("; burada …") display'in sonuna alınır
+        (:func:`yerel_display.display_sonrasi_onar`).
+
+        Neden son geçiş: A3'ün grup kuralı (:meth:`_settle_after_display`)
+        eki display'e "boş satırsız bitiştiriyordu" — yeni paragraf
+        açılmıyor ama satır yine ekle başlıyordu (11 Kasım ölçümü: 20
+        sayfada 9 olgu, biri sayfa başında). Başka noktalamayla biten
+        display'de noktalama da bitişik kalıyordu. Düz metin üzerinde tek
+        geçiş her yolun (bağlam grubu, tekli yol, kurtarma) çıktısını
+        kapsar; stash'e yan etkisi yoktur. Ek yalnız hedef dil Türkçe iken
+        taşınır. Kayıpsız: harf silinmez / eklenmez, yalnız yeri değişir."""
+        if not isinstance(body, str) or not body:
+            return body
+        try:
+            fixed, counts = _display.display_sonrasi_onar(
+                body, glued_turkish_suffix,
+                ek_tasinsin=getattr(self, "target_lang", "tr") == "tr")
+        except Exception as exc:                     # savunma: gövde korunur
+            logger.warning("Display sonrası ek / noktalama geçişi "
+                           "çalışmadı (%s); gövde değişmedi.", exc)
+            return body
+        self._bump_stat_by("display_suffix_moved", counts["ek"])
+        self._bump_stat_by("display_punct_moved", counts["noktalama"])
+        self._bump_stat_by("display_punct_replaced", counts["noktalama_degisti"])
+        self._bump_stat_by("display_tail_unfixed", counts["kalan"])
+        if counts["ek"] or counts["noktalama"]:
+            logger.info(
+                "Display sonrası satır başı: %d ek display'in sonuna alındı, "
+                "%d noktalama display'e alındı (%d display'in noktalaması "
+                "çevirininkiyle değişti).", counts["ek"], counts["noktalama"],
+                counts["noktalama_degisti"])
+        if counts["kalan"]:
+            logger.warning(
+                "Display sonrası %d parça display'e alınamadı (kapanış "
+                "ayracı bulunamadı); satır ek / noktalamayla başlıyor.",
+                counts["kalan"])
+        return fixed
 
     def _reduced_context_group(
         self, group: "_ContextGroup",
@@ -5541,6 +6796,8 @@ class LatexTranslator:
                  if result is not None else None)
         if split is None:
             return None
+        self._bump_stat("segments_total")          # alt grup bir parça
+        self._birim_sonucu_say(sub.joined, result)
         self._bump_stat("context_groups")
         self._bump_stat("context_groups_reduced")
         logger.info("Bağlaç parçası komşu cümleyle birlikte çevrildi "
@@ -5561,11 +6818,17 @@ class LatexTranslator:
     def _translate_context_group(self, group: "_ContextGroup") -> str:
         """Bağlam grubunu çevir; tutmazsa (FX3) devam paragrafının ilk
         cümlesiyle daraltılmış grubu dene; o da tutmazsa parçaları eskisi
-        gibi ayrı çevir (kayıpsız)."""
+        gibi ayrı çevir (kayıpsız). A3 (kalem 5): grubun "baş" cümleleri
+        (giriş paragrafının son cümlesinden öncekiler) modele grupla
+        gitmez; grup tutunca ayrı çevrilir (:meth:`_with_head`), tutmazsa
+        giriş paragrafı eskisi gibi BÜTÜN çevrilir."""
+        head, group = self._detach_head(group)
         result = self._translate_group_text(group.joined)
         if result is not None:
             split = self._split_context_group(group, result)
             if split is not None:
+                self._bump_stat("segments_total")      # grup bir parça
+                self._birim_sonucu_say(group.joined, result)
                 self._bump_stat("context_groups")
                 logger.info("Bağlaç parçası komşu bağlamla birlikte çevrildi "
                             "(%d display): %.70s", len(group.displays),
@@ -5573,25 +6836,110 @@ class LatexTranslator:
                 for kind, text in group.items:
                     if kind == "text":
                         self._fire_line_progress(text)
-                return split
+                return self._with_head(head, split, group)
         if self._had_no_answer(group.joined):
             # FX3 (V2 Y3): model grupta cevap üretemedi (bekçi tek yeniden
             # denemeyi yaptı): daraltılmış grup ya da parçaların ayrı
             # çevirisi aynı içeriğin TÜREVİNİ yeniden gönderirdi. Grup
             # kaynağı birebir kalır ve işaretlenir (kayıpsız).
-            self._keep_no_answer(str(group))
+            self._keep_no_answer(head + str(group))
+            self._bump_stat("segments_total")          # grup bir parça
+            self._birim_sonucu_say(group.joined, group.joined)
             for kind, text in group.items:
                 if kind == "text":
                     self._fire_line_progress(text)
-            return str(group)
+            return head + str(group)
         reduced = self._translate_reduced_group(group)
         if reduced is not None:
-            return reduced
+            return self._with_head(head, reduced, group)
+        # B1 (2026-11-11, kalem 4): çok display'li grup tek display'li alt
+        # gruplara bölünür (bir model denemesinde iki display'li grup 6
+        # denemede tutmadı, aradaki "where" tek başına "nerede" çevrildi).
+        split = self._translate_split_group(group)
+        if split is not None:
+            return self._with_head(head, split, group)
         self._bump_stat("context_group_fallbacks")
         logger.info("Bağlamlı çeviri tutmadı; parçalar ayrı çevriliyor "
                     "(kayıpsız): %.70s", group.joined)
-        return "".join(self._translate_paragraph_block(text) if kind == "text"
-                       else text for kind, text in group.items)
+        items = list(group.items)
+        if head:
+            items[0] = ("text", head + items[0][1])
+        return "".join(self._translate_fragment(text) if kind == "text"
+                       else text for kind, text in items)
+
+    def _translate_split_group(self, group: "_ContextGroup") -> Optional[str]:
+        """Çok display'li grubu ilk display'inden sonra ikiye böl ve iki alt
+        grubu ayrı çevir (B1, kalem 4). Tek display'li grupta None.
+
+        Sol alt grup: giriş + ilk display. Sağ alt grup: aradaki parça
+        ("where") + kalan display'ler + devam — bağlaç kendi display'i ve
+        devam cümlesiyle birlikte gider. Alt gruplar kendi geri dönüşlerini
+        işletir (özyineleme display sayısıyla sınırlı); kayıpsızdır."""
+        if len(group.displays) < 2:
+            return None
+        items = list(group.items)
+        first = next((k for k, (kind, _t) in enumerate(items)
+                      if kind == "disp"), None)
+        if (first is None or first + 2 >= len(items)
+                or items[first + 1][0] != "sep" or items[first + 2][0] != "text"):
+            return None
+        left_items, sep = items[:first + 1], items[first + 1][1]
+        right_items = items[first + 2:]
+
+        def _sub(sub_items, displays):
+            joined = " ".join(t.strip() for k, t in sub_items
+                              if k not in ("sep", "head"))
+            return _ContextGroup(sub_items, joined, displays)
+
+        self._bump_stat("context_groups_split")
+        logger.info("Çok display'li bağlam grubu alt gruplara bölündü "
+                    "(%d display): %.70s", len(group.displays), group.joined)
+        left = self._translate_context_group(
+            _sub(left_items, group.displays[:1]))
+        right = self._translate_context_group(
+            _sub(right_items, group.displays[1:]))
+        return left + sep + right
+
+    def _translate_fragment(self, text: str) -> str:
+        """Bağlam grubu tutmayınca tek başına çevrilen parça (B1, kalem 4):
+        yalnız bir bağlaçsa ("where", "wobei", "где") karşılığı tablodan
+        gelir (:func:`yerel_dizgi.baglac_karsiligi`) — bağlamsız tek sözcük
+        modelde soru zarfına dönebiliyor; değilse eskisi gibi çevrilir."""
+        if getattr(self, "target_lang", "tr") == "tr":
+            tr = _dizgi.baglac_karsiligi(text, self._source_code())
+            if tr is not None:
+                self._bump_stat("connective_table_used")
+                self._fire_line_progress(text)
+                return tr
+        return self._translate_paragraph_block(text)
+
+    @staticmethod
+    def _detach_head(group: "_ContextGroup") -> Tuple[str, "_ContextGroup"]:
+        """Grubun baş cümlelerini ayır (A3, kalem 5): ``(baş, çekirdek)``;
+        baş yoksa ``("", group)``. Çekirdeğin str değeri kaynaktan başın
+        çıkarılmış hâlidir."""
+        if not group.items or group.items[0][0] != "head":
+            return "", group
+        return group.items[0][1], _ContextGroup(
+            list(group.items[1:]), group.joined, group.displays)
+
+    def _with_head(self, head: str, translated: str,
+                   group: "_ContextGroup") -> str:
+        """Baş cümlelerin çevirisini grubun çevirisinin önüne koy (A3,
+        kalem 5). İlk yuva boşsa (Türkçe söz dizimi giriş cümlesini
+        display'in arkasına taşıdı) baş kendi paragrafında kalır, kaynağın
+        ayracıyla. Satır ilerlemesi giriş satırı için grupta bir kez
+        bildirildi; baş çevirisi ilerleme saymaz."""
+        if not head:
+            return translated
+        lead_ws = head[:len(head) - len(head.lstrip())]
+        head_tr = self._translate_line_preserving_placeholders(head.strip())
+        body = translated.lstrip()
+        if body.startswith(group.displays[0]):
+            sep = (group.items[1][1] if len(group.items) > 1
+                   and group.items[1][0] == "sep" else "\n\n")
+            return lead_ws + head_tr + sep + body
+        return lead_ws + head_tr + " " + body
 
     def _foreign_segment_code(self, text: str) -> Optional[str]:
         """Kaynak segment kaynak dilden BAŞKA dildeyse dil kodu (2026-09-24, envanter F).
@@ -5653,6 +7001,59 @@ class LatexTranslator:
         if stats is not None and amount:
             setattr(stats, field, getattr(stats, field, 0) + amount)
 
+    # Parça sayaçları: her parça (birim) bir kez sayılır. Toplam = gerçek
+    # parça sayısı; çevrilen = sonucu kaynaktan farklı (kabul edilen) parça;
+    # başarısız = kaynak dilde bırakılan düzyazı; atlanan = çevrilecek sözü
+    # olmayan parça (_count_identical_result). Kurtarma denemeleri ve uzun
+    # parçanın cümle çağrıları birim sayılmaz: deneme öncesi anlık görüntü
+    # alınır, sonuç birim olarak bir kez yazılır.
+    _BIRIM_SAYACLARI = ("segments_total", "segments_translated",
+                        "segments_failed", "segments_skipped")
+
+    def _sayac_anlik(self) -> Optional[Tuple[int, ...]]:
+        """Birim sayaçlarının anlık görüntüsü (stats yoksa None)."""
+        stats = getattr(self, "stats", None)
+        if stats is None:
+            return None
+        return tuple(getattr(stats, f, 0) for f in self._BIRIM_SAYACLARI)
+
+    def _sayac_geri_yukle(self, anlik: Optional[Tuple[int, ...]]) -> None:
+        stats = getattr(self, "stats", None)
+        if stats is None or anlik is None:
+            return
+        for alan, deger in zip(self._BIRIM_SAYACLARI, anlik):
+            setattr(stats, alan, deger)
+
+    def _birim_sonucu_say(self, kaynak: str, sonuc: Optional[str]) -> str:
+        """Bir parçanın sonucunu çevrilen / başarısız / atlanan olarak say;
+        artırılan sayacın adını döndür."""
+        if (isinstance(sonuc, str)
+                and " ".join(sonuc.split()) != " ".join((kaynak or "").split())):
+            self._bump_stat("segments_translated")
+            return "segments_translated"
+        return self._count_identical_result(kaynak)
+
+    def _birim_say(self, anlik: Optional[Tuple[int, ...]], kaynak: str,
+                   sonuc):
+        """*anlik*'ten bu yana yapılan sayımları sil, parçayı bir kez say
+        (toplam + sonuç). *sonuc*'u aynen döndürür."""
+        if anlik is not None:
+            self._sayac_geri_yukle(anlik)
+            self._bump_stat("segments_total")
+            self._birim_sonucu_say(kaynak, sonuc)
+        return sonuc
+
+    def _birim_duzelt(self, onceki: Optional[str], kaynak: str,
+                      sonuc: Optional[str]) -> None:
+        """Toplu geçişte sayılmış parçanın sayımını kurtarma sonucuna göre
+        düzelt (toplam değişmez)."""
+        stats = getattr(self, "stats", None)
+        if stats is None:
+            return
+        if onceki:
+            setattr(stats, onceki, max(0, getattr(stats, onceki, 0) - 1))
+        self._birim_sonucu_say(kaynak, sonuc)
+
     def _execute_batch_translation(
         self, segments: List[Dict],
     ) -> List[str]:
@@ -5684,29 +7085,38 @@ class LatexTranslator:
             # vb.) MT'ye gitmez, olduğu gibi kalır (Yol A davranışı).
             if self._skip_foreign_segment(seg["original"]):
                 results[i] = seg["original"]
+                # Kaynak dil dışı parça (toplamda sayılır): atlanan.
+                self._bump_stat("segments_skipped")
                 continue
             if seg["clean_len"] > max_segment_chars:
                 # Long segment: translate with sentence splitting
                 text = seg["text"]
                 reverts_before = self._revert_snapshot()
                 na_before = self._core_no_answer_count()
+                err_before = self._core_mt_error_count()
+                # Cümle çağrıları parça sayacına yazmaz (parça bir birim).
+                anlik = self._sayac_anlik()
                 try:
                     # BATCH-12 fix: _translate_by_sentences cümle başına zaten
                     # post_process + glossary uyguluyor ve sonda _fix_english_
                     # remnants çağırıyor; dıştan tekrar uygulama SİLİNDİ.
                     r = self._translate_by_sentences(text)
+                    self._sayac_geri_yukle(anlik)
                     if r and r.strip() and r != text:
                         self.stats.segments_translated += 1
+                        seg["sayac"] = "segments_translated"
                     else:
                         r = text
                         # B-11 (2026-07-27): çevrilemez içerik 'failed' değil
-                        self._count_identical_result(text)
+                        seg["sayac"] = self._count_identical_result(text)
                 except Exception as exc:
+                    self._sayac_geri_yukle(anlik)
                     self._log_mt_exception(logging.WARNING,
                                            "Long segment batch failed: %s", exc,
                                            exc=exc)
                     r = text
                     self.stats.segments_failed += 1
+                    seg["sayac"] = "segments_failed"
                 # 2026-09-24 (denetim Mercek 2 #4a): uzun satırda cümle
                 # düzeyindeki bekçi yalnız o cümleyi orijinaline döndürür.
                 # G2a-1 (2026-10-05): cümle geri alındıysa, sonuç kümesi
@@ -5721,6 +7131,15 @@ class LatexTranslator:
                 no_answer = self._core_no_answer_count() != na_before
                 if no_answer:
                     self._note_no_answer(seg["original"])
+                # B1 (kalem 2): uzun parçada kaynak dilde kalan cümle
+                # (cümlelerden biri arka uç hatasıyla düştüyse kurtarma yok).
+                mt_error = self._core_mt_error_count() != err_before
+                if mt_error:
+                    self._note_mt_error(seg["original"])
+                if reason is None and not no_answer and not mt_error:
+                    reason = self._untranslated_reason(r, text)
+                    if reason is not None:
+                        self._count_failed_output(reason)
                 if reason is not None or (seg.get("whole_line")
                                           and is_failed_echo(r, text)):
                     self._mark_segment_failed(seg, r, reason)
@@ -5736,9 +7155,18 @@ class LatexTranslator:
 
         # Batch translate short segments
         if short_texts:
-            raw_results = self._batch_mt_call(short_texts)
+            # B3 (2026-11-11, K8): her alt parti biter bitmez işlenir ve
+            # bellek kaydı kesinleşir (FX3 onaylı yazım). Eskiden bütün
+            # kitabın toplu geçişi bitene kadar hiçbir çeviri belleğe
+            # yazılmıyordu: çeviri ortasında kesilen koşu (iptal, çökme)
+            # yeniden başlayınca kitabın TAMAMI modele yeniden gidiyordu.
+            # İşleme sırası ve sonuç aynı (alt partiler sırayla gelir).
+            islenen: set = set()
 
-            for j, raw in enumerate(raw_results):
+            def _isle(j: int, raw: str) -> None:
+                if j in islenen:
+                    return
+                islenen.add(j)
                 idx = short_indices[j]
                 seg = segments[idx]
                 text = seg["text"]
@@ -5760,20 +7188,41 @@ class LatexTranslator:
                         # G2a-1: + LaTeX iskeleti, ilişki simgesi, sayı.
                         r = self._revert_on_placeholder_loss(r, text)
                     self.stats.segments_translated += 1
+                    seg["sayac"] = "segments_translated"
                 else:
                     r = text
                     # B-11 (2026-07-27): çevrilemez içerik 'failed' değil
-                    self._count_identical_result(text)
+                    seg["sayac"] = self._count_identical_result(text)
                 # G2a-1 (2026-10-05, mt okuma MT-1): bir bekçi segmenti ya da
                 # içindeki bir cümleyi geri aldıysa ya da yer tutuculu bütün
                 # satır yankılandıysa parça kurtarma sırasına girer (eski
                 # parçalı yol yok). Düz satırın yankısı meşrudur (sayı/sembol).
                 reason = self._revert_reason(reverts_before)
-                # FX3 (V2 Y1): onaylı bellek yazımı (çekirdeğe giden metin).
-                self._settle_memory(text, reason is None)
                 # FX3 (V2 Y3): bu öğenin isteği cevapsız kaldıysa kurtarma
                 # zinciri koşmaz (_recover_segment işaretleyip bırakır).
                 no_answer = self._core_no_answer_for(text)
+                # B1 (2026-11-11, kalem 2): bekçilerden geçen sonuç kaynak
+                # dilde kaldıysa (yer tutucusuz yankı, çevrilmemiş cümle)
+                # parça kurtarma sırasına girer; eskiden yer tutucusuz
+                # yankı ve tek tekrarı tutmayan cümle işaretsiz geçiyordu.
+                mt_error = self._core_mt_error_for(text)
+                if mt_error:
+                    # Arka uç hatası: model "çevirmedi" değil, istek düştü.
+                    self._note_mt_error(seg["original"])
+                    if reason is None and r == text and not (
+                            seg.get("whole_line") and is_failed_echo(r, text)):
+                        # Kurtarma yok (sunucuya yeni istek gitmez); parça
+                        # özgün dilde kalır, İŞARETLENİR ve sayılır.
+                        self._keep_source(seg["original"], MT_ERROR_REASON)
+                elif reason is None and not no_answer:
+                    reason = self._untranslated_reason(r, text)
+                    if reason is not None:
+                        self._count_failed_output(reason)
+                        # Yankı yukarıda "failed" sayıldı; kurtarılırsa
+                        # sayaç düzeltilir (_translate_paragraphs_batched).
+                        seg["echo_failed"] = (r == text)
+                # FX3 (V2 Y1): onaylı bellek yazımı (çekirdeğe giden metin).
+                self._settle_memory(text, reason is None)
                 if no_answer:
                     self._note_no_answer(seg["original"])
                 if reason is not None or (seg.get("whole_line")
@@ -5787,6 +7236,15 @@ class LatexTranslator:
                 results[idx] = self._restore_inline_commands(
                     r.strip(), inline_cmds,
                 )
+
+            def _parti_bitti(bas: int, parti: List[str]) -> None:
+                for k, raw in enumerate(parti):
+                    _isle(bas + k, raw)
+
+            raw_results = self._batch_mt_call(short_texts,
+                                              on_batch=_parti_bitti)
+            for j, raw in enumerate(raw_results):
+                _isle(j, raw)
 
         self.stats.segments_total += n
         return results
@@ -5803,7 +7261,7 @@ class LatexTranslator:
             self._restore_inline_commands(result.strip(), seg["inline_cmds"])
             if result and result.strip() and result != seg["text"] else None)
 
-    def _count_identical_result(self, text: str) -> None:
+    def _count_identical_result(self, text: str) -> str:
         """Aynı çıktıyla dönen segmenti doğru sayaça yaz (B-11, 2026-07-27).
 
         Sayı/sembol/özel-ad ağırlıklı segmentlerin (tablo hücresi, '42',
@@ -5811,15 +7269,25 @@ class LatexTranslator:
         'failed' sayılınca sayı-yoğun kitaplarda fail-ratio > 0.5 oluyor ve
         BAŞARILI koşunun final checkpoint'i yazılmıyordu. Gerçek düz yazı
         (>= 3 harfli kelime) aynen dönerse o hâlâ echo hatasıdır -> failed.
+        Artırılan sayacın adı döner (parça sayımı düzeltmesi için).
         """
-        _words = re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]{2,}", text)
+        # Her alfabenin harfi (Kiril dahil): Rusça düzyazının yankısı da
+        # başarısızdır (eski desen yalnız Latin harfi sayıyordu).
+        _words = re.findall(r"[^\W\d_]{2,}", text)
         if len(_words) >= 3:
             self.stats.segments_failed += 1
-        else:
-            self.stats.segments_skipped += 1
+            return "segments_failed"
+        self.stats.segments_skipped += 1
+        return "segments_skipped"
 
-    def _batch_mt_call(self, texts: List[str]) -> List[str]:
+    def _batch_mt_call(self, texts: List[str],
+                       on_batch: Optional[Callable[[int, List[str]], None]] = None,
+                       ) -> List[str]:
         """Call the core translator's batch MT for a list of short segments.
+
+        B3 (2026-11-11, K8): *on_batch* verilirse her alt parti bitince
+        ``on_batch(başlangıç_indeksi, o_partinin_sonuçları)`` çağrılır (ana
+        iş parçacığında, ilerleme satırından önce).
 
         Splits *texts* into sub-batches of ``_BATCH_SIZE`` and sends each
         to ``BookTranslator._translate_batch_hymt()`` which uses
@@ -5918,6 +7386,8 @@ class LatexTranslator:
                 for text in batch:
                     all_results.append(self._single_mt_call(text))
 
+            if on_batch is not None:
+                on_batch(batch_start, all_results[batch_start:])
             done = min(batch_start + batch_size, len(texts))
             logger.info(
                 "[BATCH] Translated %d/%d segments (batch_size=%d)",
@@ -6241,6 +7711,10 @@ class LatexTranslator:
         ``number_reverts`` (:meth:`_segment_revert_count` bunları da sayar,
         bütün gönderilen parça kurtarma sırasına girer).
         """
+        # B1 (2026-11-11, kalem 3): modelin çevirdiği / büktüğü yer tutucu
+        # önce kanonik biçime geri yazılır (yalnız kaynakta olup çeviride
+        # eksik kalan belirtece, tek adayla; tahmin yok).
+        translated = self._repair_placeholders(translated, original)
         lost, extra = self._placeholder_mismatch(translated, original)
         if not lost and not extra:
             problem = self._structure_problem(translated, original)
@@ -6262,6 +7736,10 @@ class LatexTranslator:
                 sum(lost.values()), sorted(lost),
             )
             self.stats.placeholders_lost += sum(lost.values())
+            # C1 (B-2): düşen yer tutucular kurtarma stratejisi için kaydedilir.
+            _seen = getattr(self, "_lost_placeholder_tokens", None)
+            if isinstance(_seen, set):
+                _seen.update(lost)
         if extra:
             logger.warning(
                 "MT fazladan/kopya yer tutucu üretti (%d): %s -- segment "
@@ -6269,6 +7747,17 @@ class LatexTranslator:
             )
             self.stats.placeholders_extra += sum(extra.values())
         return original
+
+    def _repair_placeholders(self, translated: str, original: str) -> str:
+        """B1 (kalem 3): :func:`yerel_kurtarma.yer_tutuculari_onar` + sayaç."""
+        if not isinstance(translated, str) or not isinstance(original, str):
+            return translated
+        fixed_text, n = _kurtarma.yer_tutuculari_onar(translated, original)
+        if n:
+            self._bump_stat_by("placeholders_repaired", n)
+            logger.info("Bozulmuş %d yer tutucu kanonik biçime geri yazıldı: "
+                        "%.60s", n, original)
+        return fixed_text
 
     def _placeholder_mismatch(
         self, translated: str, original: str,
@@ -6290,6 +7779,14 @@ class LatexTranslator:
         odd_out = Counter(t for t in self._PLACEHOLDER_LIKE_RE.findall(translated)
                           if not self._PLACEHOLDER_RE.fullmatch(t))
         extra.update(odd_out - odd_src)
+        # A3 (2026-10-17, kalem 3): kaynakta olmayan yer tutucu kalıntısı
+        # ("[[FÓRMULA_0]]", "LATEKS_3", "«LATEX_3»") da fazlalıktır — bütün
+        # MT zincirlerinin ortak son bekçisi (_revert_on_placeholder_loss,
+        # kurtarma kabulü) onu görür. Yukarıda sayılan bozuk biçim
+        # ("<< LATEX_3 >>") iki kez sayılmaz.
+        for token, n in placeholder_remnants(translated, original).items():
+            if not self._PLACEHOLDER_LIKE_RE.fullmatch(token):
+                extra[token] += n
         return lost, extra
 
     def _missing_placeholders(self, translated: str, original: str) -> set:
@@ -6360,6 +7857,40 @@ class LatexTranslator:
             return 0
         return value if isinstance(value, int) else 0
 
+    def _core_mt_error_count(self) -> int:
+        """Çekirdeğin arka uç hatası olay sayacı (sahte çevirmende 0)."""
+        translator = getattr(self, "_translator", None)
+        getter = getattr(translator, "mt_error_count", None)
+        if not callable(getter):
+            return 0
+        try:
+            value = getter()
+        except Exception:
+            return 0
+        return value if isinstance(value, int) else 0
+
+    def _core_mt_error_for(self, sent: str) -> bool:
+        """Çekirdeğe giden *sent* metninin isteği arka uç hatasıyla mı döndü?"""
+        translator = getattr(self, "_translator", None)
+        getter = getattr(translator, "mt_error_for", None)
+        if not callable(getter):
+            return False
+        try:
+            return getter(sent) is True
+        except Exception:
+            return False
+
+    def _note_mt_error(self, text: str) -> None:
+        """Bu katmandaki *text* parçasının denemesinde arka uç hatası oldu."""
+        seen = getattr(self, "_mt_error_texts", None)
+        if not isinstance(seen, set):
+            seen = self._mt_error_texts = set()
+        seen.add(text)
+
+    def _had_mt_error(self, text: str) -> bool:
+        seen = getattr(self, "_mt_error_texts", None)
+        return isinstance(seen, set) and text in seen
+
     def _core_no_answer_for(self, sent: str) -> bool:
         """Çekirdeğe giden *sent* metni cevapsız mı kaldı?"""
         translator = getattr(self, "_translator", None)
@@ -6382,10 +7913,12 @@ class LatexTranslator:
         seen = getattr(self, "_no_answer_texts", None)
         return isinstance(seen, set) and text in seen
 
-    def _keep_no_answer(self, text: str, partial: bool = False) -> None:
+    def _keep_no_answer(self, text: str, partial: bool = False,
+                        result: Optional[str] = None) -> None:
         """Cevapsız parçayı işaretle (sayaç + kept_source_list + UYARI)."""
         self._bump_stat("no_answer_segments")
-        self._keep_source(text, NO_ANSWER_REASON, partial=partial)
+        self._keep_source(text, NO_ANSWER_REASON, partial=partial,
+                          result=result)
 
     # ------------------------------------------------------------------
     # FX3 (2026-10-05, V2 Y6): "model kullanılamıyor" iletisi bir kez
@@ -6460,6 +7993,21 @@ class LatexTranslator:
         lost = missing_numbers(original, translated)
         if lost:
             return "sayı", "kayıp sayı %s" % sorted(lost)
+        # C1 (2026-11-11, dalga C): yüzde işareti iskelet dizisinde sayılmaz
+        # (yeri değişir, sözcükle yazılabilir); tümden düşmesi içerik kaybıdır.
+        pct_src, pct_out = percent_deficit(original, translated)
+        if pct_out < pct_src:
+            return "simge", ("yüzde işareti kayıp (kaynakta %d, çeviride %d)"
+                             % (pct_src, pct_out))
+        # C1 (2026-11-11, dalga C; B-8): katı kipte (yerel_dizgi.
+        # SIMGE_BEKCISI_ORTAM_DEGISKENI = geri_al) kaynağın düz metnindeki
+        # Yunan harfi / tek simge de sayı gibi korunur; varsayılan kipte
+        # yalnız sayılır (_post_process_translation 5c2).
+        if _dizgi.simge_bekcisi_kipi() == "geri_al":
+            gone = (_dizgi.yunan_harflerini_onar(translated, original)[2]
+                    + _dizgi.simge_kaybi(original, translated))
+            if gone:
+                return "simge", "kaynaktaki simge eksik %s" % dict(gone)
         return None
 
     def _output_problem(self, translated: str, original: str) -> Optional[str]:
@@ -6551,7 +8099,9 @@ class LatexTranslator:
         reverted = self._revert_snapshot() != before
         ok = (not reverted
               and " ".join(result.split()) != " ".join(text.split())
-              and self._output_problem(result, text) is None)
+              and self._output_problem(result, text) is None
+              # B1 (kalem 2): hâlâ kaynak dilde olan deneme "tuttu" değildir.
+              and self._untranslated_reason(result, text) is None)
         return result, ok, reverted
 
     def _usable_partial(self, candidate: Optional[str], text: str) -> bool:
@@ -6561,6 +8111,10 @@ class LatexTranslator:
         if not candidate or not candidate.strip():
             return False
         if " ".join(candidate.split()) == " ".join(text.split()):
+            return False
+        # B1 (2026-11-11): kesik / reddedilmiş ya da uydurma ekli sonuç
+        # "kısmi çeviri" değildir (içerik eksik ya da fazla): basılmaz.
+        if _kurtarma.uzunluk_sorunu(candidate, text) is not None:
             return False
         return self._output_problem(candidate, text) is None
 
@@ -6602,7 +8156,7 @@ class LatexTranslator:
             if not keep_source:
                 return None
             if self._usable_partial(partial, text):
-                self._keep_no_answer(text, partial=True)
+                self._keep_no_answer(text, partial=True, result=partial)
                 return partial
             self._keep_no_answer(text)
             return text
@@ -6612,7 +8166,8 @@ class LatexTranslator:
             if not keep_source:
                 return None
             if self._usable_partial(partial, text):
-                self._keep_source(text, BACKEND_DOWN_REASON, partial=True)
+                self._keep_source(text, BACKEND_DOWN_REASON, partial=True,
+                                  result=partial)
                 return partial
             self._keep_source(text, BACKEND_DOWN_REASON)
             return text
@@ -6621,43 +8176,298 @@ class LatexTranslator:
         logger.info("Bütün çeviri tutmadı (%s); kurtarma sırası: %.60s",
                     reason or "yankı", text)
         # FX3 (V2 Y1): kurtarma denemeleri belleği okumaz.
-        with self._memory_bypassed():
-            return self._recover_segment_attempts(
-                text, partial=partial, deadline=deadline, reason=reason,
-                keep_source=keep_source)
+        # Kurtarma denemeleri birim değildir: parça sayaçlarına yazmaz;
+        # parçanın sonucunu çağıran bir kez sayar (_birim_say/_birim_duzelt).
+        anlik = self._sayac_anlik()
+        try:
+            with self._memory_bypassed():
+                return self._recover_segment_attempts(
+                    text, partial=partial, deadline=deadline, reason=reason,
+                    keep_source=keep_source)
+        finally:
+            self._sayac_geri_yukle(anlik)
 
     def _recover_segment_attempts(self, text: str, *, partial: Optional[str],
                                   deadline: Optional[float],
                                   reason: Optional[str],
                                   keep_source: bool) -> Optional[str]:
-        """:meth:`_recover_segment`'in deneme sırası (bellek atlanırken)."""
+        """:meth:`_recover_segment`'in deneme sırası (bellek atlanırken).
+
+        B1 (2026-11-11, kalem 2): sıra ve bütçe ayarlanabilir
+        (``yerel_kurtarma.kurtarma_sirasi`` / ``kurtarma_butcesi``).
+        Varsayılan: tekrar → sade biçim → kenar soyma → açık içerik (C1,
+        dalga C) → cümle düzeyi; toplam
+        deneme ``KURTARMA_DENEME_BUTCESI`` ile sınırlı (sonsuz döngü yok).
+        Hiçbiri tutmazsa en iyi kısmi sonuç ya da kaynak metin döner ve
+        işaretlenir (kayıpsız)."""
         best = partial if self._usable_partial(partial, text) else None
-        result, ok, _ = self._attempt_translation(text, deadline)
-        if ok:
-            self._bump_stat("recovered_by_retry")
-            logger.info("Kurtarma: tekrar denemede tuttu: %.60s", text)
-            return result
-        if best is None and self._usable_partial(result, text):
-            best = result
-        form = self._simplified_form(text)
-        if form is not None:
-            sent, restore = form
-            out, ok, _ = self._attempt_translation(sent, deadline)
-            if ok:
-                final = restore(out)
-                if final is not None and self._output_problem_relaxed(final, text) is None:
-                    self._bump_stat("recovered_by_simplified")
-                    logger.info("Kurtarma: sade biçimde tuttu: %.60s", text)
+        budget = [_kurtarma.kurtarma_butcesi()]
+        order = _kurtarma.kurtarma_sirasi()
+        if self._had_mt_error(text):
+            # Arka uç hatasıyla dönen parça: yalnız eski iki deneme (tekrar,
+            # sade biçim); kenar / cümle stratejileri hatalı sunucuya ek
+            # istek göndermez.
+            order = tuple(s for s in order if s in ("tekrar", "sade"))
+            reason = reason or MT_ERROR_REASON
+        for strategy in order:
+            if budget[0] <= 0:
+                break
+            if strategy == "tekrar":
+                budget[0] -= 1
+                result, ok, _ = self._attempt_translation(text, deadline)
+                if ok:
+                    self._bump_stat("recovered_by_retry")
+                    logger.info("Kurtarma: tekrar denemede tuttu: %.60s", text)
+                    return result
+                if best is None and self._usable_partial(result, text):
+                    best = result
+            elif strategy == "sade":
+                form = self._simplified_form(text)
+                if form is None:
+                    continue
+                budget[0] -= 1
+                sent, restore = form
+                out, ok, _ = self._attempt_translation(sent, deadline)
+                if ok:
+                    final = restore(out)
+                    if (final is not None
+                            and self._output_problem_relaxed(final, text) is None):
+                        self._bump_stat("recovered_by_simplified")
+                        logger.info("Kurtarma: sade biçimde tuttu: %.60s", text)
+                        return final
+            elif strategy == "kenar":
+                final = self._recover_by_peel(text, deadline, budget)
+                if final is not None:
+                    self._bump_stat("recovered_by_peel")
+                    logger.info("Kurtarma: kenar soymayla tuttu: %.60s", text)
                     return final
+            elif strategy == "acik":
+                final = self._recover_by_open_content(text, deadline, budget)
+                if final is not None:
+                    self._bump_stat("recovered_by_open")
+                    logger.info("Kurtarma: açık içerikle tuttu: %.60s", text)
+                    return final
+            elif strategy == "cumle":
+                final, complete = self._recover_by_sentences(
+                    text, deadline, budget)
+                if final is not None and complete:
+                    self._bump_stat("recovered_by_sentences")
+                    logger.info("Kurtarma: cümle düzeyinde tuttu: %.60s", text)
+                    return final
+                if final is not None and self._usable_partial(final, text):
+                    if best is None or (self._source_left(final, text)
+                                        < self._source_left(best, text)):
+                        best = final
         if not keep_source:
             # G2a-2: çağıranın kendi geri dönüşü var (bağlam grubu → parçalar
             # ayrı çevrilir); kısmi sonuç da kabul edilmez, işaret konmaz.
             return None
         if best is not None:
-            self._keep_source(text, reason, partial=True)
+            self._keep_source(text, reason, partial=True, result=best)
             return best
         self._keep_source(text, reason)
         return text
+
+    def _untranslated_reason(self, result: str, text: str) -> Optional[str]:
+        """B1 (2026-11-11, kalem 2): çeviri *result* kaynak dilde mi kaldı?
+        Kaldıysa kurtarma nedeni (``CEVRILMEMIS_NEDENI``), yoksa None.
+
+        Modelden bağımsız: yankı ya da çevrilmemiş cümle
+        (:func:`yerel_kurtarma.kaynak_dilde_kalan`; satır dedektörü zincirin
+        ortak dedektörü, QC ile aynı sınıflandırıcılar). Kısa satır, özel
+        ad dizisi, formül ağırlıklı satır ve kaynak dilden BAŞKA dildeki
+        alıntı (segment kapısı) çevrilmemiş sayılmaz."""
+        if getattr(self, "target_lang", "tr") != "tr":
+            return None
+        if not isinstance(result, str) or not isinstance(text, str):
+            return None
+        detail = _kurtarma.kaynak_dilde_kalan(
+            result, text, self._source_code(),
+            cumle_dedektoru=self._is_english_sentence,
+            yabanci_mi=lambda s: bool(self._foreign_segment_code(s)))
+        if detail is not None:
+            logger.debug("Çeviri kaynak dilde kaldı (%s): %.60s", detail, text)
+            return _kurtarma.CEVRILMEMIS_NEDENI
+        # Uzunluk bekçisi: kesik / reddedilmiş (kısalan) ya da uydurma ekli
+        # (şişen) çeviri de "tutmadı" sayılır (kayıpsızlık).
+        return _kurtarma.uzunluk_sorunu(result, text)
+
+    def _count_failed_output(self, reason: Optional[str]) -> None:
+        """:meth:`_untranslated_reason` nedeninin sayacını artır."""
+        field_name = _kurtarma.NEDEN_SAYACI.get(reason or "")
+        if field_name:
+            self._bump_stat(field_name)
+
+    @staticmethod
+    def _source_left(candidate: str, text: str) -> int:
+        """Kısmi sonuçta kaynakta AYNEN duran cümlelerin toplam uzunluğu
+        (küçük olan daha çok çevrilmiştir)."""
+        return _kurtarma.kaynakta_aynen_kalan(candidate, text)
+
+    @contextmanager
+    def _raw_formulas(self):
+        """Açık içerik denemesinde çekirdek satır içi matematiği kendi
+        belirtecine ([[FORMULA_n]]) ÇEVİRMEZ: model formülü ham görür
+        (çekirdekte ``formulas_raw``; yoksa etkisiz)."""
+        translator = getattr(self, "_translator", None)
+        factory = getattr(translator, "formulas_raw", None) if translator else None
+        if not callable(factory):
+            yield
+            return
+        with factory():
+            yield
+
+    def _recover_by_open_content(self, text: str, deadline: Optional[float],
+                                 budget: List[int]) -> Optional[str]:
+        """Kurtarma (C1, dalga C; okuma bulgusu B-2): modelin bu parçada
+        DÜŞÜRDÜĞÜ yer tutucuların içeriği modele açık gösterilir (ham satır
+        içi matematik, düz metin, düz metinli vurgu kabuğu); öteki yer
+        tutucular yerinde kalır. Çıktıda içerik aynen ve tam bir kez
+        duruyorsa yer tutucuya geri çevrilir
+        (:func:`yerel_kurtarma.acik_icerigi_kapat`); değilse None.
+
+        Kayıp kaydı yoksa ya da içerik açık gösterilemiyorsa (display,
+        ortam, uzun formül, tek anlamlı olmayan içerik) modele İSTEK
+        GİTMEZ. Tek deneme harcar (bütçe: ``KURTARMA_DENEME_BUTCESI``)."""
+        seen = getattr(self, "_lost_placeholder_tokens", None)
+        if not isinstance(seen, set) or not seen or budget[0] <= 0:
+            return None
+        tokens = [m.group(0) for m in re.finditer(r"<<LATEX_\d+>>", text)
+                  if m.group(0) in seen]
+        if not tokens:
+            return None
+        stash = getattr(self, "_stash_list", None) or []
+        plan = _kurtarma.acik_icerik_plani(text, tokens, stash)
+        if plan is None:
+            return None
+        sent, opened = plan
+        budget[0] -= 1
+        with self._raw_formulas():
+            out, ok, _ = self._attempt_translation(sent, deadline)
+        if not ok:
+            return None
+        final = _kurtarma.acik_icerigi_kapat(out, opened)
+        if final is None:
+            logger.info("Açık içerik denemesi: model içeriği aynen "
+                        "taşımadı; deneme tutmadı: %.60s", text)
+            return None
+        if (self._output_problem_relaxed(final, text) is not None
+                or self._untranslated_reason(final, text) is not None):
+            return None
+        return final
+
+    def _recover_by_peel(self, text: str, deadline: Optional[float],
+                         budget: List[int]) -> Optional[str]:
+        """Kurtarma: baştaki / sondaki yer tutucular ayrılır, çekirdek
+        çevrilir, kenarlar deterministik geri takılır (B1, kalem 2–3).
+        Tutmazsa None."""
+        parts = _kurtarma.kenar_soy(text)
+        if parts is None or budget[0] <= 0:
+            return None
+        head, core, tail = parts
+        # Çekirdek yalnız bir bağlaçsa ("where <<LATEX_3>>") modele tek
+        # sözcük gönderilmez; karşılığı tablodan gelir (kalem 4).
+        out = (_dizgi.baglac_karsiligi(core, self._source_code())
+               if getattr(self, "target_lang", "tr") == "tr" else None)
+        if out is not None:
+            self._bump_stat("connective_table_used")
+        else:
+            budget[0] -= 1
+            out, ok, _ = self._attempt_translation(core, deadline)
+            if not ok:
+                return None
+        final = head + out.strip() + tail
+        if (self._output_problem(final, text) is not None
+                or self._untranslated_reason(final, text) is not None):
+            return None
+        return final
+
+    def _recover_by_sentences(self, text: str, deadline: Optional[float],
+                              budget: List[int]) -> Tuple[Optional[str], bool]:
+        """Kurtarma: parça cümlelere bölünür, her cümle ayrı çevrilir (B1,
+        kalem 2). Döner ``(sonuç, tam_mı)``: tutmayan cümle özgün dilde
+        kalır (``tam_mı`` False); hiçbir cümle çevrilemediyse ya da
+        birleşim yapısal denetimden geçmezse ``(None, False)``."""
+        sentences = [x.strip() for x in
+                     self._source_sentence_split_re().split(text) if x.strip()]
+        if len(sentences) < 2:
+            return None, False
+        parts: List[str] = []
+        complete = True
+        any_ok = False
+        for sent in sentences:
+            if not _PROSE_WORD_RE.search(_without_placeholders(sent)):
+                parts.append(sent)          # yalnız yer tutucu / noktalama
+                continue
+            done: Optional[str] = None
+            if budget[0] > 0:
+                budget[0] -= 1
+                res, ok, reverted = self._attempt_translation(sent, deadline)
+                if ok:
+                    done = res
+                    any_ok = True
+                elif (not reverted
+                      and self._output_problem(res, sent) is None
+                      and self._untranslated_reason(res, sent) is None):
+                    done = res              # meşru yankı (özel ad, sayı satırı)
+                elif budget[0] > 0:
+                    done = self._recover_by_peel(sent, deadline, budget)
+                    any_ok = any_ok or done is not None
+            if done is None:
+                complete = False
+                parts.append(sent)
+            else:
+                parts.append(done.strip())
+        if not any_ok:
+            return None, False
+        joined = " ".join(parts)
+        if (self._output_problem(joined, text) is not None
+                or _kurtarma.uzunluk_sorunu(joined, text) is not None):
+            return None, False
+        return joined, complete
+
+    # ------------------------------------------------------------------
+    # B1 (2026-11-11): Türkçe dizgi onarımları ve matematik içi düzyazı
+    # ------------------------------------------------------------------
+    def _is_inline_math_placeholder(self, idx: int) -> bool:
+        """``<<LATEX_idx>>`` satır içi matematik mi ($…$ ya da \\(…\\))?"""
+        stash = getattr(self, "_stash_list", None) or []
+        if idx >= len(stash) or not isinstance(stash[idx], str):
+            return False
+        item = stash[idx].strip()
+        return ((item.startswith("$") and not item.startswith("$$"))
+                or item.startswith("\\("))
+
+    def _translate_math_text(self, stash: List[str]) -> None:
+        """Kalem 6: stash'teki matematik öğelerinin içindeki düzyazıyı
+        (``\\text{const.}``) kapalı tabloyla çevir
+        (:func:`yerel_dizgi.matematik_metnini_cevir`; model çağrısı yok,
+        öğenin geri kalanı birebir). Tabloda olmayan düzyazı kaynak dilde
+        kalır ve sayılır."""
+        if getattr(self, "target_lang", "tr") != "tr" or not stash:
+            return
+        if _dizgi.matematik_metni_kipi() != "kural":
+            return
+        lang = self._source_code()
+        done = kept = 0
+        for i, item in enumerate(stash):
+            if not isinstance(item, str) or "\\" not in item:
+                continue
+            head = item.lstrip()
+            if not (head.startswith(("$", "\\(", "\\["))
+                    or _DISPLAY_STASH_RE.match(item)):
+                continue
+            new, n_done, n_kept = _dizgi.matematik_metnini_cevir(item, lang)
+            if n_done:
+                stash[i] = new
+            done += n_done
+            kept += n_kept
+        self._bump_stat_by("math_text_translated", done)
+        self._bump_stat_by("math_text_kept", kept)
+        if done or kept:
+            logger.info("Matematik içi düzyazı: %d parça tabloyla çevrildi, "
+                        "%d parça tabloda olmadığı için kaynak dilde korundu.",
+                        done, kept)
 
     def _output_problem_relaxed(self, translated: str, original: str) -> Optional[str]:
         """Sade biçim sonucunun denetimi: yer tutucu kümesi, ilişki simgesi,
@@ -6674,10 +8484,96 @@ class LatexTranslator:
             return "sayı"
         return None
 
+    def _guard_remnants(self, translated: str, source: str) -> str:
+        """A3 (2026-10-17, kalem 3): SON BEKÇİ (paragraf düzeyi, restore'dan
+        önce). Çevrilmiş paragrafta kaynakta olmayan yer tutucu kalıntısı
+        (:func:`placeholder_remnants`) varsa paragraf kaynağıyla değiştirilir
+        ve işaretlenir (QC çevrilmemiş satır görür). Segment bekçilerini
+        (_post_process_translation, _placeholder_mismatch) atlayan her yol
+        burada durur; kalıntı gövdeye geçmez."""
+        if not isinstance(translated, str) or not isinstance(source, str):
+            return translated
+        remnants = placeholder_remnants(translated, source)
+        if not remnants:
+            return translated
+        self._bump_stat("placeholder_remnant_reverts")
+        logger.warning(
+            "Son bekçi: yer tutucu kalıntısı (%s) — paragraf özgün dilinde "
+            "bırakıldı: %.60s", ", ".join(sorted(remnants)[:4]), source.strip())
+        self._keep_source(source, PLACEHOLDER_REMNANT_REASON)
+        return source
+
+    def _final_remnant_guard(self, body: str, source: str) -> str:
+        """A3 (2026-10-17, kalem 3): gövde yazılmadan önce son tarama
+        (restore'dan sonra). Paragraf bekçisi ve öğe doğrulaması kalıntıyı
+        durdurduğu için burada bulgu BEKLENMEZ; bulunursa (yeni bir yol)
+        hata günlüğe yazılır, sayılır ve kaynakta HİÇ geçmeyen kalıntı
+        ``\\detokenize{…}`` içine alınır: metni aynen görünür kalır (QC
+        kalıntıyı yine görür) ama '_' paragrafı matematik kipine düşüremez."""
+        remnants = placeholder_remnants(body, source)
+        if not remnants:
+            return body
+        in_source = Counter(_remnant_tokens(source))
+        absent = {tok for tok in remnants if not in_source[tok]}
+        self._bump_stat_by("placeholder_remnants_final", sum(remnants.values()))
+        logger.error(
+            "Son bekçi: gövdede %d yer tutucu kalıntısı kaldı (%s); kaynakta "
+            "hiç geçmeyenler \\detokenize içine alındı.",
+            sum(remnants.values()), ", ".join(sorted(remnants)[:4]))
+        spans = [m.span() for m in _remnant_matches(body)
+                 if " ".join(m.group(0).split()) in absent]
+        for start, end in reversed(spans):
+            body = (body[:start] + "\\detokenize{" + body[start:end] + "}"
+                    + body[end:])
+        return body
+
+    # Bütün olarak stash'lenip ayrı çevrilen vurgu öğesi (\textit / \textbf).
+    _KEPT_FMT_ITEM_RE = re.compile(r"\\text(?:it|bf)\{")
+
+    def _restore_kept_source_items(self, text: str, partial: bool,
+                                   result: Optional[str]) -> int:
+        """C1 (2026-11-11, dalga C; kalem 6): özgün dilde bırakılan parçanın
+        (kısmi sonuçta: kaynakta aynen duran cümlelerin) BÜTÜN stash'lenmiş
+        vurgulu terimlerini özgün hâline döndür.
+
+        Olgu (11 Kasım ölçümü): cümle sayı bekçisinden geçemeyip özgün
+        dilinde kaldı ama içindeki ``\\textit{directrix}`` ayrı çevrildiği
+        için Türkçe basıldı ("… from a given line a (\\textit{doğrultucu})
+        is a positive constant …"). Kaynak cümle kaynakla aynı değildi;
+        ardından gelen yeniden çeviri bu melez cümleden terimi düşürdü.
+        Yalnız vurgu öğeleri geri yazılır (dipnot kendi biriminde çevrilir;
+        atıf etiketi stash'e zaten Türkçe girer)."""
+        originals = getattr(self, "_stash_originals", None)
+        stash = getattr(self, "_stash_list", None)
+        if not originals or not stash or not isinstance(text, str):
+            return 0
+        if partial:
+            if not isinstance(result, str):
+                return 0
+            tokens = _kurtarma.kaynak_kalan_yer_tutuculari(result, text)
+        else:
+            tokens = set(re.findall(r"<<LATEX_\d+>>", text))
+        restored = 0
+        for tok in tokens:
+            idx = int(tok[len("<<LATEX_"):-2])
+            if idx >= len(stash) or idx >= len(originals):
+                continue
+            old, new = originals[idx], stash[idx]
+            if (isinstance(old, str) and isinstance(new, str) and old != new
+                    and self._KEPT_FMT_ITEM_RE.match(old)):
+                stash[idx] = old
+                restored += 1
+        self._bump_stat_by("kept_source_terms_restored", restored)
+        return restored
+
     def _keep_source(self, text: str, reason: Optional[str],
-                     partial: bool = False) -> None:
+                     partial: bool = False,
+                     result: Optional[str] = None) -> None:
         """Parçayı (ya da uzun parçanın tutmayan cümlelerini) özgün dilinde
-        bırakıldı diye işaretle: sayaç, işaret kaydı, UYARI günlüğü."""
+        bırakıldı diye işaretle: sayaç, işaret kaydı, UYARI günlüğü.
+        *result*: kısmi sonuç (hangi cümlelerin kaynak kaldığı buradan
+        okunur; C1 kalem 6)."""
+        self._restore_kept_source_items(text, partial, result)
         self._bump_stat("kept_source_segments")
         stats = getattr(self, "stats", None)
         if stats is not None:
@@ -6718,11 +8614,16 @@ class LatexTranslator:
     # yakalar — eskiden yalnız LATEX yakalıyordu, bu yüzden _translate_by_sentences
     # CMD-stashed metinde MT'nin yuttuğu \newpage/\centering gibi komutları
     # tespit edemiyordu (yollar arası tutarsız kapsam).
-    _PLACEHOLDER_RE = re.compile(r"<<(?:LATEX|CMD)_\d+>>")
+    # Dipnot / vurgu / bağlantı metnindeki atıf belirteci (<<REF_n>>,
+    # _protect_xrefs_for_mt) de aynı bekçinin kapsamında: geri yazım düz
+    # str.replace olduğundan belirteci düşen çeviri atfı sessizce
+    # kaybediyordu; artık kayıp / kopya parçayı geri aldırır ve kurtarma
+    # zincirine sokar.
+    _PLACEHOLDER_RE = re.compile(r"<<(?:LATEX|CMD|REF)_\d+>>")
     # Yer tutucuya BENZEYEN her token (bozuk biçimler dahil): talimat
     # örneğinin yankısı "<<LATEX_N>>", boşluklu "<< LATEX_3 >>" vb.
     # _placeholder_mismatch tam biçim dışındakileri fazlalık sayar.
-    _PLACEHOLDER_LIKE_RE = re.compile(r"<<\s*(?:LATEX|CMD)[^<>\n]{0,16}>>")
+    _PLACEHOLDER_LIKE_RE = re.compile(r"<<\s*(?:LATEX|CMD|REF)[^<>\n]{0,16}>>")
 
     # Sentence splitting regex — split on period/question/exclamation
     # followed by whitespace, but NOT inside common abbreviations or numbers.
@@ -6885,14 +8786,34 @@ class LatexTranslator:
         started = _time.monotonic()
         reverts_before = self._revert_snapshot()
         na_before = self._core_no_answer_count()
+        err_before = self._core_mt_error_count()
+        # Parça bir kez sayılır (uzun parçanın cümle çağrıları, kurtarma
+        # denemeleri birim değildir): bkz. _birim_say.
+        anlik = self._sayac_anlik()
         result, called = self._safe_translate_once(text, timeout)
         if not called:
             return result
+        # B1: denemede arka uç hatası olduysa çevrilmemiş-parça kurtarması
+        # koşmaz; yankı işaretlenir (aşağıda).
+        mt_error = self._core_mt_error_count() != err_before
+        if mt_error:
+            self._note_mt_error(text)
         # FX3 (V2 Y3): denemede cevapsız istek olduysa parça işaretlenir.
         no_answer = self._core_no_answer_count() != na_before
         if no_answer:
             self._note_no_answer(text)
         reason = self._revert_reason(reverts_before)
+        # B1 (2026-11-11, kalem 2): sonuç kaynak dilde kaldıysa kurtarma.
+        if (reason is None and not no_answer and not mt_error
+                and not is_failed_echo(result, text)):
+            reason = self._untranslated_reason(result, text)
+            if reason is not None:
+                self._count_failed_output(reason)
+        if (reason is None and mt_error and not no_answer
+                and not is_failed_echo(result, text)
+                and " ".join(result.split()) == " ".join(text.split())):
+            self._keep_source(text, MT_ERROR_REASON)
+            return self._birim_say(anlik, text, result)
         if reason is None and not is_failed_echo(result, text):
             if no_answer:
                 # Yarı çevrilmiş (cevapsız cümle özgün dilde) ya da yer
@@ -6900,10 +8821,10 @@ class LatexTranslator:
                 self._keep_no_answer(
                     text, partial=(" ".join(result.split())
                                    != " ".join(text.split())))
-            return result
-        return self._recover_segment(text, partial=result,
-                                     deadline=started + timeout, reason=reason,
-                                     whole_line=whole_line)
+            return self._birim_say(anlik, text, result)
+        return self._birim_say(anlik, text, self._recover_segment(
+            text, partial=result, deadline=started + timeout, reason=reason,
+            whole_line=whole_line))
 
     def _safe_translate_once(self, text: str,
                              timeout: Optional[float] = None) -> Tuple[str, bool]:
@@ -7048,6 +8969,7 @@ class LatexTranslator:
 
         if batch_indices:
             self.stats.segments_total += len(batch_indices)
+            sayac: Dict[int, str] = {}      # öğe -> toplu geçişte artan sayaç
             raw_results = self._batch_mt_call(batch_stashed)
             # G2a-1: bekçiye takılan / yer tutuculu yankı öğeleri; toplu
             # geçişten sonra tek tek kurtarma sırasına girer (parça yolu yok).
@@ -7063,6 +8985,7 @@ class LatexTranslator:
                 # ağırlıklı kitapta F3 fail-ratio kapısı iyimser sapıyordu.
                 if raw and raw.strip() and raw != stashed:
                     self.stats.segments_translated += 1
+                    sayac[i] = "segments_translated"
                     r = self._post_process_translation(raw, stashed)
                     r = self._apply_glossary(r)
                     r = self._fix_english_remnants(r)
@@ -7072,13 +8995,14 @@ class LatexTranslator:
                 elif raw and raw.strip():
                     # Echo: sayı/sembol segmentinde doğru davranış, düz
                     # yazıda hata — ayrımı B-11 sayacı yapar.
-                    self._count_identical_result(stashed)
+                    sayac[i] = self._count_identical_result(stashed)
                     r = stashed
                 else:
                     logger.warning(
                         "Empty translation result for: %.60s", stashed,
                     )
                     self.stats.segments_failed += 1
+                    sayac[i] = "segments_failed"
                     r = stashed
                 results[i] = self._restore_inline_commands(r, batch_cmds[j])
                 reason = self._revert_reason(before)
@@ -7103,6 +9027,8 @@ class LatexTranslator:
                     texts[i], partial=first,
                     deadline=_time.monotonic() + timeout, reason=reason,
                     whole_line=whole_line)
+                # Toplu geçişteki sayım kurtarma sonucuna göre düzeltilir.
+                self._birim_duzelt(sayac.get(i), texts[i], results[i])
 
         return [
             r if r is not None else texts[k]
@@ -7499,6 +9425,16 @@ class LatexTranslator:
         # 1. @...@@ proper-noun markers from BookTranslator
         result = re.sub(r"@([^@]+)@@", r"\1", result)
 
+        # 1a. C1 (2026-11-11, dalga C): kaçışsız "%" LaTeX'te yorum başlatır
+        #     (satırın kalanı kaybolur). Kaynak "\\%" taşıyor ve kendisinde
+        #     kaçışsız "%" yoksa modelin yazdığı çıplak "%" ("%37") kaçışlı
+        #     yapılır. Yüzde YAZIMI (sayının önü / arkası) değişmez.
+        if ("%" in result and ESCAPED_PERCENT in original
+                and not _BARE_PERCENT_RE.search(original)):
+            result, n_pct = _BARE_PERCENT_RE.subn(lambda _m: ESCAPED_PERCENT,
+                                                  result)
+            self._bump_stat_by("percent_escapes_fixed", n_pct)
+
         # 1b. EPUB placeholder hallucinations from MT
         #     HY-MT 7B sometimes hallucinates EPUB-style placeholders like
         #     @Bilinmeyen0000, @Unknown123, @@KNOWN0001@@, KNOWN0001@@
@@ -7523,17 +9459,22 @@ class LatexTranslator:
         #    kaybı). Core artık [[BIRIM_n]]→[[UNIT_n]] onarıyor; buraya kadar
         #    gelen kalıntı onarılamamıştır (indeks yok / uydurma) — segment
         #    orijinaliyle geri alınır (B-11 ile aynı ilke: kayıpta orijinal).
-        for _re, _label in (
-            (self._UNIT_PLACEHOLDER_RE, "[[UNIT/BIRIM]]"),
-            (self._FORMULA_PLACEHOLDER_RE, "[[FORMULA]]"),
-        ):
-            if _re.search(result) and not _re.search(original):
-                logger.warning(
-                    "%s kalıntısı onarılamadı; segment orijinaliyle geri "
-                    "alındı (silme yok): %.60s", _label, original,
-                )
-                self._bump_stat("remnant_reverts")
-                return original
+        #    A3 (2026-10-17, kalem 3): ölçüt genel — altı kaynak dilin ve
+        #    Türkçenin yer tutucu adları, bozuk ayraçlar, ayracı düşmüş ad
+        #    (placeholder_remnants; kaynakta aynı sayıda geçen biçim hariç).
+        #    Eskiden yalnız [[UNIT/BIRIM]] ve [[FORMÜLA?]] görülüyordu.
+        #    B1 (2026-11-11, kalem 3): önce onarım — bozuk biçim kaynaktaki
+        #    eksik belirtece tek adayla eşleniyorsa kanonik yazılır.
+        result = self._repair_placeholders(result, original)
+        remnants = placeholder_remnants(result, original)
+        if remnants:
+            logger.warning(
+                "Yer tutucu kalıntısı onarılamadı (%s); segment orijinaliyle "
+                "geri alındı (silme yok): %.60s",
+                ", ".join(sorted(remnants)[:4]), original,
+            )
+            self._bump_stat("remnant_reverts")
+            return original
 
         # 2b. Kaynakta olmayan sondaki "…" (2026-09-24, envanter J1).
         #     Kaynak display-math öncesi noktalamasız biter ("Therefore, the
@@ -7593,6 +9534,51 @@ class LatexTranslator:
                 stats = getattr(self, "stats", None)
                 if stats is not None:
                     stats.decimal_separators_localized += n_dec
+
+        # 5c. B1 (2026-11-11): Türkçe dizgi onarımları (deterministik).
+        #     "Ikinci" → "İkinci" (ünlü uyumu; kaynakta geçen sözcük hariç);
+        #     satır içi matematiğe gelen ek kesme işaretiyle bitişir
+        #     ("<<LATEX_3>>ü" / "<<LATEX_3>> ü" → "<<LATEX_3>>'ü").
+        if self.target_lang == "tr":
+            result, n_i = _dizgi.noktasiz_buyuk_i_onar(result, original)
+            self._bump_stat_by("capital_i_fixed", n_i)
+            result, n_ek = _dizgi.matematik_eki_bitistir(
+                result, original, self._is_inline_math_placeholder,
+                glued_turkish_suffix)
+            self._bump_stat_by("math_suffix_attached", n_ek)
+            # 5c2. C1 (2026-11-11, dalga C; B-8): düz metindeki Yunan harfi
+            #      ve tek simgeler. Okunuşa çevrilen harf geri yazılır, ek
+            #      kesme işaretiyle bağlanır; hâlâ eksik kalan harf / simge
+            #      sayılır (katı kipte parça geri alınır: kurtarma sırası).
+            result, n_gr, lost_gr = _dizgi.yunan_harflerini_onar(
+                result, original)
+            self._bump_stat_by("greek_letters_restored", n_gr)
+            result, n_gek = _dizgi.yunan_eki_bitistir(
+                result, original, glued_turkish_suffix)
+            self._bump_stat_by("math_suffix_attached", n_gek)
+            lost_sym = _dizgi.simge_kaybi(original, result)
+            if lost_gr or lost_sym:
+                logger.warning(
+                    "Çeviride kaynaktaki simge eksik (Yunan harfi: %s; "
+                    "simge: %s). Kaynak: %.60s",
+                    dict(lost_gr) or "-", dict(lost_sym) or "-", original)
+                if _dizgi.simge_bekcisi_kipi() == "geri_al":
+                    self._bump_stat("number_reverts")
+                    logger.warning(
+                        "Simge bekçisi (katı kip): eksik simgeli çeviri "
+                        "basılmadı, segment orijinaline döndürüldü: %.60s",
+                        original)
+                    return original
+                self._bump_stat_by("greek_letters_lost", sum(lost_gr.values()))
+                self._bump_stat_by("symbols_lost", sum(lost_sym.values()))
+            # 5d. C1 (2026-11-11, dalga C; B-7): modelin çevirmeden bıraktığı
+            #     Latince kısaltma ("i.e.", "e.g." …) kapalı tablodan
+            #     çevrilir; yanında modelin karşılığı varsa silinir.
+            #     Yalnız kaynakta da geçen kısaltma (uydurma yok).
+            result, n_kis = _kisaltma.kisaltmalari_cevir(result, original)
+            self._bump_stat_by("latin_abbrev_translated", n_kis["cevrilen"])
+            self._bump_stat_by("latin_abbrev_deduped", n_kis["yineleme"])
+            self._bump_stat_by("latin_abbrev_left", n_kis["birakilan"])
 
         # 6. Clean up extra whitespace left by placeholder removal
         result = re.sub(r"  +", " ", result)
@@ -8066,6 +10052,11 @@ class LatexTranslator:
         " \t\n\r.,;:!?)]}'\"\u00bb\u203a\\-\u2013\u2011~"
     )
     _RESTORE_SEP_LEFT = _RESTORE_SEP_RIGHT | {"{", "(", "["}
+    # A3 (2026-10-17, kalem 2): tipografik kesme i\u015fareti (U+2019) yaln\u0131z
+    # SA\u011eDA ay\u0131r\u0131c\u0131: model "<<LATEX_3>>\u2019in" \u00fcretince ek form\u00fclden
+    # ayr\u0131l\u0131yordu ("$x$ \u2019in"; ASCII "'" zaten ay\u0131r\u0131c\u0131yd\u0131). Solda ay\u0131r\u0131c\u0131
+    # say\u0131lmaz ("\u2018s\u00f6zc\u00fck\u2019<<LATEX_3>>" eskisi gibi bo\u015fluk al\u0131r).
+    _RESTORE_SEP_RIGHT = _RESTORE_SEP_RIGHT | {"\u2019"}
 
     # 2026-09-29 (F3-01): eşsiz matematik ayracı yer tutucusu kaynakta
     # komşusuna bitişikti ('$5', '\\[ 63}'); geri yazımda boşluk eklenmez.
@@ -8200,6 +10191,18 @@ class LatexTranslator:
                 and (src_sp is None or src_sp[0] or prev_char.isalnum())
             )
             next_char = text[m.end()] if m.end() < len(text) else ""
+            # A3 (2026-10-17, kalem 2; beta raporu kusur #6): vurgu kapanışı
+            # (kısa italiğin kapanan kabuğu '}' ya da bütün \textit/\textbf
+            # öğesi) ardından bitişik harf dizisi gelirse: dizi Türkçe çekim
+            # ekiyse ('\textit{kitap}lar', '\textit{odak}tan') bitişik kalır,
+            # değilse ayrı sözcüktür ve boşluk girer. Eskiden kapanan kabuk
+            # HİÇ boşluk almıyordu: model "\textit{odak noktalarından}her"
+            # üretince kaynaktaki boşluk kayboluyordu (bir model denemesi).
+            # Kabukta boşluk yalnız kaynakta bitişiklik bilgisi varsa ve
+            # kaynakta '}' harfe bitişik DEĞİLSE konur.
+            closing_shell = replacement == "}"
+            emphasis_close = closing_shell or bool(
+                _EMPHASIS_ITEM_RE.fullmatch(replacement))
             needs_right = (
                 next_char != ""
                 and not text.startswith("<<LATEX_", m.end())
@@ -8208,11 +10211,12 @@ class LatexTranslator:
                 and not replacement.endswith(" ")
                 and not replacement.endswith("\n")
                 and not replacement.endswith("{")
-                # Kapanan kabuk ('}'): Türkçe ek vurgulu sözcüğe bitişik
-                # gelebilir ('\textit{kitap}lar') — boşluk girmez.
-                and replacement != "}"
                 and replacement not in self._GLUED_STASH_ITEMS
                 and (src_sp is None or src_sp[1] or next_char.isalnum())
+                and not (closing_shell
+                         and (src_glue is None or not next_char.isalpha()))
+                and not (emphasis_close
+                         and glued_turkish_suffix(text, m.end()))
             )
             piece = (
                 (" " if needs_left else "")
@@ -8468,7 +10472,22 @@ class LatexTranslator:
         # restore SONRASI kosunca stash'ten donen URL/verbatim icine
         # bosluk enjekte ediyordu ('wiki/X.Method' -> 'X. Method');
         # stash koruma sozlesmesinin ihlaliydi (#74).
+        # 2026-11-16: aynı sözleşme gereği kod blokları (verbatim / lstlisting
+        # / minted) daraltmanın DIŞINDA kalır: hizalı sütun ve dize sabitindeki
+        # boşluk dizileri ("s = 'a  b'") bayt bayt korunur. Blok, iki ucunda
+        # boşluk olmayan bir maskeyle değiştirilir; blok kenarındaki daraltma
+        # eskisiyle aynı kalır.
+        code_blocks: List[str] = []
+
+        def _mask(m: "re.Match[str]") -> str:
+            code_blocks.append(m.group(0))
+            return f"{_CODE_MASK_MARK}{len(code_blocks) - 1}{_CODE_MASK_MARK}"
+
+        body = _CODE_ENV_RE.sub(_mask, body)
         body = re.sub(r"([^ \n]) {2,}([^ \n])", r"\1 \2", body)
+        if code_blocks:
+            body = _CODE_MASK_RE.sub(
+                lambda m: code_blocks[int(m.group(1))], body)
 
         return body
 

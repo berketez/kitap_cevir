@@ -83,6 +83,35 @@ _CYRILLIC_TOKEN_RE = re.compile(f"[{_char_class(SCRIPT_RANGES['cyrillic'])}]+")
 TURKISH_ONLY_LETTERS = "şğıŞĞİ"
 TURKISH_ONLY_RE = re.compile(f"[{TURKISH_ONLY_LETTERS}]")
 
+# Türk alfabesinde bulunmayan Latin harfleri. Küçük harfli bir sözcükte
+# geçiyorlarsa sözcük Türkçe yazımla yazılmamıştır (özel ad ve kısaltma
+# büyük harfle başlar; onlar bu ölçünün dışındadır).
+NON_TURKISH_LETTERS = "qwx"
+NON_TURKISH_LETTER_RE = re.compile(f"[{NON_TURKISH_LETTERS}]")
+# Türkçe metinde de bu harflerle yazılan uluslararası birim adları (SI:
+# newton, watt, weber); önekli ve ekli biçimleri de ("kilonewton",
+# "megawatt") Türkçe metnin olağan sözcükleridir.
+INTERNATIONAL_UNIT_STEMS: Tuple[str, ...] = ("newton", "watt", "weber")
+# Bundan kısa sözcük ("web", "max", "box") sayılmaz: kısaltma, değişken adı
+# ya da yerleşmiş kısa alıntı olabilir.
+NON_TURKISH_WORD_MIN_LETTERS = 5
+
+
+def is_non_turkish_word(word: str) -> bool:
+    """*word* Türkçe yazımla yazılmamış bir sözcük mü?
+
+    Yalnız kesin işaret sayılır: sözcük küçük harfli, en az
+    ``NON_TURKISH_WORD_MIN_LETTERS`` harfli, Türk alfabesinde olmayan bir
+    harf (q, w, x) taşıyor, Türkçeye özgü harf (ş, ğ, ı) taşımıyor ve
+    uluslararası birim adı değil. Dil tahmini yapılmaz; sözcüğün hangi
+    dilden olduğu söylenmez."""
+    return (len(word) >= NON_TURKISH_WORD_MIN_LETTERS
+            and word.islower()
+            and NON_TURKISH_LETTER_RE.search(word) is not None
+            and TURKISH_ONLY_RE.search(word) is None
+            and not any(stem in word for stem in INTERNATIONAL_UNIT_STEMS))
+
+
 # Harf dizisi (rakam/altçizgi hariç Unicode harfleri) — kelime profilleri için.
 _WORD_RE = re.compile(r"[^\W\d_]+")
 

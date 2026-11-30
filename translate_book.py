@@ -14,7 +14,7 @@ Kitap çeviri pipeline'ı — PDF/EPUB → Türkçe PDF.
     Claude Code ile otomatik: bkz. CEVIRI_TALIMATI.md.
     (Bu betikte eşdeğeri: --export-tex ... sonra --import-tex EXPORT_TR.tex)
 
-  {model} — otomatik çeviri  (yerel model · Apple Silicon; varsayılan HY-MT 7B MLX)
+  {model} — otomatik çeviri  (yerel model · Apple Silicon; varsayılan Hy-MT2 7B MLX)
     python translate_book.py kitap.pdf                 # Tam otomatik: extract+translate+compile
     python translate_book.py kitap.epub                # EPUB → Türkçe PDF (+ EPUB çıktı)
     python translate_book.py kitap.pdf --mt-engine ollama:qwen3:8b   # başka yerel model
@@ -31,7 +31,9 @@ Kitap çeviri pipeline'ı — PDF/EPUB → Türkçe PDF.
 "{model}" seçenekleri:
     --name "Kitap Adı"     Çıktı adı (varsayılan: dosya adından otomatik)
     --book-type TÜR        Kitap türü (glossary seçimi; varsayılan: otomatik)
-    --resume               Çökme sonrası kaldığı yerden devam
+    --resume               Kesilen koşuyu kaldığı yerden sürdür (aynı modelle)
+    --bastan               Çeviri belleğini okumadan kitabı baştan çevir
+    --sozluk-hazirla       Yalnız kitap sözlüğünü hazırla (çeviri yok)
     --yeniden              Klasördeki önceki çıkarımı (full_book.md) kullanma,
                            kitabı baştan çıkar (eskisi full_book.onceki.md).
                            Varsayılan: aynı kaynak dosyadan yapılmış
@@ -69,8 +71,13 @@ Desteklenen girdi: .pdf (Marker OCR) · .epub (EPUB Parser)
          klasörü/dosyası yok, sunucu kapalı, model sunucuda yok,
          llama-cpp-python kurulu değil, bu Mac'in belleği yerel model için
          yetersiz ya da model bu Mac'e sığmıyor (donanım kapısı, çıkarımdan
-         ÖNCE) veya koşu sırasında sunucu bağlantısı koptu
-         (EXIT_MODEL_UNAVAILABLE)
+         ÖNCE) veya koşu sırasında sunucu bağlantısı koptu ya da sunucu
+         art arda zaman aşımına düştü, yani yanıt vermiyor ya da aşırı
+         yavaş (EXIT_MODEL_UNAVAILABLE)
+    6    --resume başka modelin çevirisini sürdüremez: klasördeki çeviri
+         başka modelle yapılmış ya da onunla yarım kalmış; hiçbir dosyaya
+         dokunulmaz (aynı modelle --resume ya da --bastan;
+         EXIT_RESUME_ENGINE_MISMATCH)
     130  kullanıcı kesmesi (Ctrl+C)
 """
 
@@ -78,12 +85,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import hashlib
+import inspect
 import json
 import logging
 import multiprocessing
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -118,6 +128,19 @@ EXIT_MANUAL_LOCK = 2
 # 7B'yi çalıştıramıyorsa ya da seçilen model toplu iş 1 ile bile sığmıyorsa;
 # her motorda (varsayılan dahil) çıkarımdan ÖNCE (_hardware_check).
 EXIT_MODEL_UNAVAILABLE = 5
+# 6 (B3, 2026-11-11; Ek 1 tak-çıkar): --resume başka modelin işini
+# sürdüremez. Klasördeki bitmiş ya da yarım çeviri başka bir motorla
+# yapılmış; aynı modelle sürdürülmezse iki modelin çevirisi karışırdı.
+# Hiçbir dosyaya dokunulmadan durulur (devam_motor_uyusmazligi).
+EXIT_RESUME_ENGINE_MISMATCH = 6
+# 130: kullanıcı kesmesi (Ctrl+C; kabuk geleneği 128 + SIGINT). Toplu kipte
+# kesilen kitap BATCH_INTERRUPTED kaydıyla başarısız sayılır, kalanlar
+# "atlandı"; çıkış kodu da 130'dur.
+EXIT_USER_INTERRUPT = 130
+BATCH_INTERRUPTED = "interrupted"
+# Toplu kipte klasörde aynı adla başka bir kitabın çevirisi olan kitabın
+# başarısızlık kaydı (1_cikar.py --json hata koduyla aynı ad).
+BATCH_NAME_CONFLICT = "name_conflict"
 
 # Yol A kilidinin kalıcı işareti (output/<ad>/source/ altında).
 MANUAL_MARKER_NAME = "MANUAL_TRANSLATION.marker"
@@ -125,6 +148,10 @@ MANUAL_MARKER_NAME = "MANUAL_TRANSLATION.marker"
 # kaynak latex_pipeline/translator.py (V2 denetimi, §11). --force-mt onu
 # yedeğe taşır (F3-08).
 from latex_pipeline.translator import FINAL_CHECKPOINT_NAME  # noqa: E402
+# Phase 5 kalite kapısının reddettiği gövdenin FINAL checkpoint'i bu ekle
+# kenara alınır: çevirmen yalnız tam adı okur, --resume onu "bitmiş çeviri"
+# diye döndürmez; dosya teşhis için durur (her retta üzerine yazılır).
+REJECTED_CHECKPOINT_SUFFIX = ".reddedildi"
 # V2 denetimi (2026-09-29, F3-07 görünürlük): bu koşuda üretim sınırına
 # dayanan (çevirisi eksik olabilecek) parçaların listesi, kitap klasöründe.
 # Her MT koşusunda yeniden yazılır (boş liste = kesilme yok); arayüz ve QC
@@ -137,9 +164,194 @@ TRUNCATION_REPORT_NAME = "kesik_parcalar.json"
 # bundan kurulur; --resume çeviriyi yapan modeli buradan bilir (bu koşunun
 # modeli yazılmaz). Kayıt yoksa model "kaydedilmemiş" yazılır, uydurulmaz.
 MT_NOTICE_INFO_NAME = "mt_kunye.json"
+# Künye kaydında çevrilen kaynak gövdenin kimliği (govde_kimligi, SHA-1).
+# --resume bitmiş çeviriyi ancak bu kimlik güncel body.tex'inkiyle aynıysa
+# sürdürür (yeniden çıkarımdan sonra eski gövdenin çevirisi kullanılmaz).
+# Alan yoksa (önceki sürümün kaydı) karar verilemez, eski davranış.
+MT_NOTICE_GOVDE_KEY = "govde_kimligi"
 # Resume'un bir ara dosyayı "kullanılabilir" saydığı en küçük boyut (bayt);
 # run_pipeline resume mantığı ve Yol A ön kilidi aynı eşiği kullanır.
 RESUMABLE_MIN_BYTES = 100
+
+# B3 (2026-11-11, K8): yerel model koşusunun durum kaydı (checkpoints/
+# altında). Phase 5 başında yazılır (faz "5": kitap sözlüğü + çeviri);
+# çeviri translated_body.tex'e yazılınca "5.5" olur; koşu bittiğinde (çıkış 0
+# ya da 3) "bitti". Arayüz "kaldığı yerden devam"ın mümkün olup olmadığını ve
+# yarım işin hangi modelle başladığını buradan okur (ui/runner.devam_durumu);
+# --resume başka modelin yarım işini sürdürmez (çeviriler karışmasın).
+KOSU_DURUMU_NAME = "kosu_durumu.json"
+KOSU_FAZ_CEVIRI = "5"
+KOSU_FAZ_KALITE = "5.5"
+KOSU_FAZ_BITTI = "bitti"
+# Koşunun "bitti" sayıldığı çıkış kodları: 0 ve 3 (PDF üretildi, QC eşiğin
+# altında). Öteki kodlarda faz olduğu gibi kalır (devam mümkün).
+KOSU_BITTI_KODLARI = (0, 3)
+# Atomik yazımın geçici dosya eki (aynı klasörde; os.replace tek adımdır).
+ATOMIK_GECICI_EKI = ".yaziliyor"
+
+
+def _atomik_yaz(path: str | Path, text: str) -> None:
+    """Metni geçici dosyaya yazıp tek adımda yerine koy (B3, K8).
+
+    Koşu yazım ortasında kesilirse (SIGTERM, SIGKILL, güç kesintisi) hedef
+    dosya ya eski hâliyle ya yeni hâliyle durur; yarım dosya kalmaz. Yarım
+    ``full_book.md`` / ``body.tex`` / ``translated_body.tex`` sonraki koşuda
+    (yeniden kullanım, --resume) eksik kitap olarak işlenirdi (kayıp).
+    """
+    p = Path(path)
+    gecici = p.with_name(p.name + ATOMIK_GECICI_EKI)
+    try:
+        with open(gecici, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(gecici, p)
+    finally:
+        if gecici.exists():
+            try:
+                gecici.unlink()
+            except OSError:
+                pass
+
+
+def _atomik_kopyala(src: str | Path, dst: str | Path) -> None:
+    """``shutil.copy2`` + tek adımda yerine koyma (yarım kopya kalmaz)."""
+    d = Path(dst)
+    gecici = d.with_name(d.name + ATOMIK_GECICI_EKI)
+    try:
+        shutil.copy2(src, gecici)
+        os.replace(gecici, d)
+    finally:
+        if gecici.exists():
+            try:
+                gecici.unlink()
+            except OSError:
+                pass
+
+
+def govde_kimligi(latex_body: str) -> str:
+    """Çevrilen gövdenin kimliği (SHA-1): çeviri belleğinin devam kapsamı ve
+    koşu durum kaydı bununla eşleşir."""
+    return hashlib.sha1((latex_body or "").encode("utf-8")).hexdigest()
+
+
+def kosu_durumu_oku(output_dir: str | Path) -> dict | None:
+    """``checkpoints/kosu_durumu.json`` (yoksa ya da bozuksa None)."""
+    path = Path(output_dir) / "checkpoints" / KOSU_DURUMU_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _kosu_durumu_yaz(output_dir: str | Path, **alanlar) -> None:
+    """Durum kaydını güncelle (atomik; yazılamazsa sessiz: yardımcı kayıt)."""
+    path = Path(output_dir) / "checkpoints" / KOSU_DURUMU_NAME
+    data = kosu_durumu_oku(output_dir) or {}
+    data.update(alanlar)
+    data["updated"] = datetime.now().isoformat(timespec="seconds")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomik_yaz(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def devam_motor_iletisi(onceki: str, simdiki: str) -> str:
+    """--resume motor uyuşmazlığının iletisi (çıkış 6)."""
+    return (f"DEVAM EDİLEMEDİ: bu kitabın klasöründeki çeviri {onceki} "
+            f"modeliyle yapılmış (ya da onunla yarım kalmış); seçili model "
+            f"{simdiki}. --resume yalnız aynı modelle sürer; iki modelin "
+            f"çevirisi karışmasın diye hiçbir dosyaya dokunulmadı. Aynı "
+            f"modelle sürdürmek için: --mt-engine {onceki} --resume. "
+            f"{simdiki} ile baştan çevirmek için --resume yerine --bastan "
+            f"(kitap sözlüğü korunur).")
+
+
+def ceviri_motoru(output_dir: str | Path) -> str | None:
+    """Klasördeki bitmiş çevirinin (``translated_body.tex``) motor kimliği:
+    künye kaydından (``source/mt_kunye.json``); bilinmiyorsa None."""
+    try:
+        info = json.loads((Path(output_dir) / "source" / MT_NOTICE_INFO_NAME)
+                          .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    engine = info.get("engine") if isinstance(info, dict) else None
+    return engine.strip() if isinstance(engine, str) and engine.strip() else None
+
+
+def _ceviri_govde_kimligi(output_dir: str | Path) -> str | None:
+    """Bitmiş çevirinin kaynak gövde kimliği (künye kaydından); kayıt ya da
+    alan yoksa (önceki sürüm) None."""
+    try:
+        info = json.loads((Path(output_dir) / "source" / MT_NOTICE_INFO_NAME)
+                          .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = info.get(MT_NOTICE_GOVDE_KEY) if isinstance(info, dict) else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _devam_bitmis_ceviri(output_dir: str | Path) -> tuple[bool, str]:
+    """--resume klasördeki bitmiş çeviriyi (translated_body.tex) sürdürebilir mi?
+
+    Dosya yoksa ya da ``RESUMABLE_MIN_BYTES``'tan küçükse ``(False, "")``.
+    Dosya varken iki durumda bu işin çevirisi sayılmaz (``(False, neden)``):
+
+    - koşu kaydı çeviri fazında (``KOSU_FAZ_CEVIRI``): son koşu çeviri
+      sırasında kesildi ya da kalite kapısında reddedildi. Çeviri fazı
+      ``translated_body.tex``'i ancak başarıyla bitince yazar; dosya ÖNCEKİ
+      bir koşunun çıktısıdır. Yarım iş Phase 5'te sürer (biten parçalar
+      bellekten gelir).
+    - künyedeki gövde kimliği güncel ``body.tex``'inkiyle uyuşmuyor: çeviri
+      başka bir kaynak gövdeden (yeniden çıkarım) yapılmış; kullanılırsa yeni
+      gövdedeki paragraflar sessizce kaybolurdu.
+
+    Kayıt ya da alan yoksa (önceki sürümün klasörü) karar verilemez; eski
+    davranış (kullanılır). Elle çeviri (``MANUAL_TRANSLATION.marker``,
+    --import-tex) bu denetimden muaftır; ayrımı çağıran yapar.
+    """
+    source = Path(output_dir) / "source"
+    tr_body = source / "translated_body.tex"
+    try:
+        if not (tr_body.is_file()
+                and tr_body.stat().st_size > RESUMABLE_MIN_BYTES):
+            return False, ""
+    except OSError:
+        return False, ""
+    durum = kosu_durumu_oku(output_dir) or {}
+    if durum.get("phase") == KOSU_FAZ_CEVIRI:
+        return False, ("son koşu çeviri sırasında kesildi; klasördeki "
+                       "translated_body.tex önceki bir koşunun çıktısı")
+    beklenen = _ceviri_govde_kimligi(output_dir)
+    if beklenen:
+        try:
+            govde = (source / "body.tex").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            govde = None
+        if govde is not None and govde_kimligi(govde) != beklenen:
+            return False, ("translated_body.tex başka bir kaynak gövdenin "
+                           "çevirisi (kitap yeniden çıkarılmış)")
+    return True, ""
+
+
+def devam_motor_uyusmazligi(output_dir: str | Path, mt_engine: str) -> str | None:
+    """--resume başka modelin işini sürdürecek mi? Sürdürecekse motor kimliği.
+
+    (Ek 1, tak-çıkar) --resume bitmiş çeviriyi sürdürecekse
+    (:func:`_devam_bitmis_ceviri`) künyedeki motor, yoksa yarım koşunun durum
+    kaydındaki motor esas alınır: çeviri fazında kesilen koşunun yarım işi
+    klasörde duran eski çeviriden önce gelir. Kayıt yoksa (eski koşu) None:
+    karar verilemez, eski davranış.
+    """
+    if _devam_bitmis_ceviri(output_dir)[0]:
+        onceki = ceviri_motoru(output_dir)
+    else:
+        onceki = (kosu_durumu_oku(output_dir) or {}).get("engine")
+    if isinstance(onceki, str) and onceki and onceki != mt_engine:
+        return onceki
+    return None
 
 # pipeline.log EKLEME kipinde yazılır, her koşunun başına ayraç konur
 # (2026-09-25, U4: reddedilen koşu önceki koşunun günlüğünü siliyordu).
@@ -318,9 +530,8 @@ def write_extraction_info(output_dir: str | Path, source_path: str | Path,
         "created": datetime.now().isoformat(timespec="seconds"),
     }
     try:
-        (Path(output_dir) / EXTRACTION_INFO_NAME).write_text(
-            json.dumps(info, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
+        _atomik_yaz(Path(output_dir) / EXTRACTION_INFO_NAME,
+                    json.dumps(info, ensure_ascii=False, indent=2) + "\n")
     except OSError:
         pass  # kimlik yardımcıdır; yazılamazsa çıkarım yeniden yapılır
 
@@ -381,6 +592,97 @@ def extraction_reuse_decision(output_dir: str | Path, input_path: str | Path,
         except OSError:
             pass
     return False, ""
+
+
+# Klasöre kopyalanan kaynak kitap (kapak, PDF onarımları ve kimlik bundan).
+SOURCE_COPY_NAMES = ("source_book.pdf", "source_book.epub")
+# Klasördeki çevirinin izleri: yerel model çevirisi ve TeX yolunun çevirisi.
+_CEVIRI_IZLERI = ("source/translated_body.tex", "EXPORT_TR.tex")
+
+
+def _klasor_kaynak_kimlikleri(output_dir: str | Path) -> set[str]:
+    """Klasörün hangi kaynak kitaba ait olduğunu söyleyen SHA-1'ler.
+
+    1_cikar.py ve arayüzle aynı kural: önce kitap.json'daki ``source_sha1``;
+    yoksa klasöre kopyalanmış kaynak kitap (``SOURCE_COPY_NAMES``). Kimlik
+    yoksa (ya da kayıt bozuksa) boş küme: karar verilemez.
+    """
+    from yol_a_ortak import read_sidecar, sha1_of_file
+
+    try:
+        kayit = read_sidecar(output_dir)    # yoksa / bozuksa {}
+    except ValueError:                      # UTF-8 olmayan dosya
+        kayit = {}
+    recorded = (str(kayit.get("source_sha1") or "").strip()
+                if isinstance(kayit, dict) else "")
+    if recorded:
+        return {recorded}
+    kimlikler = set()
+    for ad in SOURCE_COPY_NAMES:
+        kopya = Path(output_dir) / ad
+        if kopya.is_file():
+            try:
+                kimlikler.add(sha1_of_file(kopya))
+            except OSError:
+                continue
+    return kimlikler
+
+
+def baska_kitabin_cevirisi(output_dir: str | Path, input_path: str | Path) -> bool:
+    """Klasör BAŞKA bir kaynak kitaba ait ve içinde çevirisi var mı?
+
+    Varsa koşu hiçbir dosyaya dokunmadan durur (1_cikar.py'nin ad çakışması
+    gibi): eski kitabın kaynak kopyası yeni kitabın kapağı ve PDF onarım
+    girdisi olur, çevirisi yeni kitabınkiyle karışırdı. Çeviri yoksa
+    çakışma sayılmaz; kaynak kopyası yenilenir (:func:`_kaynak_kopyasini_yaz`).
+    """
+    kimlikler = _klasor_kaynak_kimlikleri(output_dir)
+    if not kimlikler:
+        return False
+    from yol_a_ortak import sha1_of_file
+
+    try:
+        if sha1_of_file(input_path) in kimlikler:
+            return False
+    except OSError:
+        return False
+    return any((Path(output_dir) / rel).exists() for rel in _CEVIRI_IZLERI)
+
+
+def baska_kitap_iletisi(output_dir: str | Path, book_name: str, input_arg: str,
+                        output_dir_verildi: bool = False) -> str:
+    """Ad çakışması iletisi (çıkış 1; hiçbir dosyaya dokunulmadı)."""
+    if output_dir_verildi:
+        yon = "Bu kitap için başka bir klasör ver (--output-dir)."
+    else:
+        yon = (f"Bu kitap için farklı bir kitap adı ver (--name):\n"
+               f"      python translate_book.py {shlex.quote(str(input_arg))} "
+               f"--name {shlex.quote(book_name + ' 2')}")
+    return (f"HATA: '{book_name}' klasöründe ({output_dir}) BAŞKA bir kitabın "
+            f"çevirisi var.\n"
+            f"      Oradaki çalışmanın üzerine yazılmaması için durduruldu; "
+            f"hiçbir dosyaya dokunulmadı.\n      {yon}")
+
+
+def _kaynak_kopyasini_yaz(input_path: str | Path, output_dir: str | Path,
+                          input_format: str) -> None:
+    """Kaynak kitabı klasöre kopyala: yoksa ya da başka bir kitabın kopyası
+    duruyorsa (çeviri yokken; çeviri varken :func:`baska_kitabin_cevirisi`
+    koşuyu önceden durdurur). Aynı kitapta (--resume, --import-tex) kopyaya
+    dokunulmaz."""
+    dest = Path(output_dir) / ("source_book.pdf" if input_format == "pdf"
+                               else "source_book.epub")
+    if dest.exists():
+        from yol_a_ortak import sha1_of_file
+
+        try:
+            if sha1_of_file(dest) == sha1_of_file(input_path):
+                return
+        except OSError:
+            return
+        print(f"UYARI: Klasördeki {dest.name} başka bir kitaba aitti; bu "
+              f"kitapla yenilendi (kapak ve PDF onarımları bu kitaptan).")
+    _atomik_kopyala(input_path, dest)   # B3: yarım kopya kalmaz
 
 
 def input_problem(input_path: str, input_format: str) -> str | None:
@@ -979,7 +1281,7 @@ def run_extraction(pdf_path: str, output_dir: str, batch_size: int, device: str)
                       len(failed), total_pages, EXTRACTION_NAME)
             return False
 
-        md_path.write_text(full_md, encoding="utf-8")
+        _atomik_yaz(md_path, full_md)   # B3: yarım çıkarım kalmaz
         write_extraction_info(out, pdf_path, "pdf")
 
         # Copy images to source/images
@@ -1052,7 +1354,7 @@ def run_epub_extraction(epub_path: str, output_dir: str) -> bool:
 
     # Save markdown to full_book.md (same path as PDF pipeline)
     md_path = out / EXTRACTION_NAME
-    md_path.write_text(result.markdown, encoding="utf-8")
+    _atomik_yaz(md_path, result.markdown)   # B3: yarım çıkarım kalmaz
     write_extraction_info(out, epub_path, "epub")
 
     print(f"[{time.strftime('%H:%M:%S')}] EPUB extraction complete:")
@@ -1136,18 +1438,16 @@ def _resume_skips_translation(output_dir: str | Path, resume: bool,
     """--resume çeviriyi (Phase 5) tamamen atlayacak mı?
 
     run_pipeline'ın resume kuralıyla aynı: ``source/translated_body.tex``
-    ``RESUMABLE_MIN_BYTES``'tan büyükse Phase 5.5'e atlanır; --force-mt bu
+    ``RESUMABLE_MIN_BYTES``'tan büyükse ve bu işin çevirisiyse
+    (:func:`_devam_bitmis_ceviri`) Phase 5.5'e atlanır; --force-mt bu
     dosyayı yedeğe taşıyıp çeviriyi baştan koşturduğu için o durumda False.
     Model bu koşuda hiç kullanılmayacaksa denetlenmez (sunucu kapalı diye
-    yalnız derleme kalan bir koşu durdurulmasın).
+    yalnız derleme kalan bir koşu durdurulmasın). Elle çeviri kitabını
+    çağıranlar ayrıca ayırır (işaret dosyası, --import-tex).
     """
     if not resume or force_mt:
         return False
-    tr_body = Path(output_dir) / "source" / "translated_body.tex"
-    try:
-        return tr_body.is_file() and tr_body.stat().st_size > RESUMABLE_MIN_BYTES
-    except OSError:
-        return False
+    return _devam_bitmis_ceviri(output_dir)[0]
 
 
 def _engine_precheck_applies(args, output_dir: str | Path | None = None) -> bool:
@@ -1233,7 +1533,7 @@ def _apply_memory_batch(config, fit, log: logging.Logger) -> dict:
     Sığan en büyük toplu iş ``DEFAULT_BATCH_SIZE_HYMT_LOCAL``'dan küçükse
     ``PipelineConfig.mlx_batch_size`` (LatexTranslator alt toplu işi) ona
     indirilir ve ``TranslationConfig.batch_size`` için ``translation_overrides``
-    döner. Sığıyorsa (ör. 36 GB'lık Mac'te HY-MT) HİÇBİR şey değişmez: boş
+    döner. Sığıyorsa (ör. 36 GB'lık Mac'te Hy-MT2) HİÇBİR şey değişmez: boş
     sözlük döner ve LatexTranslator'a ek argüman geçmez.
     """
     from config.defaults import DEFAULT_BATCH_SIZE_HYMT_LOCAL
@@ -1372,12 +1672,37 @@ def _translator_backend_problem(translator) -> str | None:
     return problem if isinstance(problem, str) and problem.strip() else None
 
 
+def _ozgun_dilde_kalan_parca(stats) -> int:
+    """Çevirmenin işaret kaydında (``kept_source_list``) BÜTÜNÜYLE özgün
+    dilde bırakılan parça sayısı. Kısmi kayıt (uzun parçanın yalnız bir
+    cümlesi kaldı) sayılmaz: parçanın kalanı çevrildi. Kayıt yoksa 0."""
+    items = getattr(stats, "kept_source_list", None)
+    if not isinstance(items, list):
+        return 0
+    return sum(1 for item in items
+               if isinstance(item, dict) and not item.get("kismi"))
+
+
 def _translation_body_usable(stats) -> tuple[bool, str]:
     """Phase 5 çıktısı 'çeviri' sayılıp diske/resume'a verilebilir mi?
 
     translator.py'deki FINAL checkpoint kararının aynısı: hiç segment
     çevrilmediyse ya da segmentlerin %50'sinden fazlası başarısızsa gövde
     çeviri değildir.  ``(True, "")`` veya ``(False, sebep)`` döner.
+
+    Sayaçlar tek başına yetmez: toplu geçişte tutmayan parça da "çevrildi"
+    sayılıyor, kurtarma yolu toplama bir daha ekliyordu; model her parçada
+    başarısızken oran %50'yi geçmiyor, "çevrildi" sıfır olmuyordu. Bu yüzden
+    çevirmenin gerçek kaydı da okunur (:func:`_ozgun_dilde_kalan_parca`):
+    özgün dilde kalan parça sayısı "çevrildi" sayısından az değilse VE
+    toplamın en az eşik kadarıysa gövde çeviri değildir. İki koşul iki sayaç
+    anlamında da doğru karar verir: çift sayımda "çevrildi" kalanları da
+    içerir (kalan >= çevrildi = hiçbiri çevrilmedi); düzeltilmiş sayımda
+    kalan >= çevrildi, parçaların en az yarısının kaldığı demektir (iki
+    anlamı ayıracak sayaç olmadığından tam yarı da reddedilir; reddedilen
+    gövde silinmez, teşhis dosyasına yazılır). Toplam koşulu, "çevrildi"
+    yalnız toplu geçişi saysa ya da kayıtta toplama girmeyen tablo hücreleri
+    bulunsa da azınlık kaybında yanlış ret vermez.
     """
     total = int(getattr(stats, "segments_total", 0) or 0)
     if total <= 0:
@@ -1391,6 +1716,14 @@ def _translation_body_usable(stats) -> tuple[bool, str]:
     if ratio > TRANSLATION_MAX_FAIL_RATIO:
         return False, (
             f"segmentlerin %{ratio * 100:.0f}'i başarısız ({failed}/{total})"
+        )
+    kalan = _ozgun_dilde_kalan_parca(stats)
+    if (kalan and kalan >= translated
+            and kalan >= total * TRANSLATION_MAX_FAIL_RATIO):
+        return False, (
+            f"model parçaların çoğunu çeviremedi: çevirmenin kaydına göre "
+            f"{kalan} parça özgün dilde kaldı ({translated} parça çevrildi "
+            f"sayılıyor, toplam {total})"
         )
     return True, ""
 
@@ -1470,7 +1803,7 @@ def _load_curated_terms(glossary_dir: Path) -> Dict[str, str]:
 # biçim).
 
 def _kitap_sozlugu_istemi_acik() -> bool:
-    """İstem düzeyi terim desteği açık mı? (varsayılan KAPALI; G2c)"""
+    """İstem düzeyi terim desteği açık mı? (varsayılan AÇIK; 26 Eki 2026)"""
     try:
         from latex_pipeline.kitap_sozlugu import istem_terimleri_acik
         return istem_terimleri_acik()
@@ -1497,6 +1830,42 @@ def _kitap_sozlugunu_hazirla(translator, latex_body: str, out: Path,
         return None
     log.info("  Kitap sözlüğü: %d terim (%s)", adet, out / "glossary_shared.tsv")
     return sozluk if adet else None
+
+
+def _yalniz_sozluk(translator, latex_body: str, out: Path,
+                   log: logging.Logger) -> int:
+    """--sozluk-hazirla (B3, 2026-11-11): kitap sözlüğünü hazırla ve DUR.
+
+    Model yalnız terimler için çalışır; çeviri yapılmaz, koşu durum kaydı
+    yazılmaz. Klasörde sözlük varsa yeniden kurulmaz (kullanıcının sözlüğü
+    önceliklidir; kaynağı değişmiş ve dokunulmamışsa yeniden kurulur).
+    Dönüş: 0 (sözlük hazır ya da kitapta aday terim yok), 5 (model
+    kullanılamadı), 1 (sözlük yazılamadı).
+    """
+    from latex_pipeline.kitap_sozlugu import SOZLUK_DOSYA_ADI, aday_terimler
+
+    yol = out / SOZLUK_DOSYA_ADI
+    log.info("=" * 60)
+    log.info("  Kitap sözlüğü hazırlanıyor (yalnız sözlük; çeviri yapılmayacak)")
+    log.info("=" * 60)
+    sozluk = _kitap_sozlugunu_hazirla(translator, latex_body, out, log)
+    problem = _translator_backend_problem(translator)
+    if problem:
+        log.critical("MODEL KULLANILAMADI: %s", problem)
+        return EXIT_MODEL_UNAVAILABLE
+    if yol.is_file():
+        log.info("SÖZLÜK HAZIR: %s (%d terim). Düzenleyip çeviriyi başlatın; "
+                 "düzenlenen sözlük çeviride üzerine yazılmadan kullanılır.",
+                 yol, len(sozluk) if sozluk is not None else 0)
+        return 0
+    if not aday_terimler(latex_body, getattr(translator, "source_lang", "en")):
+        log.info("SÖZLÜK: kitapta sözlüğe girecek terim bulunamadı; dosya "
+                 "yazılmadı.")
+        return 0
+    log.error("SÖZLÜK YAZILAMADI: terim çevirisi tamamlanmadı (ayrıntı "
+              "yukarıdaki uyarılarda). Yeniden çalıştırınca bitmiş terimler "
+              "modele yeniden sorulmaz.")
+    return 1
 
 
 def _kitap_sozlugunu_yukle(out: Path, source_lang: str, translator,
@@ -1993,11 +2362,13 @@ def _yol_a_lock_stop(output_dir: str | Path) -> int:
 
 
 def _write_mt_notice_info(source_dir: str | Path, mt_engine: str, source_lang: str,
-                          log: logging.Logger) -> None:
+                          log: logging.Logger, govde_sha1: str | None = None) -> None:
     """Yerel model çevirisinin künye kaydını yaz (MT_NOTICE_INFO_NAME).
 
     Yalnız Phase 5 çeviriyi başarıyla ``translated_body.tex``'e yazınca
     çağrılır. Yazılamazsa koşu düşmez (künye "kaydedilmemiş" der).
+    *govde_sha1*: çevrilen kaynak gövdenin kimliği (``MT_NOTICE_GOVDE_KEY``;
+    --resume bitmiş çevirinin güncel gövdeye ait olduğunu bununla doğrular).
     """
     info = {
         "engine": mt_engine,
@@ -2005,9 +2376,11 @@ def _write_mt_notice_info(source_dir: str | Path, mt_engine: str, source_lang: s
         "source_lang": source_lang,
         "date": datetime.now().date().isoformat(),
     }
+    if govde_sha1:
+        info[MT_NOTICE_GOVDE_KEY] = govde_sha1
     try:
-        (Path(source_dir) / MT_NOTICE_INFO_NAME).write_text(
-            json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomik_yaz(Path(source_dir) / MT_NOTICE_INFO_NAME,
+                    json.dumps(info, ensure_ascii=False, indent=2) + "\n")
     except OSError as exc:
         log.warning("%s yazılamadı: %s", MT_NOTICE_INFO_NAME, exc)
 
@@ -2203,6 +2576,17 @@ def _pdf_ile_markdown_onar(markdown_text: str, config, logger) -> str:
     pdf = getattr(config, "input_pdf", None)
     if not pdf or not str(pdf).lower().endswith(".pdf") or not Path(str(pdf)).is_file():
         return markdown_text
+    # 2026-11-10: taranmış PDF'de (metin katmanı yok) bu üç adımın hiçbiri
+    # bir şey bulamaz ama sayfaları tek tek çizip okur (ölçüm: 386 sayfalık
+    # taramada ~2 dakika, 0 değişiklik). Katman yoksa adımlar atlanır.
+    try:
+        from latex_pipeline import pdf_metin_onarim as _pmo_katman
+        if not _pmo_katman.metin_katmani_var(str(pdf)):
+            logger.info("FX2: PDF'de metin katmanı yok; şekil kırpma, kayıp "
+                        "metin ve matematik/tablo onarımı atlandı.")
+            return markdown_text
+    except Exception as exc:  # noqa: BLE001 - denetim boru hattını durdurmaz
+        logger.warning("FX2 metin katmanı denetimi atlandı: %s", exc)
     md = markdown_text
     sekil_bolgeleri = None
     try:
@@ -2234,6 +2618,152 @@ def _pdf_ile_markdown_onar(markdown_text: str, config, logger) -> str:
     return md if md != markdown_text else markdown_text
 
 
+# -- Phase 5.8 (hedefli yeniden deneme): çeviri satırının kaynak karşılığı ----
+# Çeviri gövdesi kaynağa göre satır kayar (sanitizer boş satırları birleştirir,
+# onarımlar satır ekler/siler); karşılık ±pencere içinde aranır.
+SEGMENT_RETRY_SEARCH_RADIUS = 15
+# Kaynak dilde kalmış satır kendi kaynak satırının neredeyse aynısıdır. Bu
+# difflib oranının altı içerik çapası sayılmaz: 0,8 terim düzeltmesi ya da
+# tipografi gibi küçük değişikliklere pay bırakır, yalnız yapısı ortak komşu
+# satırı (aynı listenin başka maddesi) dışarıda tutar.
+SEGMENT_RETRY_MIN_SIMILARITY = 0.8
+# Yapısal imza: bölüm/ortam/madde komutları ve kısa vurgu kabukları.
+_SEGMENT_RETRY_STRUCT_RE = re.compile(
+    r"\\(?:section|subsection|subsubsection|paragraph"
+    r"|chapter|begin|end|label|caption|item)\b"
+    r"|\\(?:textbf|textit|emph)\{[^}]{0,60}\}"
+)
+# Çevrilmiş satırın içerik çapası: çeviride değişmeden kalan satır içi
+# formül, başvuru anahtarı ve rakam dizisi (ondalık ayırıcı ayrı sayılmaz:
+# "3.5" ile "3,5" aynı çapayı verir).
+_SEGMENT_RETRY_ANCHOR_RE = re.compile(
+    r"\$[^$]+\$|\\\(.+?\\\)|\\(?:ref|eqref|label|cite)\{[^}]*\}|\d+"
+)
+
+
+def _normal_satir(line: str) -> str:
+    return " ".join((line or "").split())
+
+
+def _segment_retry_kaynak_satiri(tr_line: str, tr_idx: int, en_lines: list[str],
+                                 search_radius: int = SEGMENT_RETRY_SEARCH_RADIUS) -> str:
+    """Phase 5.8: çeviri satırının KESİN kaynak karşılığı; kesin değilse "".
+
+    Aday: pencere içinde yapısal imzası (``\\item``, ``\\section`` …) en çok
+    örtüşen kaynak satırları. Yapı adı tek başına yetmez (her ``\\item`` her
+    ``\\item`` ile örtüşür; en yakını seçmek satır kaymasında KOMŞU maddeyi
+    seçer ve onun çevirisi bu satırın üstüne yazılırdı: madde kaybolur,
+    komşusu iki kez çıkar). Ayrıca içerik çapası aranır:
+
+    - satır kaynak dilde kalmışsa adaylardan biri onun neredeyse aynısıdır
+      (``SEGMENT_RETRY_MIN_SIMILARITY``);
+    - değilse satır içi formül / başvuru / rakam çapası en çok örtüşen aday.
+
+    Çapa yoksa ya da çapayı eşit taşıyan farklı metinli birden çok aday
+    varsa "" döner: satır yeniden çevrilmez (kayıpsızlık: şüphede dokunma).
+    Yapısal çapa hiç yoksa da tahmin yapılmaz (konumla seçim yanlış satırı
+    verir).
+    """
+    if not en_lines:
+        return ""
+    tr_structs = set(_SEGMENT_RETRY_STRUCT_RE.findall(tr_line))
+    if not tr_structs:
+        return ""
+    lo = max(0, tr_idx - search_radius)
+    hi = min(len(en_lines), tr_idx + search_radius + 1)
+    best_overlap = 0
+    adaylar: list[int] = []
+    for ei in range(lo, hi):
+        overlap = len(tr_structs & set(_SEGMENT_RETRY_STRUCT_RE.findall(en_lines[ei])))
+        if overlap > best_overlap:
+            best_overlap, adaylar = overlap, [ei]
+        elif overlap == best_overlap and overlap > 0:
+            adaylar.append(ei)
+    if best_overlap == 0:
+        return ""
+
+    def _tek(secilen: list[int]) -> str:
+        metinler = {_normal_satir(en_lines[ei]) for ei in secilen}
+        return en_lines[secilen[0]] if len(metinler) == 1 else ""
+
+    import difflib
+    tr_norm = _normal_satir(tr_line)
+    benzer = [ei for ei in adaylar
+              if difflib.SequenceMatcher(None, tr_norm, _normal_satir(en_lines[ei]))
+              .ratio() >= SEGMENT_RETRY_MIN_SIMILARITY]
+    if benzer:
+        return _tek(benzer)
+    tr_capa = set(_SEGMENT_RETRY_ANCHOR_RE.findall(tr_line))
+    if not tr_capa:
+        return ""
+    skor = {ei: len(tr_capa & set(_SEGMENT_RETRY_ANCHOR_RE.findall(en_lines[ei])))
+            for ei in adaylar}
+    en_iyi = max(skor.values())
+    if en_iyi == 0:
+        return ""
+    return _tek([ei for ei in adaylar if skor[ei] == en_iyi])
+
+
+def _segment_retry_komsu_kopyasi(new_tr: str, tr_idx: int, lines: list[str],
+                                 en_line: str, en_lines: list[str],
+                                 search_radius: int = SEGMENT_RETRY_SEARCH_RADIUS) -> bool:
+    """Phase 5.8: yeniden çeviri pencere içindeki başka bir çeviri satırının
+    aynısı mı (kaynakta da aynı satır o kadar yinelenmiyorsa)?
+
+    Yanlış kaynak satırı seçildiyse sonuç komşu satırın çevirisidir; yazılsa
+    satır kaybolur, komşusu iki kez çıkar. Kaynakta yinelenen satırın
+    (aynı metinli iki madde) çevirisi de yinelenir; o kopya sayılmaz.
+    """
+    hedef = _normal_satir(new_tr)
+    if not hedef:
+        return False
+    lo = max(0, tr_idx - search_radius)
+    hi = min(len(lines), tr_idx + search_radius + 1)
+    tr_kopya = sum(1 for j in range(lo, hi)
+                   if j != tr_idx and _normal_satir(lines[j]) == hedef)
+    if tr_kopya == 0:
+        return False
+    kaynak = _normal_satir(en_line)
+    en_hi = min(len(en_lines), tr_idx + search_radius + 1)
+    en_kopya = sum(1 for j in range(lo, en_hi)
+                   if _normal_satir(en_lines[j]) == kaynak) - 1
+    return tr_kopya > max(0, en_kopya)
+
+
+def _devam_kapsami_ile(govde):
+    """run_pipeline'ın sarmalayıcısı (B3, 2026-11-11, K8).
+
+    Çeviri belleğinin devam kapsamı (core.memory.devam_kapsami_ata) koşu
+    boyunca atanır ve HER çıkışta (dönüş, istisna) temizlenir: süreç
+    düzeyindeki durum toplu kipte bir sonraki kitaba, testlerde bir sonraki
+    teste sızmasın. Koşu bitince (çıkış 0 ya da 3) durum kaydı "bitti" olur.
+    ``functools.wraps``: ``inspect.getsource(run_pipeline)`` gövdeyi verir.
+    """
+    imza = inspect.signature(govde)
+
+    @functools.wraps(govde)
+    def sarmal(*args, **kwargs):
+        from core.memory import devam_kapsami_temizle
+
+        bag = imza.bind(*args, **kwargs)
+        bag.apply_defaults()
+        devam_kapsami_temizle()
+        try:
+            code = govde(*args, **kwargs)
+        finally:
+            devam_kapsami_temizle()
+        output_dir = bag.arguments["output_dir"]
+        durum = kosu_durumu_oku(output_dir)
+        if (code in KOSU_BITTI_KODLARI and durum
+                and durum.get("phase") != KOSU_FAZ_BITTI
+                and not bag.arguments.get("sozluk_hazirla")):
+            _kosu_durumu_yaz(output_dir, phase=KOSU_FAZ_BITTI, exit_code=code)
+        return code
+
+    return sarmal
+
+
+@_devam_kapsami_ile
 def run_pipeline(output_dir: str, book_name: str,
                  skip_translate: bool, skip_compile: bool,
                  skip_qc: bool = False,
@@ -2244,8 +2774,17 @@ def run_pipeline(output_dir: str, book_name: str,
                  force_mt: bool = False,
                  mt_engine: str = mt_registry.DEFAULT_ENGINE,
                  source_lang_check: bool = True,
-                 source_lang: str | None = None) -> int:
-    """Run post-extraction pipeline. Returns 0 on success, 1/2/3/4/5 on failure.
+                 source_lang: str | None = None,
+                 bastan: bool = False,
+                 sozluk_hazirla: bool = False) -> int:
+    """Run post-extraction pipeline. Returns 0 on success, 1/2/3/4/5/6 on failure.
+
+    B3 (2026-11-11): *bastan* (CLI ``--bastan``): çeviri belleği OKUNMAZ, her
+    segment modele gider (yeni çeviriler belleğe yazılır), FINAL checkpoint
+    kullanılmaz. *sozluk_hazirla* (CLI ``--sozluk-hazirla``): yalnız kitap
+    sözlüğü hazırlanır, çeviri yapılmaz. 6 = --resume başka modelin işini
+    sürdüremez (``EXIT_RESUME_ENGINE_MISMATCH``). Devam kapsamı ve durum
+    kaydı: :func:`_devam_kapsami_ile`.
 
     Çıkış kodları modül docstring'inde; 4 = ``EXIT_SOURCE_UNSUPPORTED``
     (yerel model kaynak dil kapısı: dil desteklenmiyor), 5 =
@@ -2549,11 +3088,37 @@ def run_pipeline(output_dir: str, book_name: str,
     _resume_from_phase5_5 = False   # skip translation, go to sanitize+QC
     _resume_from_phase5 = False     # skip md->latex, go to translation
 
+    # B3 (Ek 1, tak-çıkar): --resume yalnız AYNI modelle sürer. Bitmiş
+    # çeviri başka modelinse kalite döngüsünün yeniden çevirileri (5.7/5.8)
+    # bu modelle yapılır ve iki modelin çevirisi karışırdı; yarım koşu başka
+    # modelinse onun checkpoint'i bu modelin çıktısı sayılırdı. İki durumda
+    # da hiçbir dosyaya dokunmadan durulur.
+    if resume and not skip_translate and not manual_translation and not force_mt:
+        _onceki_motor = devam_motor_uyusmazligi(out, mt_engine)
+        if _onceki_motor:
+            logger.error(devam_motor_iletisi(_onceki_motor, mt_engine))
+            return EXIT_RESUME_ENGINE_MISMATCH
+
     if resume:
         tr_body_path_check = source_dir / "translated_body.tex"
         body_path_check = source_dir / "body.tex"
 
-        if (tr_body_path_check.exists()
+        # Yarım iş eski bitmiş çevirinin önüne geçer: çeviri fazında kesilen
+        # koşuda ya da gövde değiştiyse klasördeki translated_body.tex bu
+        # işin çevirisi değildir; Phase 5'e gidilir (biten parçalar
+        # bellekten gelir). Elle çeviri (işaret dosyası, --import-tex) ve
+        # çevirisiz koşu muaf: çevirmenin metni modele gitmez, ezilmez.
+        _tr_body_usable = True
+        if not manual_translation and not skip_translate:
+            _tr_body_usable, _tr_body_reason = _devam_bitmis_ceviri(out)
+            if not _tr_body_usable and _tr_body_reason:
+                logger.warning(
+                    "RESUME: translated_body.tex kullanılmıyor (%s); çeviri "
+                    "(Phase 5) sürdürülüyor, biten parçalar bellekten gelir.",
+                    _tr_body_reason,
+                )
+
+        if (_tr_body_usable and tr_body_path_check.exists()
                 and tr_body_path_check.stat().st_size > RESUMABLE_MIN_BYTES):
             # F3: son koşu kalite kapısında reddedildiyse (translated_body.
             # FAILED.tex daha YENİ) resume eski/başka bir koşunun gövdesiyle
@@ -2613,7 +3178,7 @@ def run_pipeline(output_dir: str, book_name: str,
                         _rel.get("matched"),
                     )
             body_path = source_dir / "body.tex"
-            body_path.write_text(latex_body, encoding="utf-8")
+            _atomik_yaz(body_path, latex_body)   # B3: --resume yarım gövde almaz
             logger.info("body.tex: %d chars", len(latex_body))
     else:
         logger.info("=" * 60)
@@ -2634,7 +3199,7 @@ def run_pipeline(output_dir: str, book_name: str,
                             _rel.get("matched"), _rel.get("demoted"))
 
         body_path = source_dir / "body.tex"
-        body_path.write_text(latex_body, encoding="utf-8")
+        _atomik_yaz(body_path, latex_body)   # B3: --resume yarım gövde almaz
         logger.info("body.tex: %d chars", len(latex_body))
 
     # -- Determine cover PDF path (only for PDF input, not EPUB) --------------
@@ -2708,6 +3273,10 @@ def run_pipeline(output_dir: str, book_name: str,
                     latex_body, logger, check=source_lang_check,
                     forced=source_lang, stop=False)
                 config.source_lang = _source_code
+            # B3 (K8): kalite döngüsünün yeniden çevirileri de aynı gövdenin
+            # devam kapsamında (kesilirse bir sonraki --resume yararlanır).
+            from core.memory import devam_kapsami_ata
+            devam_kapsami_ata(govde_kimligi(latex_body))
             # extra_glossary_terms verilmiyor (F11): auto-terms'in tüketicisi
             # GLS-D5'te kaldırıldı, parametre ölü.
             translator = LatexTranslator(
@@ -2778,6 +3347,23 @@ def run_pipeline(output_dir: str, book_name: str,
         logger.info("=" * 60)
         t_trans = time.time()
 
+        # B3 (2026-11-11, K8): devam kapsamı (aynı gövdenin yer tutuculu
+        # segmentleri kesintiden sonra bellekten gelir) ve "baştan çevir"de
+        # bellek okuması kapalı. Durum kaydı arayüzün "kaldığı yerden devam"
+        # kararının kaynağıdır (yalnız sözlük kurulurken yazılmaz).
+        from core.memory import devam_kapsami_ata
+        _govde_sha1 = govde_kimligi(latex_body)
+        devam_kapsami_ata(_govde_sha1, okuma=not bastan)
+        if bastan:
+            logger.info("BAŞTAN ÇEVİRİ: çeviri belleği okunmuyor, bütün "
+                        "parçalar modele gidiyor (yeni çeviriler belleğe "
+                        "yazılır).")
+        if not sozluk_hazirla:
+            _kosu_durumu_yaz(out, engine=mt_engine, body_sha1=_govde_sha1,
+                             source_lang=config.source_lang,
+                             phase=KOSU_FAZ_CEVIRI,
+                             started=datetime.now().isoformat(timespec="seconds"))
+
         # extra_glossary_terms verilmiyor (F11): bkz. Phase 4.5 notu.
         translator = LatexTranslator(
             pipeline_config=config,
@@ -2788,6 +3374,9 @@ def run_pipeline(output_dir: str, book_name: str,
             project_name=book_name,
             **_translator_memory_kwargs,
         )
+
+        if sozluk_hazirla:
+            return _yalniz_sozluk(translator, latex_body, out, logger)
 
         # G2c (KARAR 25): kitap sözlüğü. İstem desteği (3a) açıksa sözlük
         # çeviriden ÖNCE gerekir: klasördeki glossary_shared.tsv yüklenir ya da
@@ -2802,6 +3391,20 @@ def run_pipeline(output_dir: str, book_name: str,
             _kitap_sozlugu = _kitap_sozlugunu_yukle(out, config.source_lang,
                                                     translator, logger)
 
+        # FINAL checkpoint motor kimliği taşımaz (yalnız kaynak gövdenin
+        # kimliğini doğrular). Son kabul edilen çeviri başka modelinse
+        # checkpoint de onundur: bu modelin yarım işi sürerken onu döndürmek
+        # öteki modelin çevirisini bu modelin çıktısı diye yazardı. O durumda
+        # checkpoint'ten sürdürülmez; biten parçalar yine bu modelin
+        # belleğinden gelir.
+        _ckpt_resume = resume and not force_mt and not bastan
+        _ckpt_motoru = ceviri_motoru(out) if _ckpt_resume else None
+        if _ckpt_motoru and _ckpt_motoru != mt_engine:
+            logger.info(
+                "RESUME: önceki çeviri %s modeliyle; onun FINAL checkpoint'i "
+                "kullanılmıyor (bu koşunun modeli %s).", _ckpt_motoru, mt_engine)
+            _ckpt_resume = False
+
         MAX_TRANSLATE_RETRIES = 3
         last_exc = None
         for attempt in range(1, MAX_TRANSLATE_RETRIES + 1):
@@ -2809,8 +3412,9 @@ def run_pipeline(output_dir: str, book_name: str,
                 translated_body = translator.translate(
                     latex_body,
                     checkpoint_dir=str(checkpoint_dir),
-                    # F3-08: --force-mt checkpoint'ten sürdürmez.
-                    resume=resume and not force_mt,
+                    # F3-08: --force-mt checkpoint'ten sürdürmez; B3:
+                    # --bastan da; başka modelin checkpoint'i de (yukarıda).
+                    resume=_ckpt_resume,
                 )
 
                 stats = translator.stats
@@ -2820,6 +3424,17 @@ def run_pipeline(output_dir: str, book_name: str,
                             stats.segments_total, stats.segments_translated,
                             stats.segments_skipped, stats.segments_failed)
                 _write_truncation_report(output_dir, stats, logger)
+                # B1 önerisi (2026-11-11): çevrilemeyip özgün dilde kalan
+                # parçaların kaydı kitap klasörüne (QC ve arayüz okur;
+                # kalan yoksa "toplam": 0). Yazılamazsa koşu düşmez.
+                try:
+                    from latex_pipeline.yerel_kurtarma import (
+                        ozgun_kalan_raporu_yaz,
+                    )
+                    ozgun_kalan_raporu_yaz(output_dir, stats)
+                except Exception as _kexc:
+                    logger.warning("Özgün dilde kalan parça kaydı "
+                                   "yazılamadı: %s", _kexc)
 
                 # -- F3 kalite kapısı ------------------------------------
                 # translator.py aynı koşulda FINAL checkpoint'i YAZMIYOR;
@@ -2860,17 +3475,38 @@ def run_pipeline(output_dir: str, book_name: str,
                     if tr_body_path.exists():
                         logger.warning(
                             "Önceki koşudan kalan translated_body.tex duruyor "
-                            "— --resume ONU kullanır; bu koşunun çıktısı "
-                            "DEĞİLDİR."
+                            "— bu koşunun çıktısı DEĞİLDİR; --resume onu "
+                            "kullanmaz, çeviriyi sürdürür."
                         )
+                    # Çevirmenin kendi kapısı aynı gövdeyi FINAL checkpoint
+                    # olarak yazmış olabilir (sayaçları yanılınca); --resume
+                    # onu "bitmiş çeviri" diye döndürür ve sayaçsız gelen
+                    # gövdeyi bu kapı yargılayamazdı. Bu koşunun yazdığı
+                    # checkpoint kenara alınır (silinmez).
+                    _final_ckpt = checkpoint_dir / FINAL_CHECKPOINT_NAME
+                    try:
+                        if (_final_ckpt.exists()
+                                and _final_ckpt.stat().st_mtime >= t_trans):
+                            _final_ckpt.replace(checkpoint_dir / (
+                                FINAL_CHECKPOINT_NAME + REJECTED_CHECKPOINT_SUFFIX))
+                            logger.warning(
+                                "Reddedilen gövdenin FINAL checkpoint'i "
+                                "kenara alındı (%s%s); --resume onu "
+                                "kullanmaz.", FINAL_CHECKPOINT_NAME,
+                                REJECTED_CHECKPOINT_SUFFIX)
+                    except OSError as _cexc:
+                        logger.warning("FINAL checkpoint kenara alınamadı: %s",
+                                       _cexc)
                     if _backend_problem:
                         logger.critical("MODEL KULLANILAMADI: %s", _backend_problem)
                         return EXIT_MODEL_UNAVAILABLE
                     return 1
 
-                tr_body_path.write_text(translated_body, encoding="utf-8")
+                _atomik_yaz(tr_body_path, translated_body)
                 # F3: künye kaydı (hangi yerel model, kaynak dil, gün).
-                _write_mt_notice_info(source_dir, mt_engine, config.source_lang, logger)
+                _write_mt_notice_info(source_dir, mt_engine, config.source_lang, logger,
+                                      govde_sha1=_govde_sha1)
+                _kosu_durumu_yaz(out, phase=KOSU_FAZ_KALITE)
                 # Başarılı koşu: önceki koşunun teşhis dosyası artık yanıltıcı.
                 _stale_failed = source_dir / "translated_body.FAILED.tex"
                 if _stale_failed.exists():
@@ -2993,8 +3629,11 @@ def run_pipeline(output_dir: str, book_name: str,
             logger.info("=" * 60)
             try:
                 # Sanitize: remove publisher artifacts, normalize captions, fix prompt leaks
+                # source_body: yerel model kipinde yalnız kaynakta GEÇMEYEN
+                # Çince/Japonca/Korece dizi uydurma sayılıp silinir.
                 sanitizer = LatexSanitizer(manual_translation=manual_translation,
-                                           user_defined_envs=_user_env_names)
+                                           user_defined_envs=_user_env_names,
+                                           source_body=latex_body)
                 translated_body, san_report = sanitizer.sanitize(translated_body)
                 logger.info("Sanitizer: %d fixes (artifacts=%d, captions=%d, "
                              "headers=%d, prompts=%d, hrefs=%d)",
@@ -3006,6 +3645,15 @@ def run_pipeline(output_dir: str, book_name: str,
                              san_report.hrefs_fixed)
 
                 # QC Engine + AutoFixer loop
+                # Cümleye katılan kısa parantez açıklamasının içerik kanıtı
+                # için model sondası (yalnız yerel model yolu; TeX yolunda
+                # kurulmaz). Her kitapta yeniden kurulur: önceki kitabın
+                # çevirmeni ve önbelleği taşınmaz.
+                from latex_pipeline import kayip_onarim as _kayip_onarim_mod
+                from latex_pipeline import qc_engine as _qc_engine_mod
+                _qc_engine_mod.parantez_sondasi_kur(
+                    None if manual_translation
+                    else _kayip_onarim_mod.parantez_sondasi(translator))
                 glossary_dir_path = Path(__file__).resolve().parent / "glossary"
                 # QC-N2: pass book_type so QCEngine can apply genre-aware
                 # checks (e.g. _NON_ACADEMIC_TYPES gating). Previously the
@@ -3016,6 +3664,8 @@ def run_pipeline(output_dir: str, book_name: str,
                     user_defined_envs=_user_env_names,
                     kitap_sozlugu=_qc_kitap_sozlugu,
                     tutarlilik_denetimi=not manual_translation,
+                    # B2: kayıpsızlık kapısının tavanı eşiğe göre kurulur.
+                    min_score=config.min_qc_score,
                 )
                 initial_qc = _qc_analyze(qc_engine, translated_body, latex_body,
                                          manual_translation, cache=_qc_cache)
@@ -3058,7 +3708,7 @@ def run_pipeline(output_dir: str, book_name: str,
 
                 # Save sanitized+fixed body
                 tr_body_path = source_dir / "translated_body.tex"
-                tr_body_path.write_text(translated_body, encoding="utf-8")
+                _atomik_yaz(tr_body_path, translated_body)
                 logger.info("Saved sanitized+fixed translated_body.tex: %d chars",
                              len(translated_body))
 
@@ -3145,7 +3795,7 @@ def run_pipeline(output_dir: str, book_name: str,
 
                     # Save retranslated body
                     tr_body_path = source_dir / "translated_body.tex"
-                    tr_body_path.write_text(translated_body, encoding="utf-8")
+                    _atomik_yaz(tr_body_path, translated_body)
 
                     # Re-run QC after second pass
                     if qc_engine is not None:
@@ -3204,7 +3854,7 @@ def run_pipeline(output_dir: str, book_name: str,
                         "after retranslation.", _env_fix_count,
                     )
                     tr_body_path = source_dir / "translated_body.tex"
-                    tr_body_path.write_text(translated_body, encoding="utf-8")
+                    _atomik_yaz(tr_body_path, translated_body)
             except Exception as exc:
                 logger.error("Phase 5.71 failed: %s", exc, exc_info=True)
                 logger.info("Continuing with current translated_body.tex")
@@ -3243,6 +3893,35 @@ def run_pipeline(output_dir: str, book_name: str,
             except Exception as exc:
                 logger.warning("Post-edit glossary pass failed: %s", exc)
 
+        # -- Phase 5.78: Kayıp onarımı ----------------------------------------
+        # Kayıpsızlık denetiminin bulduğu kayıp (modelin atladığı açıklama,
+        # formül, cümle) o paragraf yeniden çevirtilerek giderilir; yeni çeviri
+        # ancak kayıp denetimini geçerse kabul edilir. Elle çeviride koşmaz
+        # (çevirmenin metni modele gönderilmez).
+        if (translated_body is not None and not skip_qc and translator is not None
+                and qc_engine is not None and not manual_translation):
+            try:
+                from latex_pipeline import kayip_onarim
+                _kayip_raporu = kayip_onarim.onar(
+                    translated_body, latex_body, translator=translator,
+                    source_lang=config.source_lang,
+                    analiz=lambda govde: _qc_analyze(
+                        qc_engine, govde, latex_body, manual_translation,
+                        cache=_qc_cache))
+                if _kayip_raporu.degisti:
+                    translated_body = _kayip_raporu.govde
+                    _atomik_yaz(source_dir / "translated_body.tex", translated_body)
+                kayip_onarim.gunluge_yaz(_kayip_raporu, logger)
+                from latex_pipeline import qc_engine as _qc_engine_mod
+                _sonda_sayac = _qc_engine_mod.parantez_sondasi_sayaclari()
+                if _sonda_sayac["cagri"]:
+                    logger.info("  Parantez sondası: %d model çağrısı, %d açıklamanın "
+                                "içeriği çeviride bulundu", _sonda_sayac["cagri"],
+                                _sonda_sayac["kanit"])
+            except Exception as exc:
+                logger.error("Phase 5.78 (kayıp onarımı) failed: %s", exc, exc_info=True)
+                logger.info("Continuing with current translated_body.tex")
+
         # -- Phase 5.8: Targeted Segment Retry --------------------------------
         # QC score < 99 olan segmentleri HY-MT ile yeniden cevirir -> Yol B icin.
         # Manual modda (Yol A) QC score zaten dusuk (bilincli Ingilizce terimler
@@ -3278,51 +3957,24 @@ def run_pipeline(output_dir: str, book_name: str,
                             _clean_prompt_leaks, is_untranslated_line,
                         )
 
-                        # -- Helper: find EN counterpart for a TR line -----
-                        _STRUCT_RE = re.compile(
-                            r"\\(?:section|subsection|subsubsection|paragraph"
-                            r"|chapter|begin|end|label|caption|item)\b"
-                            r"|\\(?:textbf|textit|emph)\{[^}]{0,60}\}"
-                        )
-
-                        def _find_en_counterpart(tr_line: str, tr_idx: int,
-                                                 en_lines: list[str],
-                                                 search_radius: int = 15) -> str:
-                            """Return the best-matching EN line for a given TR line."""
-                            if not en_lines:
-                                return ""
-                            tr_structs = set(_STRUCT_RE.findall(tr_line))
-                            lo = max(0, tr_idx - search_radius)
-                            hi = min(len(en_lines), tr_idx + search_radius + 1)
-
-                            best_idx = -1
-                            best_overlap = 0
-                            for ei in range(lo, hi):
-                                en_structs = set(_STRUCT_RE.findall(en_lines[ei]))
-                                overlap = len(tr_structs & en_structs)
-                                if overlap > best_overlap:
-                                    best_overlap = overlap
-                                    best_idx = ei
-                                elif overlap == best_overlap and overlap > 0:
-                                    if abs(ei - tr_idx) < abs(best_idx - tr_idx):
-                                        best_idx = ei
-
-                            if best_idx >= 0 and best_overlap > 0:
-                                return en_lines[best_idx]
-                            # RT-05: NO structural anchor -> do not guess.
-                            # TR/EN line counts drift after sanitize/autofix, so
-                            # a positional pick (en_lines[tr_idx]) silently
-                            # returns the WRONG English line and its translation
-                            # gets written over an unrelated TR line. Skip
-                            # instead of corrupting content.
-                            return ""
-                        # -- end helper ------------------------------------
+                        # Kaynak karşılığı yalnız KESİNSE (yapı + içerik
+                        # çapası; _segment_retry_kaynak_satiri) yeniden
+                        # çevrilir; sonuç komşu çeviri satırının kopyasıysa
+                        # yazılmaz (yanlış kaynak satırı: madde kaybolur,
+                        # komşusu iki kez çıkar).
 
                         for issue in retry_issues[:10]:  # max 10 retries
                             li = issue.line_num - 1  # 0-based (TR index)
                             if 0 <= li < len(lines):
                                 old_line = lines[li]
-                                en_line = _find_en_counterpart(old_line, li, en_lines)
+                                en_line = _segment_retry_kaynak_satiri(
+                                    old_line, li, en_lines)
+                                if not en_line:
+                                    logger.info(
+                                        "  Retry L%d [%s]: kaynak karşılığı kesin "
+                                        "değil, satıra dokunulmadı",
+                                        issue.line_num, issue.check_name,
+                                    )
                                 if en_line and hasattr(translator, '_safe_translate'):
                                     stashed_en, env_stash = _stash_env_names(en_line)
                                     new_tr = translator._safe_translate(stashed_en)
@@ -3336,6 +3988,15 @@ def run_pipeline(output_dir: str, book_name: str,
                                         if (new_tr and new_tr.strip()
                                                 and not is_untranslated_line(
                                                     new_tr, config.source_lang)):
+                                            if _segment_retry_komsu_kopyasi(
+                                                    new_tr, li, lines, en_line,
+                                                    en_lines):
+                                                logger.warning(
+                                                    "  Retry L%d [%s]: sonuç komşu "
+                                                    "satırın kopyası, yazılmadı",
+                                                    issue.line_num, issue.check_name,
+                                                )
+                                                continue
                                             lines[li] = new_tr
                                             retried += 1
                                             logger.info(
@@ -3346,7 +4007,7 @@ def run_pipeline(output_dir: str, book_name: str,
                         if retried > 0:
                             translated_body = "\n".join(lines)
                             tr_body_path = source_dir / "translated_body.tex"
-                            tr_body_path.write_text(translated_body, encoding="utf-8")
+                            _atomik_yaz(tr_body_path, translated_body)
                             post_retry_qc = _qc_analyze(qc_engine, translated_body, latex_body,
                                                         manual_translation, cache=_qc_cache)
                             logger.info(
@@ -3571,6 +4232,25 @@ def run_pipeline(output_dir: str, book_name: str,
     if translated_body is not None and not skip_qc and qc_engine is not None:
         final_qc_check = _qc_analyze(qc_engine, translated_body, latex_body,
                                      manual_translation, cache=_qc_cache)
+        # B2 (2026-11-11): rapor, çıkış kararının verildiği SON gövdeyle
+        # yazılır (Phase 5.7 sonrası fazlar gövdeyi değiştirmiş olabilir) ve
+        # kayıpsızlık kapısı günlükte adıyla görünür.
+        try:
+            import contextlib as _ctxlib
+            import io as _io
+            _buf = _io.StringIO()
+            with _ctxlib.redirect_stdout(_buf):
+                final_qc_check.print_summary()
+            (out / QC_REPORT_NAME).write_text(_buf.getvalue(), encoding="utf-8")
+        except OSError as _qc_exc:
+            logger.warning("qc_report.txt yazılamadı: %s", _qc_exc)
+        _loss_failed = bool(getattr(final_qc_check, "loss_gate_failed", False))
+        if _loss_failed:
+            logger.warning(
+                "Exit code 3: kayıpsızlık kapısı geçmedi. %s Ayrıntı: %s",
+                final_qc_check.loss_summary(), out / QC_REPORT_NAME,
+            )
+            return 3
         if final_qc_check.score < config.min_qc_score:
             logger.warning(
                 "Exit code 3: Final QC score %.0f < threshold %.0f.",
@@ -3625,9 +4305,32 @@ def parse_args() -> argparse.Namespace:
                              "philosophy (felsefe ve kişisel gelişim), "
                              "novel (roman); varsayılan: otomatik tespit")
     parser.add_argument("--resume", action="store_true",
-                        help="Çökme sonrası kaldığı yerden devam et "
-                             "(checkpoint ya da faz düzeyinde resume; "
-                             "klasördeki çıkarım da yeniden kullanılır)")
+                        help="Kesilen (iptal edilen, çöken) koşuyu kaldığı "
+                             "yerden sürdür. Çeviri bitmişse (translated_body"
+                             ".tex) yeniden çevrilmez, kalite denetimi ve "
+                             "derlemeden devam edilir; bitmemişse bitmiş "
+                             "parçalar çeviri belleğinden gelir, modele yalnız "
+                             "kalan parçalar gider. Çıkarım ve kitap sözlüğü "
+                             "yeniden kullanılır. Yalnız AYNI modelle: "
+                             "klasördeki çeviri başka modelle yapılmışsa hiçbir "
+                             "dosyaya dokunmadan durur (çıkış kodu 6). Not: "
+                             "--resume olmadan da bitmiş parçalar bellekten "
+                             "gelir; fark, bitmiş çevirinin yeniden çevrilmesi "
+                             "ve kalite döngüsünün baştan koşmasıdır.")
+    parser.add_argument("--bastan", action="store_true",
+                        help="Kitabı baştan çevir: çeviri belleği OKUNMAZ, "
+                             "bütün parçalar modele gider (yeni çeviriler "
+                             "belleğe yazılır). Çıkarım ve kitap sözlüğü "
+                             "yeniden kullanılır. --resume ile birlikte "
+                             "verilemez.")
+    parser.add_argument("--sozluk-hazirla", dest="sozluk_hazirla",
+                        action="store_true",
+                        help="Yalnız kitap sözlüğünü (glossary_shared.tsv) "
+                             "hazırla ve dur: model yalnız terimler için "
+                             "çalışır, çeviri yapılmaz. Sözlüğü düzenleyip "
+                             "sonra çeviriyi başlatın; düzenlenen sözlük "
+                             "üzerine yazılmadan kullanılır. Klasörde sözlük "
+                             "varsa yeniden kurulmaz.")
     parser.add_argument("--export-tex", action="store_true",
                         help="Manuel çeviri akışı: çıkarım+dönüşüm çalışır, "
                              "MT atlanır, body.tex EXPORT.tex olarak yazılır. "
@@ -3755,6 +4458,16 @@ def run_batch(file_list: list, args) -> dict:
 
         t0 = time.time()
         try:
+            # Klasörde aynı adla başka bir kitabın çevirisi (bkz. main):
+            # kitap başarısız sayılır, hiçbir dosyasına dokunulmaz.
+            if baska_kitabin_cevirisi(output_dir, file_path):
+                print(baska_kitap_iletisi(
+                    output_dir, book_name, file_path,
+                    bool(getattr(args, "output_dir", None))))
+                results["failed"].append(
+                    (file_path, BATCH_NAME_CONFLICT, time.time() - t0))
+                continue
+
             # F3-12 (2026-09-29): toplu kip de tek kitapla aynı çıkarım
             # kuralını izler: aynı kaynaktan yapılmış kullanılabilir çıkarım
             # (ya da --resume) yeniden kullanılır, --skip-extract uygulanır,
@@ -3791,11 +4504,7 @@ def run_batch(file_list: list, args) -> dict:
                     continue
 
             # Extraction
-            dest = Path(output_dir) / (
-                "source_book.pdf" if input_format == "pdf"
-                else "source_book.epub")
-            if not dest.exists():
-                shutil.copy2(file_path, dest)
+            _kaynak_kopyasini_yaz(file_path, output_dir, input_format)
             if reused:
                 _print_extraction_reused(reuse_note)
             elif skip_extract:
@@ -3823,6 +4532,8 @@ def run_batch(file_list: list, args) -> dict:
                                   mt_registry.DEFAULT_ENGINE),
                 source_lang_check=not getattr(args, "dil_kontrolu_yok", False),
                 source_lang=getattr(args, "kaynak_dil", None),
+                bastan=bool(getattr(args, "bastan", False)),
+                sozluk_hazirla=bool(getattr(args, "sozluk_hazirla", False)),
             )
 
             elapsed = time.time() - t0
@@ -3847,7 +4558,11 @@ def run_batch(file_list: list, args) -> dict:
 
         except KeyboardInterrupt:
             print("\n\nToplu kip iptal edildi (Ctrl+C).")
-            results["failed"].append((file_path, "interrupted", time.time() - t0))
+            results["failed"].append(
+                (file_path, BATCH_INTERRUPTED, time.time() - t0))
+            # İşlenmeyen kitaplar özette görünsün (model kopmasıyla aynı).
+            results["skipped"].extend(
+                str(Path(fp).resolve()) for fp in file_list[i:])
             break
         except Exception as exc:
             elapsed = time.time() - t0
@@ -3886,8 +4601,13 @@ def _batch_exit_code(results: dict) -> int:
     F5-11 (2026-09-29): atlanan kitap varsa (dosya yok, biçim tanınmadı) da
     1 — eskiden hiçbir kitap işlenmese bile ("Başarılı: 0, Atlanan: 3")
     çıkış 0'dı, otomasyon başarı görüyordu.
+
+    Kullanıcı kesmesi (Ctrl+C, ``BATCH_INTERRUPTED``) tek kitap kipiyle
+    aynı 130'dur; öncelik 130 > 5 > 1.
     """
     failed = results.get("failed") or []
+    if any(err == BATCH_INTERRUPTED for _fp, err, *_ in failed):
+        return EXIT_USER_INTERRUPT
     if failed:
         if any(err == f"exit={EXIT_MODEL_UNAVAILABLE}" for _fp, err, *_ in failed):
             return EXIT_MODEL_UNAVAILABLE
@@ -3913,6 +4633,23 @@ def main() -> None:
               "--import-tex tek kitap içindir (toplu kip çeviri dosyasını "
               "yerleştirmez).")
         sys.exit(1)
+    # B3 (2026-11-11): devam / baştan / yalnız sözlük birbirini dışlar ve
+    # yalnız yerel model çevirisinde anlamlıdır.
+    _b3_secenekler = [ad for ad, acik in (
+        ("--resume", args.resume), ("--bastan", getattr(args, "bastan", False)),
+        ("--sozluk-hazirla", getattr(args, "sozluk_hazirla", False))) if acik]
+    if len(_b3_secenekler) > 1:
+        print(f"HATA: {' ve '.join(_b3_secenekler)} aynı anda kullanılamaz.")
+        sys.exit(1)
+    if (getattr(args, "bastan", False) or getattr(args, "sozluk_hazirla", False)) and (
+            args.export_tex or args.import_tex or args.skip_translate
+            or args.extract_only):
+        print(f"HATA: {_b3_secenekler[0]} yalnız yerel model çevirisinde "
+              "kullanılır (--export-tex, --import-tex, --skip-translate ve "
+              "--extract-only ile olmaz).")
+        sys.exit(1)
+    if getattr(args, "sozluk_hazirla", False):
+        args.skip_compile = True    # çeviri yok; derleme de yok
     if args.export_tex:
         args.skip_translate = True
         args.skip_compile = True
@@ -4024,6 +4761,14 @@ def main() -> None:
     # Create output dir and copy source file
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
+    # Klasörde aynı adla BAŞKA bir kitabın çevirisi varsa hiçbir dosyaya
+    # dokunmadan dur (1_cikar.py ve arayüzün ad çakışmasıyla aynı karar);
+    # çeviri yoksa kaynak kopyası aşağıda bu kitapla yenilenir.
+    if baska_kitabin_cevirisi(output_dir, input_path):
+        print(baska_kitap_iletisi(output_dir, book_name, args.input,
+                                  bool(args.output_dir)))
+        sys.exit(1)
+
     # --import-tex: extraction zaten yapilmissa atla
     if args.import_tex and (Path(output_dir) / EXTRACTION_NAME).exists():
         if not args.skip_extract:
@@ -4087,9 +4832,7 @@ def main() -> None:
         sys.exit(1)
 
     if input_format == "pdf":
-        dest_pdf = Path(output_dir) / "source_book.pdf"
-        if not dest_pdf.exists():
-            shutil.copy2(input_path, dest_pdf)
+        _kaynak_kopyasini_yaz(input_path, output_dir, input_format)
 
         total_pages = detect_pages(input_path)
         print(f"\n{'='*60}")
@@ -4100,9 +4843,7 @@ def main() -> None:
         print(f"{'='*60}\n")
 
     elif input_format == "epub":
-        dest_epub = Path(output_dir) / "source_book.epub"
-        if not dest_epub.exists():
-            shutil.copy2(input_path, dest_epub)
+        _kaynak_kopyasini_yaz(input_path, output_dir, input_format)
 
         print(f"\n{'='*60}")
         print(f"  Kitap:  {book_name}")
@@ -4133,7 +4874,7 @@ def main() -> None:
         _src_dir = Path(output_dir) / "source"
         _src_dir.mkdir(parents=True, exist_ok=True)
         _target = _src_dir / "translated_body.tex"
-        shutil.copy2(args.import_tex, _target)
+        _atomik_kopyala(args.import_tex, _target)
         print(f"\n--import-tex: {args.import_tex}")
         print(f"             -> {_target} ({_target.stat().st_size} byte)")
         print(f"             resume=True ile sanitize+QC+derleme akışı başlayacak.\n")
@@ -4152,10 +4893,12 @@ def main() -> None:
             mt_engine=getattr(args, "mt_engine", mt_registry.DEFAULT_ENGINE),
             source_lang_check=not getattr(args, "dil_kontrolu_yok", False),
             source_lang=getattr(args, "kaynak_dil", None),
+            bastan=bool(getattr(args, "bastan", False)),
+            sozluk_hazirla=bool(getattr(args, "sozluk_hazirla", False)),
         )
     except KeyboardInterrupt:
         print("\nKullanıcı tarafından iptal edildi (Ctrl+C).")
-        exit_code = 130
+        exit_code = EXIT_USER_INTERRUPT
     except Exception as exc:
         print(f"\nBeklenmeyen hata: {exc}")
         import traceback

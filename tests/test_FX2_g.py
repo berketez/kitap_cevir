@@ -639,8 +639,9 @@ def test_matematikte_ondalik_virgul_pdfteki_gibi_olur(tmp_path):
     md = ("A clay wall with  $s=0.24\\,\\mathrm{m}$  and  $\\lambda=0.8\\,\\mathrm{W/(m\\,K)}$  "
           "keeps the cellar cool.\n\n" + "\n\n".join(DOLGU) + "\n")
     yeni, rapor = pmo.matematik_tablo_onar_raporlu(md, pdf)
-    assert "$s=0,24\\,\\mathrm{m}$" in yeni, rapor.atlanan
-    assert "$\\lambda=0,8\\,\\mathrm{W/(m\\,K)}$" in yeni
+    # C5/B-19 (2026-11-11): matematikte geri getirilen virgül "{,}" yazılır.
+    assert "$s=0{,}24\\,\\mathrm{m}$" in yeni, rapor.atlanan
+    assert "$\\lambda=0{,}8\\,\\mathrm{W/(m\\,K)}$" in yeni
     assert rapor.sayim().get("ondalik_virgul") == 2
 
 

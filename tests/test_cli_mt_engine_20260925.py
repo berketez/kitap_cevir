@@ -51,6 +51,13 @@ _SENTENCE = "The small robot counts green apples on the kitchen table every morn
 # Ortak yardımcılar
 # ===========================================================================
 
+def _convert_head() -> str:
+    """İpucundaki dönüştürme komutunun başı: çalışan Python'un yanında
+    ``mlx_lm.convert`` varsa onun tam yolu (paketli kurulumda komut PATH'te
+    değildir), yoksa komutun adı."""
+    return discovery._convert_command_path("mlx_lm.convert --x")[:-len(" --x")]
+
+
 def _make_pdf(path: Path) -> Path:
     doc = fitz.open()
     page = doc.new_page()
@@ -199,7 +206,7 @@ class TestErkenKontrol:
                      "yeni", "--dil-kontrolu-yok") == tb.EXIT_MODEL_UNAVAILABLE
         err = capsys.readouterr().err.splitlines()
         assert err[0].startswith("HATA: MLX model klasörü bulunamadı")
-        assert err[1].startswith("İpucu: mlx_lm.convert --hf-path org/yeni")
+        assert err[1].startswith(f"İpucu: {_convert_head()} --hf-path org/yeni")
 
     def test_model_hazirsa_cikarim_baslar(self, tmp_path, monkeypatch, flow, mt_isolation,
                                           fake_ollama):
@@ -440,7 +447,7 @@ class TestRunPipeline:
         assert translator_env.instances == []
         err = capsys.readouterr().err
         assert "HATA: Çeviri modeli kurulu değil" in err
-        assert "İpucu: mlx_lm.convert" in err
+        assert f"İpucu: {_convert_head()} " in err
         assert "Çeviri modeli kurulu değil" in _log(book_dir)
 
     def test_on_kontrol_model_bayragi(self, mt_isolation, monkeypatch):
@@ -448,7 +455,7 @@ class TestRunPipeline:
         model_lines = [f for f in failures if "Çeviri modeli kurulu değil" in f]
         assert failures.model_unavailable is True and len(model_lines) == 1
         assert model_lines[0] == failures.model_message
-        assert "İpucu: mlx_lm.convert" in model_lines[0]
+        assert f"İpucu: {_convert_head()} " in model_lines[0]
         assert failures.engine_check.ok is False
         checked = tb._preflight_check(False, True, None, mt_engine=registry.DEFAULT_ENGINE,
                                       engine_checked=True)

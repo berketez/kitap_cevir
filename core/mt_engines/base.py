@@ -20,6 +20,7 @@ Ayrıntı: docs/YENI_MODEL_EKLEME.md
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -84,6 +85,22 @@ class EngineSpec:
     raw: bool = False             # format "hymt" + ollama/openai: ham tamamlama ucu
                                   # (/api/generate raw, /completions) — deneysel,
                                   # yalnız mt_engines.json kaydıyla açılır (TASARIM B.8)
+    # --- HY-MT biçim ailesi profili (2026-10-17, A1 Hy-MT2 geçişi; hymt.py) ---
+    # Varsayılanlar bugünkü davranışı AYNEN tarif eder (HY-MT 1.5 biçimi,
+    # boru hattının talimatı, açgözlü çözümleme); yeni alanlar yalnız açıkça
+    # verildiğinde etkilidir.
+    prompt_profile: str = ""      # yalnız format "hymt": "" / "hymt1.5" = HY-MT 1.5 sistem
+                                  # ayraçlı istem (hymt-7b, değişmez); "hymt2" = Hy-MT2 tek
+                                  # kullanıcı mesajı (talimat + boş satır + metin)
+    prompt_mode: str = ""         # yalnız "hymt2" profili: "" / "pipeline" = boru hattının
+                                  # talimatı; "card" = kartın varsayılan istemi; "delimiters" =
+                                  # yer tutuculu segmentte kartın "Delimiters" istemi
+                                  # (ikisi de varsayılan KAPALI; seçimi gerçek model ölçümü)
+    sampling: str = ""            # "" / "greedy" = bugünkü çözümleme (temperature 0, argmax);
+                                  # "card" = card_sampling (yalnız açıkça seçilince)
+    card_sampling: Dict[str, Any] = field(default_factory=dict)
+        # model kartının önerdiği örnekleme (belge + seçenek; sampling "card"
+        # olmadıkça KULLANILMAZ). Anahtarlar hymt.CARD_SAMPLING_KEYS.
 
 
 class MTEngine:
@@ -124,10 +141,16 @@ class MTEngine:
         return None
 
     def convert_hint(self, models_dir: Path) -> str:
-        """Model diskte yoksa kullanıcıya gösterilecek dönüştürme komutu."""
+        """Model diskte yoksa kullanıcıya gösterilecek dönüştürme komutu.
+
+        Yollar kabuk için tırnaklanır: paketli kurulumda model klasörü boşluk
+        içerir ("Application Support"); tırnaksız komut kopyalanınca bölünür.
+        Boşluksuz yol aynen kalır.
+        """
         target = models_dir / (self.spec.local_dir or (self.spec.name + "-mlx"))
         src = self.spec.model_id or "<huggingface-model-id>"
-        return f"mlx_lm.convert --hf-path {src} --mlx-path {target}"
+        return (f"mlx_lm.convert --hf-path {shlex.quote(str(src))} "
+                f"--mlx-path {shlex.quote(str(target))}")
 
     # ------------------------------------------------------------------ #
     # Prompt / çıktı biçimi
@@ -167,6 +190,17 @@ class MTEngine:
             if tok in result:
                 result = result.replace(tok, self._defuse_token(tok))
         return result
+
+    def card_instruction(self, target_lang: str, *, is_heading: bool = False,
+                         placeholders: bool = False) -> Optional[str]:
+        """Model kartının istem cümlesi (talimatın YERİNE) ya da None.
+
+        None: boru hattının talimatı (``BookTranslator._build_translation_instruction``)
+        aynen kullanılır — bütün motorların bugünkü davranışı. Yalnız
+        ``prompt_mode`` açıkça "card"/"delimiters" seçilmiş Hy-MT2 profili
+        doldurur (HYMTFormatEngine).
+        """
+        return None
 
     def build_mlx_prompt(self, tokenizer, instruction: str, text: str) -> str:
         """MLX generate için ham prompt dizgisi kur. Alt sınıf doldurur."""

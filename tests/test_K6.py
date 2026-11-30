@@ -10,8 +10,8 @@ packaging/TASARIM.md §F ve günün arayüz kalemleri:
   her zaman "Kaynak kodu" (AGPL m.13) ve "Hakkında" (Tencent HY lisansı m.3(e));
 - (4) "Çevir"in olumlu ön kontrolünün uyarısı (``check.warning``) koşu boyunca
   görünür (eskiden hiç gösterilmiyordu);
-- (5) "Yerel model ile çevir" kartında Beta etiketi ve notu (KARARLAR 23; ad
-  değişmez);
+- (5) "Yerel model ile çevir" kartında dürüst not (ad değişmez); kartın adının
+  yanındaki deneme etiketi 16 Kasım 2026'da kalktı;
 - (6) model seçicide düşünme sınıfı etiketleri, düşünerek çeviri notu ve
   önerilen model (KARARLAR 29: HY-MT 1.5 7B, bulunduğunda varsayılan seçim);
 - (7) paketli kipte yerleşik model eksikken "Bileşenler" ipucu (mlx_lm.convert
@@ -547,36 +547,46 @@ class TestOnKontrolUyarisi:
 
 
 # ---------------------------------------------------------------------------
-# (5) Beta
+# (5) Kartın dürüst notu; deneme etiketi yok (16 Kasım 2026)
 # ---------------------------------------------------------------------------
 
-class TestBeta:
+def _model_card_title(at: AppTest) -> str:
+    titles = [v for v in _values(at.main.markdown) if 'class="path-title"' in v]
+    model = [v for v in titles if branding.MODEL_TITLE in v]
+    assert len(model) == 1, titles
+    return model[0]
+
+
+class TestModelNotu:
     def test_kart_adi_degismedi(self):
         assert branding.MODEL_TITLE == "Yerel model ile çevir"
-        assert branding.MODEL_BETA_LABEL == "Beta"
+        assert not hasattr(branding, "MODEL_BETA_LABEL")
+        assert not hasattr(branding, "MODEL_BETA_NOTE")
 
-    def test_etiket_ve_not_kartta(self, env):
+    def test_not_kartta_etiket_yok(self, env):
         _with_book(env)
         at = _run_app()
-        body = _main_html(at)
-        assert branding.MODEL_TITLE in body
-        assert f'<span class="path-badge" lang="tr">{branding.MODEL_BETA_LABEL}</span>' in body
-        assert branding.MODEL_BETA_NOTE in _values(at.caption)
+        assert _model_card_title(at) == (
+            f'<div class="path-title">{branding.MODEL_TITLE}</div>'
+            f'<div class="path-desc">{branding.MODEL_DESCRIPTION}</div>')
+        assert branding.MODEL_NOTE in _values(at.caption)
+        assert "beta" not in _main_html(at).casefold()
+        assert not any("beta" in v.casefold() for v in _values(at.caption))
 
-    def test_tex_kartinda_beta_yok(self, env):
+    def test_iki_kartta_da_etiket_yok(self, env):
         _with_book(env)
         at = _run_app()
         titles = [v for v in _values(at.main.markdown) if 'class="path-title"' in v]
-        tex = [v for v in titles if branding.TEX_TITLE in v]
-        assert tex and "path-badge" not in tex[0]
+        assert len(titles) == 2
+        assert not any("<span" in v for v in titles)
 
-    def test_donanim_kapisi_kapaliyken_de_beta(self, env, monkeypatch):
+    def test_donanim_kapisi_kapaliyken_de_not(self, env, monkeypatch):
         closed = SimpleNamespace(allowed=False, reason="Kapalı (test).", warning="")
         monkeypatch.setattr(runner, "hardware_gate", lambda: closed)
         _with_book(env)
         at = _run_app()
-        assert f">{branding.MODEL_BETA_LABEL}</span>" in _main_html(at)
-        assert branding.MODEL_BETA_NOTE in _values(at.caption)
+        assert "<span" not in _model_card_title(at)
+        assert branding.MODEL_NOTE in _values(at.caption)
 
 
 # ---------------------------------------------------------------------------

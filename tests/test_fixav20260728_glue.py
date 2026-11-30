@@ -186,7 +186,9 @@ class TestH3JsonContract:
                                 "error", "qc_score", "qc_report",
                                 "qc_top", "epub_note",
                                 # R5 (2026-09-25): derleme raporu alanları
-                                "tex_hatalari", "eksik_glif", "epub_kapsam"}
+                                "tex_hatalari", "eksik_glif", "epub_kapsam",
+                                # B2 (2026-11-11): kayıpsızlık kapısı
+                                "qc_kayip", "qc_artik"}
         # Derleme hiç koşmadı: sayılar 0, EPUB kapsamı yok.
         assert payload["tex_hatalari"] == 0 and payload["eksik_glif"] == 0
         assert payload["epub_kapsam"] is None

@@ -154,7 +154,14 @@ class TestA1LabelRuleQcParity:
             "\\section{Ses Yüksekliği}\n\n", "")
         _, rep = _sanitize_and_qc(engine, tr, _EN_DIFF_LEVEL, manual=True)
         loss = _issues(rep, "information_loss")
-        assert len(loss) == 1 and "section count EN=2, TR=1" in loss[0].message
+        counted = [i for i in loss if "section count EN=2, TR=1" in i.message]
+        assert len(counted) == 1
+        # B2 (2026-11-11): aynı kayıp kayıpsızlık kapısında konumuyla da
+        # durur (kaynak satırı ve başlık metni) ve kapıyı düşürür.
+        located = [i for i in loss if i.loss_kind == "başlık"]
+        assert len(located) == 1 and len(loss) == 2
+        assert "Loudness" in located[0].source_excerpt
+        assert rep.loss_gate_failed and rep.score < 90
 
     def test_gercek_referans_kaybi_hala_yakalanir(self, engine):
         en = _EN_DIFF_LEVEL + "\nSee Chapter 5 for the details of resonance.\n"

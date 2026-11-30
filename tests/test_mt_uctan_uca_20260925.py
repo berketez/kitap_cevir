@@ -447,9 +447,9 @@ class TestCrossLaneContract:
             command = runner.translate_command(Path("kitap.pdf"), engine=m.engine_id)
             monkeypatch.setattr(sys, "argv", ["translate_book.py", *command[2:]])
             assert translate_book.parse_args().mt_engine == m.engine_id
-            # bellek havuzu (KARARLAR 8): yalnız varsayılan motor eski anahtarı kullanır
+            # bellek havuzu (KARARLAR 8 + A1): yalnız HY-MT 1.5 eski anahtarı kullanır
             key = memory_project_key("kitap", m.engine_id)
-            assert (key == "kitap") == (m.engine_id == registry.DEFAULT_ENGINE)
+            assert (key == "kitap") == (m.engine_id == registry.MEMORY_LEGACY_ENGINE)
 
         # kullanılabilir sunucu modelleri yüklenir ve üretir (model yükleme = sahte)
         from core.mt_engines.contracts import GenerationRequest

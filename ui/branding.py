@@ -65,7 +65,7 @@ COMPONENTS_SCREEN = "Bileşenler"
 # Paketli kipte varsayılan model kurulu değilken gösterilen yönlendirme
 # (F5; ui/runner._builtin_missing_reason). Geliştirici kipinde onun yerine
 # kurulum rehberi (docs/KURULUM_VE_KULLANIM.md) anılır.
-MODEL_INSTALL_HINT_PACKAGED = f"{quoted(COMPONENTS_SCREEN)} ekranından HY-MT'yi indir."
+MODEL_INSTALL_HINT_PACKAGED = f"{quoted(COMPONENTS_SCREEN)} ekranından Hy-MT2'yi indir."
 
 # Kenar çubuğunun alt bölümü (TASARIM §F, F4; 2026-10-05).
 # "Kaynak kodu" bağlantısı: AGPL-3.0 m.13 (PyMuPDF ve EbookLib AGPL; iç
@@ -130,7 +130,7 @@ def model_scan_help(models_dir: str | Path) -> str:
     return MODEL_SCAN_HELP.format(folder=shown.rstrip("/") + "/")
 
 
-# Önerilen yerel model (KARARLAR 29: HY-MT 1.5 7B). Seçicide registry'nin
+# Önerilen yerel model (KARARLAR 29; A1 17 Ekim 2026'dan beri Hy-MT2 7B). Seçicide registry'nin
 # varsayılan motorunun seçeneğine eklenir; bulunduğunda varsayılan seçim odur.
 MODEL_RECOMMENDED_LABEL = "önerilen"
 # Seçenek etiketindeki kaynak adı (runner.model_option_label). Anahtarlar
@@ -193,17 +193,79 @@ THINKING_NO_ANSWER_MESSAGE = (
     "seç — önerilen: {recommended}.")
 
 
-# "Yerel model ile çevir" beta olarak yayımlanır (Berke, 5 Ekim 2026). Ad
-# (MODEL_TITLE) DEĞİŞMEZ; etiket ve kısa açıklama ayrı gösterilir (K6).
-MODEL_BETA_LABEL = "Beta"
-MODEL_BETA_NOTE = ("Bu yol beta aşamasında: çeviri modelin gücüne bağlıdır ve "
-                   "gözden geçirilmemiş bir taslaktır.")
+# "Yerel model ile çevir" kartının altındaki dürüst not. Kartın adının yanındaki
+# deneme etiketi 16 Kasım 2026'da kalktı (Berke); not kalır: kalite seçilen
+# modele bağlıdır, çıktı insan gözünden geçmemiş makine çevirisidir ve en iyi
+# sonuç TeX yolundadır. Ad (MODEL_TITLE) DEĞİŞMEZ.
+MODEL_NOTE = ("Çeviri kalitesi seçilen modele bağlıdır. Çıktı, bir insanın gözden "
+              "geçirmediği makine çevirisidir; en iyi sonuç için "
+              f"{quoted(TEX_TITLE)} yolu önerilir.")
 # translate_book.py çıkış kodu 5 (EXIT_MODEL_UNAVAILABLE): seçili model
 # koşu başında ya da koşu sırasında kullanılamadı.
 MODEL_UNAVAILABLE_MESSAGE = (
     "Seçili model kullanılamadı; nedeni aşağıda. Güncel liste için "
     f"{quoted(MODEL_SCAN_BUTTON)} düğmesini kullan."
 )
+
+# B3 (2026-11-11): kesilen işi sürdürme ve baştan çevirme. Kesilmiş ya da
+# iptal edilmiş iş varsa (translate_book'un koşu durum kaydı) "Çevir"in
+# yerine iki seçenek görünür; hangisinin mümkün olduğu gerçek dosya
+# durumundan gelir (ui/runner.resume_state). Kaldığı yerden devam yalnız
+# AYNI modelle olur (Ek 1, tak-çıkar: iki modelin çevirisi karışmasın).
+TRANSLATE_BUTTON = "Çevir"
+RESUME_BUTTON = "Kaldığı yerden devam"
+RESTART_BUTTON = "Baştan çevir"
+RESUME_HELP = ("Kesilen çeviriyi sürdürür: bitmiş parçalar çeviri belleğinden gelir, "
+               "modele yalnız kalan parçalar gider; çeviri bitmişse kalite denetimi ve "
+               "dizgiden devam edilir. Kitap sözlüğü korunur.")
+RESTART_HELP = ("Çeviri belleğini kullanmadan kitabı baştan çevirir; bütün parçalar "
+                "modele gider. Kitap sözlüğü korunur.")
+# {detail}: yarım işin modelinin ekrandaki adı ve kaydın son anı
+# ("qwen3:8b, 11 Kasım 2026 09:05"; an okunamazsa yalnız model).
+INTERRUPTED_TRANSLATION_NOTE = "Bu kitabın çevirisi yarıda kalmış ({detail})."
+INTERRUPTED_QUALITY_NOTE = ("Bu kitabın çevirisi bitmiş; kalite denetimi ve dizgi "
+                            "yarıda kalmış ({detail}).")
+RESUME_OTHER_MODEL_NOTE = (
+    "Yarım kalan iş {previous} ile yapılıyordu, seçili model {selected}. İki modelin "
+    "çevirisi karışmasın diye kaldığı yerden yalnız aynı modelle devam edilir: "
+    f"modeli değiştir ya da {quoted(RESTART_BUTTON)} ile seçili modelle baştan çevir.")
+# translate_book çıkış kodu 6 (EXIT_RESUME_ENGINE_MISMATCH).
+RESUME_ENGINE_MISMATCH_MESSAGE = (
+    "Kaldığı yerden devam edilmedi: klasördeki çeviri başka bir modelle yapılmış. "
+    "Hiçbir dosyaya dokunulmadı; aynı modeli seç ya da "
+    f"{quoted(RESTART_BUTTON)} düğmesini kullan.")
+
+# Kitap sözlüğü onayı (B3): "Sözlüğü hazırla" yalnız terimleri seçili modelle
+# çevirir (çeviri yapmaz); kullanıcı sözlüğü Terimler sekmesinde düzeltir,
+# sonra çeviriyi başlatır. Düzenlenen sözlük çeviride üzerine yazılmaz.
+GLOSSARY_BUTTON = "Sözlüğü hazırla"
+GLOSSARY_HELP = ("Kitabın terim sözlüğünü seçili modelle hazırlar; çeviri yapılmaz. "
+                 "Sözlüğü Terimler sekmesinde gözden geçirip düzelt, sonra çeviriyi "
+                 "başlat: düzenlediğin sözlük çeviride üzerine yazılmadan kullanılır.")
+GLOSSARY_JOB_LABEL = "Kitap sözlüğü hazırlanıyor"
+GLOSSARY_READY_NOTE = ("Kitap sözlüğü hazır: {count} terim. {tab} sekmesinde "
+                       "düzenleyebilirsin; çeviri sözlüğü üzerine yazmadan kullanır.")
+GLOSSARY_DONE_MESSAGE = ("Kitap sözlüğü hazır ({count} terim). {tab} sekmesinde gözden "
+                         "geçir, sonra çeviriyi başlat.")
+GLOSSARY_EMPTY_MESSAGE = ("Kitapta sözlüğe girecek terim bulunamadı; çeviriyi "
+                          "başlatabilirsin.")
+GLOSSARY_FAILED_MESSAGE = "Kitap sözlüğü hazırlanamadı"
+GLOSSARY_OTHER_SOURCE_WARNING = (
+    "Bu sözlük başka bir kaynak dosya için hazırlanmış. Elle düzenlendiği için "
+    "çeviride kullanılır; bu kitaba ait değilse sil ve sözlüğü yeniden hazırla.")
+# Terimler sekmesinde düzenleme (karşılığı değiştir, satır sil, satır ekle).
+TERMS_COLUMN_SOURCE = "Kaynak terim"
+TERMS_COLUMN_TARGET = "Türkçe"
+TERMS_COLUMN_NOTE = "Not"
+TERMS_SAVE_BUTTON = "Sözlüğü kaydet"
+TERMS_SAVED_MESSAGE = "Sözlük kaydedildi ({count} terim)."
+TERMS_EDIT_HINT = ("Karşılığı değiştir, satırı sil ya da yeni satır ekle; sonra kaydet. "
+                   "Kaydedilen sözlük çeviride üzerine yazılmadan kullanılır. Çeviri "
+                   "başladıktan sonra değiştirirsen bitmiş parçalar eski karşılığı korur; "
+                   f"yeni karşılığın bütün kitaba girmesi için {quoted(RESTART_BUTTON)} "
+                   "düğmesini kullan.")
+TERMS_EDIT_LOCKED = "Bu kitapta iş sürerken sözlük düzenlenemez."
+TERMS_FILTERED_NOTE = "Arama sonucu yalnız gösterilir; düzenlemek için aramayı temizle."
 # Donanım kapısı (2026-09-28, KARARLAR 17): bu Mac referans 4 bit 7B modeli
 # çalıştıramıyorsa "Yerel model ile çevir" kartı kapalıdır. Nedenin metni
 # (gerçek ölçümle "en az X GB ... bu Mac'te Y GB") core/hardware.py'dedir;
@@ -218,7 +280,7 @@ MODEL_HW_TEX_HINT = f"Model gerektirmeyen {quoted(TEX_TITLE)} yolu bu Mac'te ça
 # tarih. "PDF'den TeX çıkar" çıktısına KONMAZ. Künye çeviri gövdesinin parçası
 # değildir (translate_book belge şablonuna ekler; kayıpsızlık / QC / EPUB
 # hizalaması onu görmez). Model adı keşfin motor etiketidir
-# (discovery.engine_label: "HY-MT1.5 7B (MLX)", "openai/gpt-oss-20b (LM Studio)").
+# (discovery.engine_label: "Hy-MT2 7B (MLX)", "openai/gpt-oss-20b (LM Studio)").
 MT_NOTICE_TITLE = "Makine çevirisi · gözden geçirilmemiş taslak"
 MT_NOTICE_TEXT = (
     "Bu metin, bu bilgisayardaki bir yerel çeviri modelinin "
@@ -232,6 +294,13 @@ MT_NOTICE_MODEL_UNKNOWN = "kaydedilmemiş"
 MT_NOTICE_LANGUAGE_UNKNOWN = "belirlenemedi"
 # EPUB üst verisi (dc:contributor): çeviriyi yapan model.
 MT_NOTICE_CONTRIBUTOR = "{model} (yerel model, makine çevirisi)"
+# Yerel model koşusunun sonuç ekranı: model bazı parçaları çeviremedi, parça
+# özgün dilde kaldı. Sayı yalnız translate_book'un BU koşuda yazdığı kayıttan
+# (latex_pipeline.yerel_kurtarma.OZGUN_KALAN_RAPORU_ADI); kayıt yoksa ya da
+# eskiyse uyarı gösterilmez. "Kısmi" parçada yalnız bazı cümleler kaldı.
+KEPT_SOURCE_MESSAGE = "{count} parça çevrilemedi ve özgün dilde kaldı. Liste:"
+KEPT_SOURCE_PARTIAL_MESSAGE = ("{count} parça çevrilemedi ve özgün dilde kaldı "
+                               "({partial} tanesinde yalnız bazı cümleler). Liste:")
 TR_MONTHS = ("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
              "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık")
 
@@ -305,7 +374,8 @@ QC_CHECK_LABELS = {
     "href_preservation": "Bağlantıların korunması",
     "html_artifact": "HTML kalıntısı",
     "index_preservation": "Dizin kayıtlarının korunması",
-    "information_loss": "Bilgi kaybı",
+    # B2 (2026-11-11): kayıpsızlık kapısının konumlu kayıpları da bu adla gelir
+    "information_loss": "İçerik kaybı",
     "inline_math_loss": "Satır içi matematik kaybı",
     "latex_encoded_turkish": "LaTeX kodlu Türkçe harf",
     "markdown_link_remnant": "Markdown bağlantı kalıntısı",
@@ -315,7 +385,8 @@ QC_CHECK_LABELS = {
     "ner_placeholder_residue": "Özel ad yer tutucusu kalıntısı",
     "number_hallucination": "Atıf numarası tutarsızlığı",
     "placeholder_orphans": "Temizlenmemiş yer tutucu",
-    "prompt_leakage": "Model isteminin metne sızması",
+    # B2 (Ek 1): istem yankısı + ön söz, düşünme metni, kod çiti, ret, açıklama notu
+    "prompt_leakage": "Model çıktısı artığı (istem, ön söz, düşünme)",
     "section_number_consistency": "Bölüm numarası tutarlılığı",
     "sentence_length_alignment": "Uzunluk ve paragraf uyumu",
     "stash_placeholder_orphan": "Geri konmamış yer tutucu",

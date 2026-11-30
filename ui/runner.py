@@ -75,8 +75,12 @@ from ui import branding  # noqa: E402
 # kodla bildirir; arayüz ayrımı kilit dosyasının varlığından yapar
 # (manual_lock). Kod ve işaret dosyasının adı CLI'dan okunur.
 from translate_book import EXIT_MANUAL_LOCK, MANUAL_MARKER_NAME  # noqa: E402,F401
+# B3 (2026-11-11): --resume başka modelin işini sürdüremez (çıkış 6).
+from translate_book import EXIT_RESUME_ENGINE_MISMATCH  # noqa: E402,F401
 # V2 denetimi (F3-07): üretim sınırına dayanan parçaların listesi (tek kaynak ad).
 from translate_book import TRUNCATION_REPORT_NAME  # noqa: E402
+# Model çeviremeyip özgün dilde bıraktığı parçaların kaydı (tek kaynak ad).
+from latex_pipeline.yerel_kurtarma import OZGUN_KALAN_RAPORU_ADI  # noqa: E402
 # Kitap klasöründeki ayrıntılı günlüğün adı (CLI'ın "Ayrıntı için
 # pipeline.log'a bak" dediği dosya); arayüz hata iletisinde yolunu gösterir.
 from translate_book import PIPELINE_LOG_NAME  # noqa: E402,F401
@@ -164,6 +168,16 @@ NAME_FLAG = "--name"
 SOURCE_LANG_FLAG = "--kaynak-dil"
 # 1_cikar.py --json "error" kodu: çıktı klasöründe aynı adla BAŞKA kitap var.
 EXTRACT_ERROR_NAME_CONFLICT = "name_conflict"
+# B3 (2026-11-11): "Yerel model ile çevir"in kipleri ve translate_book
+# bayrakları. Kip yoksa komut eskisi gibidir ("Çevir").
+RESUME_FLAG = "--resume"
+RESTART_FLAG = "--bastan"
+GLOSSARY_ONLY_FLAG = "--sozluk-hazirla"
+MODE_RESUME = "devam"
+MODE_RESTART = "bastan"
+MODE_GLOSSARY = "sozluk"
+_MODE_FLAGS = {MODE_RESUME: RESUME_FLAG, MODE_RESTART: RESTART_FLAG,
+               MODE_GLOSSARY: GLOSSARY_ONLY_FLAG}
 
 
 def _flag_value(flag: str, value: str) -> list[str]:
@@ -199,7 +213,8 @@ def compile_command(translated_tex: Path) -> list[str]:
 
 def translate_command(book: Path, name: str | None = None,
                       engine: str | None = None,
-                      source_lang: str | None = None) -> list[str]:
+                      source_lang: str | None = None,
+                      mode: str | None = None) -> list[str]:
     """Yerel model: kitabı baştan sona çevir.
 
     *engine* (model seçicinin kimliği) varsayılan motordan farklıysa sona
@@ -208,6 +223,10 @@ def translate_command(book: Path, name: str | None = None,
     bayrak sanmasın). *source_lang* (kullanıcının elle seçtiği kaynak dil,
     KARARLAR 19) verilirse sona ``--kaynak-dil <kod>`` eklenir; verilmezse
     komut değişmez ve dili CLI'ın kendi dil kapısı ölçer.
+
+    *mode* (B3): ``MODE_RESUME`` -> ``--resume`` (kaldığı yerden devam),
+    ``MODE_RESTART`` -> ``--bastan`` (baştan çevir), ``MODE_GLOSSARY`` ->
+    ``--sozluk-hazirla`` (yalnız kitap sözlüğü); None -> komut değişmez.
     """
     command = [sys.executable, str(PROJECT_ROOT / "translate_book.py"), str(book)]
     if name:
@@ -216,7 +235,93 @@ def translate_command(book: Path, name: str | None = None,
         command += _flag_value(MT_ENGINE_FLAG, engine)
     if source_lang:
         command += _flag_value(SOURCE_LANG_FLAG, source_lang)
+    if mode is not None:
+        if mode not in _MODE_FLAGS:
+            raise ValueError(f"Bilinmeyen çeviri kipi: {mode!r}")
+        command.append(_MODE_FLAGS[mode])
     return command
+
+
+@dataclass(frozen=True)
+class ResumeState:
+    """Kitabın yarım kalan yerel model işi (B3; gerçek dosya durumundan).
+
+    *interrupted*: koşu durum kaydı var ve iş bitmemiş (iptal, çökme, hata).
+    *phase*: ``translate_book.KOSU_FAZ_CEVIRI`` (sözlük + çeviri yarıda) ya
+    da ``KOSU_FAZ_KALITE`` (çeviri bitmiş; kalite denetimi / dizgi yarıda).
+    *engine*: yarım işin modeli. *same_engine*: seçili modelle aynı mı
+    (değilse kaldığı yerden devam edilmez: iki modelin çevirisi karışırdı).
+    *updated*: kaydın son güncellendiği an (ISO).
+    """
+
+    interrupted: bool
+    phase: str | None = None
+    engine: str | None = None
+    updated: str | None = None
+    same_engine: bool = True
+
+    @property
+    def can_resume(self) -> bool:
+        return self.interrupted and self.same_engine
+
+
+NO_RESUME = ResumeState(False)
+
+
+def resume_state(book: Path, name: str | None, engine: str) -> ResumeState:
+    """Kitabın klasöründeki yarım işin durumu (translate_book'un kaydı)."""
+    from translate_book import (KOSU_FAZ_BITTI, devam_motor_uyusmazligi,
+                                kosu_durumu_oku)
+
+    output_dir = tex_files(book, name).output_dir
+    state = kosu_durumu_oku(output_dir)
+    if not state or state.get("phase") in (None, KOSU_FAZ_BITTI):
+        return NO_RESUME
+    other = devam_motor_uyusmazligi(output_dir, engine)
+    previous = other or state.get("engine")
+    return ResumeState(True, str(state.get("phase")),
+                       previous if isinstance(previous, str) else None,
+                       state.get("updated") if isinstance(state.get("updated"), str) else None,
+                       other is None)
+
+
+def format_stamp(stamp: str | None) -> str:
+    """ISO anı ekranda: "11 Kasım 2026 09:05"; okunamazsa boş."""
+    try:
+        moment = datetime.fromisoformat(stamp or "")
+    except ValueError:
+        return ""
+    return f"{branding.format_date_tr(moment.date())} {moment:%H:%M}"
+
+
+# ---------------------------------------------------------------------------
+# Kitap sözlüğü (B3): Terimler sekmesinin okuma, durum ve kayıt yardımcıları
+# ---------------------------------------------------------------------------
+
+def glossary_path(book: Path, name: str | None = None) -> Path:
+    from latex_pipeline.kitap_sozlugu import SOZLUK_DOSYA_ADI
+
+    return tex_files(book, name).output_dir / SOZLUK_DOSYA_ADI
+
+
+def glossary_state(book: Path, name: str | None = None):
+    """Sözlüğün kimlik denetimi (``kitap_sozlugu.SozlukDurumu``): var mı,
+    elle düzenlenmiş mi, başka bir kaynak dosya için mi hazırlanmış."""
+    from latex_pipeline.kitap_sozlugu import (kitap_kaynak_kimligi,
+                                              sozluk_kimligini_denetle)
+
+    output_dir = tex_files(book, name).output_dir
+    return sozluk_kimligini_denetle(output_dir, kitap_kaynak_kimligi(output_dir))
+
+
+def save_glossary(book: Path, name: str | None, rows) -> list[str]:
+    """Terimler sekmesinde düzenlenen satırları doğrula ve atomik yaz;
+    hata iletileri (boşsa kaydedildi). Hata varsa dosyaya dokunulmaz."""
+    from latex_pipeline.kitap_sozlugu import sozlugu_kaydet
+
+    output_dir = tex_files(book, name).output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return sozlugu_kaydet(output_dir, rows)
 
 
 def book_slug(book: Path, name: str | None = None) -> str:
@@ -495,6 +600,11 @@ def _builtin_missing_reason() -> str:
     expected = registry.MODELS_DIR / (spec.local_dir or spec.name)
     if paketli_kip():
         hint = branding.MODEL_INSTALL_HINT_PACKAGED
+        # Tam model bu Mac'e sığmayacaksa küçük sürüm önerisi (komutsuz: kurulum
+        # Bileşenler ekranından ya da kılavuzdan yapılır).
+        advice = _discovery().missing_model_advice(DEFAULT_ENGINE, command=False)
+        if advice:
+            hint = f"{hint} {advice}"
     else:
         hint = f"Kurulum rehberi: {SETUP_GUIDE_RELPATH.as_posix()}."
     return f"{MSG_BUILTIN_MISSING.format(path=expected)} {hint}"
@@ -552,13 +662,14 @@ def engine_ready(engine_id: str,
         if local_model_dir() is not None:
             fit = model_memory(model)
             if fit is not None and fit.fits is False:
-                from core import hardware
-
-                return False, hardware.too_big_message(fit)
+                # Neden + varsa küçük sürüm önerisi (CLI ile aynı metin).
+                return False, _discovery().too_big_reason(engine_id, fit)
             return True, ""
-        if model is not None and model.reason:
-            return False, model.reason
-        return False, _builtin_missing_reason()
+        # Paketli kipte model "Bileşenler" ekranından kurulur: keşfin
+        # dönüştürme komutu yerine o yönlendirme (+ varsa küçük sürüm önerisi).
+        if paketli_kip() or model is None or not model.reason:
+            return False, _builtin_missing_reason()
+        return False, model.reason
     if model is None:
         return False, ENGINE_NOT_SCANNED_REASON
     if model.usable:
@@ -802,7 +913,9 @@ def model_outputs(book: Path, name: str | None, since: float | None) -> dict:
     Yalnız bu koşuda (``since``'ten sonra) yazılmış dosyalar okunur: önceki
     koşudan kalan rapor/EPUB sonuç sayılmaz. Alanlar: output_dir, epub,
     epub_note, epub_kapsam, qc_score, qc_report, qc_top, tex_hatalari,
-    eksik_glif, kesik_parca (üretim sınırına dayanan parça sayısı).
+    eksik_glif, kesik_parca (üretim sınırına dayanan parça sayısı),
+    ozgun_kalan / ozgun_kalan_kismi (çevrilemeyip özgün dilde kalan parça
+    sayısı ve bunların kaçında yalnız bazı cümlelerin kaldığı).
     """
     derle = _derle()
     moment = since or 0.0
@@ -820,7 +933,30 @@ def model_outputs(book: Path, name: str | None, since: float | None) -> dict:
         fields.update(epub=None, epub_kapsam=None,
                       epub_note=derle._read_epub_skip_note(output_dir, moment))
     fields["kesik_parca"] = truncated_count(output_dir, moment)
+    fields["ozgun_kalan"], fields["ozgun_kalan_kismi"] = kept_source_counts(output_dir, moment)
     return fields
+
+
+def kept_source_counts(output_dir: Path, since: float | None) -> tuple[int, int]:
+    """Bu koşuda çevrilemeyip özgün dilde kalan parça sayısı ve bunların kaç
+    tanesinde yalnız bazı cümlelerin kaldığı ("kismi").
+
+    translate_book'un ``OZGUN_KALAN_RAPORU_ADI`` kaydının "parcalar"
+    listesinden; dosya yoksa, bu koşudan eskiyse ya da okunamıyorsa (0, 0)
+    (sayı uydurulmaz).
+    """
+    path = Path(output_dir) / OZGUN_KALAN_RAPORU_ADI
+    if not _derle()._fresh_file(path, since or 0.0):
+        return 0, 0
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0, 0
+    items = data.get("parcalar") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return 0, 0
+    items = [item for item in items if isinstance(item, dict)]
+    return len(items), sum(1 for item in items if item.get("kismi") is True)
 
 
 def truncated_count(output_dir: Path, since: float | None) -> int:

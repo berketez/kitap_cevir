@@ -269,7 +269,10 @@ class TestC1bDuplicateAndSwap:
         lt = _make_lt(single_fn=single)
         out = lt._translate_line_preserving_placeholders(LINE)
         assert Counter(_PH_RE.findall(out)) == Counter(_PH_RE.findall(LINE))
-        assert lt.stats.placeholder_split_fallbacks == 1
+        # B1 (2026-11-11): peş peşe yinelenen yer tutucu teke indirilir
+        # (onarım); kurtarma sırasına gerek kalmaz.
+        assert lt.stats.placeholders_repaired == 1
+        assert lt.stats.placeholder_split_fallbacks == 0
 
     def test_swap_is_known_limit(self):
         """BİLİNEN SINIR — yer değiştirme bekçiden GEÇER (bilinçli karar).
@@ -518,11 +521,18 @@ class TestC1dFallbackContract:
         out = lt._translate_line_preserving_placeholders(LINE)
         assert seen[0] == budget                     # bütün satır: tam bütçe
         retry_timeouts = seen[1:]
-        assert len(retry_timeouts) == 1              # tekrar (stash/komut yok)
+        # B1 (2026-11-11): tekrar + cümle düzeyi denemeleri; hepsi kalan
+        # bütçeyi paylaşır, sayı deneme bütçesiyle sınırlıdır.
+        from latex_pipeline.yerel_kurtarma import KURTARMA_DENEME_BUTCESI
+        assert 1 <= len(retry_timeouts) <= KURTARMA_DENEME_BUTCESI
         assert all(0 < t <= budget - spent + 0.05 for t in retry_timeouts)
         assert lt.stats.placeholder_split_fallbacks == 1
-        assert out == LINE                           # hep yutuyor: özgün kalır
+        # B1 (2026-11-11): hep yutulan ilk cümle özgün kalır; yer tutucusuz
+        # ikinci cümle cümle düzeyi kurtarmayla çevrilir (kısmi, işaretli).
+        ilk = LINE.split(". ", 1)[0] + "."
+        assert out.startswith(ilk + " ") and out != LINE
         assert lt.stats.kept_source_segments == 1
+        assert lt.stats.kept_source_list[0]["kismi"] is True
 
     def test_sequential_timeout_does_not_double_budget(self):
         """(c) Bütün satır zaman aşımına düştüyse parçalar yeni bütçe almaz."""

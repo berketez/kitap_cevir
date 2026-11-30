@@ -52,6 +52,7 @@ Resmî kaynaklar (okunma tarihi 2026-10-05)
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from dataclasses import dataclass
@@ -60,6 +61,7 @@ from typing import Any, Callable, Iterable, Optional, Tuple
 
 from .chat import HARMONY_MARK
 from .contracts import (
+    BACKEND_LLAMACPP,
     BACKEND_MLX,
     FORMAT_HYMT,
     THINKING_ALWAYS,
@@ -87,6 +89,7 @@ __all__ = [
     "qwen3_soft_switch",
     "profile_of",
     "template_text",
+    "template_switch_effective",
 ]
 
 # LM Studio REST ``reasoning`` değeri (belgeli API değişmezi, ayar değil).
@@ -102,6 +105,9 @@ LMSTUDIO_REASONING_LOW = "low"
 # bloğu / harmony kanalı (backends._TEMPLATE_THINK_MARKERS ile aynı aile).
 _SWITCH_MARK = "enable_thinking"
 _THINK_MARKS = ("<think>", HARMONY_MARK)
+# Anahtarın etkisini sınarken şablona verilen sentetik kullanıcı iletisi
+# (yalnız iki işlemenin karşılaştırılması için; çıktı kullanılmaz).
+_PROBE_USER_TEXT = "x"
 
 
 @dataclass(frozen=True)
@@ -204,6 +210,53 @@ def template_text(template: Any) -> Optional[str]:
     return None
 
 
+def _render_template(text: str, **variables: Any) -> Optional[str]:
+    """Şablonu tek kullanıcı mesajıyla işle (llama-cpp-python ``Jinja2ChatFormatter``
+    ile aynı ortam: korumalı, ``trim_blocks``/``lstrip_blocks``, ``loopcontrols``,
+    ``tojson``); işlenemezse None. ``jinja2`` yalnız burada içe aktarılır."""
+    try:
+        import jinja2
+        import jinja2.ext
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+    except ImportError:
+        return None
+
+    def _raise(message: str) -> None:
+        raise jinja2.exceptions.TemplateError(message)
+
+    try:
+        env = ImmutableSandboxedEnvironment(loader=jinja2.BaseLoader(), trim_blocks=True,
+                                            lstrip_blocks=True,
+                                            extensions=[jinja2.ext.loopcontrols])
+        env.filters["tojson"] = lambda value, **_kw: json.dumps(value, ensure_ascii=False)
+        return env.from_string(text).render(
+            messages=[{"role": "user", "content": _PROBE_USER_TEXT}],
+            add_generation_prompt=True, bos_token="", eos_token="",
+            raise_exception=_raise, strftime_now=lambda fmt: "", **variables)
+    except Exception:   # şablon işlenemedi
+        return None
+
+
+def template_switch_effective(template: Any) -> bool:
+    """``enable_thinking=False`` şablonun ürettiği istemi DEĞİŞTİRİYOR mu (B4, 2026-11-11).
+
+    llama-cpp-python 0.3.x ``create_chat_completion`` şablona değişken
+    geçirmez; düşünmeyi kapatmak için arka uç şablonu kendisi işler
+    (``llamacpp_backend``: kütüphanenin ``Jinja2ChatFormatter``'ı,
+    ``enable_thinking=False``). Bu yol yalnız anahtar istemi gerçekten
+    değiştiriyorsa anlamlıdır: Qwen3 / Qwen3.5+ şablonları varsayılanda
+    düşünür (``<think>\n``), ``False`` ile boş düşünme bloğu koyar. Varsayılanı
+    zaten düşünmeyen şablonda (ör. Gemma 4: anahtar yalnız düşünmeyi AÇAR)
+    iki istem aynıdır: False.
+    """
+    text = template_text(template)
+    if text is None or _SWITCH_MARK not in text:
+        return False
+    default = _render_template(text)
+    switched = _render_template(text, **{_SWITCH_MARK: False})
+    return default is not None and switched is not None and default != switched
+
+
 def template_profile(template: Any, *, backend: str, soft_switch: bool) -> ThinkingProfile:
     """Sohbet şablonundan sınıf.
 
@@ -211,10 +264,13 @@ def template_profile(template: Any, *, backend: str, soft_switch: bool) -> Think
     - düşünme izi yok: "yok";
     - MLX + ``enable_thinking`` anahtarı: "kapatilabilir" (çevirmen
       ``chat_template_kwargs`` ile ``enable_thinking=False`` geçirir);
+    - llama.cpp + istemi değiştiren ``enable_thinking`` anahtarı
+      (``template_switch_effective``; B4, 2026-11-11): "kapatilabilir" — arka
+      uç şablonu kütüphanenin biçimleyicisiyle ``enable_thinking=False``
+      işleyip ham tamamlamaya verir (0.3.x ``create_chat_completion`` bu
+      değişkeni geçirmez);
     - Qwen3 karma model (``soft_switch``): "kapatilabilir" ("/no_think");
-    - diğer düşünen şablonlar: "kapatilamaz" (ör. llama-cpp-python sohbet
-      şablonuna ``enable_thinking`` geçiremez — 0.3.x
-      ``create_chat_completion``'da bu parametre yok).
+    - diğer düşünen şablonlar: "kapatilamaz".
     """
     text = template_text(template)
     if text is None:
@@ -225,6 +281,10 @@ def template_profile(template: Any, *, backend: str, soft_switch: bool) -> Think
     if backend == BACKEND_MLX and has_switch:
         return ThinkingProfile(THINKING_CAN_DISABLE, THINKING_OFF_TEMPLATE_SWITCH,
                                basis="şablonda enable_thinking anahtarı (apply_chat_template)")
+    if backend == BACKEND_LLAMACPP and has_switch and template_switch_effective(text):
+        return ThinkingProfile(THINKING_CAN_DISABLE, THINKING_OFF_TEMPLATE_SWITCH,
+                               basis="şablonda istemi değiştiren enable_thinking anahtarı "
+                                     "(arka uç şablonu enable_thinking=False ile işler)")
     if soft_switch:
         return ThinkingProfile(THINKING_CAN_DISABLE, THINKING_OFF_QWEN3_SOFT,
                                basis="Qwen3 karma model: '/no_think' yumuşak anahtarı")

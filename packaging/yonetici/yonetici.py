@@ -1513,7 +1513,9 @@ class Yonetici:
         elif hedef == "lisanslar":
             # Ana lisans metinleri uygulama arşivinin LICENSES/'inde (GPL, KAYNAK_KODU.txt,
             # Datalab, Python ve üçüncü taraf bildirimleri, 00_OKU.txt). Kökteki LICENSES/
-            # yalnız HY-MT kurulunca oluşur ve Tencent kopyasını taşır (K9 Y2).
+            # yalnız HY-MT 1.5 (eski sürümlerin "hymt" bileşeni) kurulduysa vardır ve
+            # Tencent kopyasını taşır (K9 Y2); Hy-MT2'nin Apache-2.0 metni model
+            # klasöründedir (A1).
             adaylar = (self.uygulama / durum.LISANSLAR_DIZINI, self.duzen.lisanslar)
             yer = str(next((a for a in adaylar if a.is_dir()), self.uygulama))
         elif hedef == "lisans_tam_metin":
@@ -1608,7 +1610,7 @@ class Yonetici:
         return ""
 
     def _veride_bilesenler(self) -> List[Dict[str, Any]]:
-        """``veri/`` altına kurulmuş sihirbaz bileşenleri (HY-MT ``veri/models``'e iner).
+        """``veri/`` altına kurulmuş sihirbaz bileşenleri (çeviri modeli ``veri/models``'e iner).
 
         Varsayılan kaldırma ``veri/``'yi korur; bu bileşenler de onunla kalır (K9 O1).
         Kurulum kaydındaki klasör ve dosyalardan (``yollar``, ``dosyalar``) yalnız
@@ -1671,7 +1673,8 @@ class Yonetici:
             "silinecek_metni": bicim_boyut_hassas(sum(o["bayt"] for o in ogeler)),
             "veri": {"var": veri.exists(), "yol_metni": _ev_kisalt(veri), "bayt": veri_bayt,
                      "metin": bicim_boyut_hassas(veri_bayt)},
-            # veri/ ile korunan sihirbaz bileşenleri (HY-MT); sayfa ayrı kutuyla sorar.
+            # veri/ ile korunan sihirbaz bileşenleri (çeviri modeli: Hy-MT2, eski
+            # kurulumlarda HY-MT 1.5); sayfa ayrı kutuyla sorar.
             "veride_bilesenler": self._veride_bilesenler() if self.kur is not None else [],
             "mactex": tex == TEX_TAM or TEX_TAM in kayitlar,
         }
@@ -1681,7 +1684,7 @@ class Yonetici:
 
         Kök altındaki her şey silinir; ``veri/`` (kitaplar, çeviri belleği, modeller)
         yalnız ``veri_de_sil`` ile. ``veri/`` korunurken içindeki sihirbaz bileşenleri
-        (HY-MT; planın ``veride_bilesenler``'i) ``bilesenleri_de_sil`` listesiyle ayrıca
+        (çeviri modeli; planın ``veride_bilesenler``'i) ``bilesenleri_de_sil`` listesiyle ayrıca
         silinebilir (K9 O1). Çalışan kod, Python ve kilit (``KALDIRMADA_SONA_KALANLAR``),
         günlükler ve paket klasörleri çıkışta silinir. MacTeX sistem geneline kurulu
         olduğu için kaldırılmaz.

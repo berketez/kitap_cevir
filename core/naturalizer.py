@@ -3,8 +3,16 @@ Turkce Dogallastirici (Turkish Naturalizer)
 AI olmadan kural tabanli Turkce dogallastirma
 """
 
+import logging
 import re
 from typing import List, Tuple
+
+logger = logging.getLogger(__name__)
+
+# Ardışık yineleme temizliği yalnız harflerden oluşan, en az bu kadar harfli
+# sözcüğe uygulanır. Rakam ve simge dizileri ("0 0 0 1 1 1", "* * *") içerik
+# ya da biçimdir, yineleme değildir.
+_YINELEME_SOZCUK_RE = re.compile(r"[^\W\d_]{2,}")
 
 
 class TurkishNaturalizer:
@@ -49,12 +57,10 @@ class TurkishNaturalizer:
 
     # Ingilizce kaynaklı yaygın hatalar
     COMMON_FIXES = [
-        # "bir şekilde" gereksiz kullanimi. \b sart: sol sinir olmadan
-        # "hiçbir şekilde" ifadesinin ici yakalanip kelimeler kaynasiyor,
-        # "Bunu hiçbir şekilde kabul etmez" -> "Bunu hiçkabul etmez"
-        # oluyordu (audit 2026-07-16 #27).
-        (r'\bbir şekilde\s+', ''),
-        (r'\bbir sekilde\s+', ''),
+        # "bir şekilde" silme kuralı KALDIRILDI: kaynağa bakmadan doğru
+        # çeviriden sözcük siliyordu ("herhangi bir şekilde etkilemez" ->
+        # "herhangi etkilemez"; "kapalı bir şekilde gösterilen alan", şekil =
+        # figür -> "kapalı gösterilen alan"). Kayıpsızlık üsluptan önce gelir.
         # 2026-09-24: "oldukça" -> "epey" kuralı KALDIRILDI. "epey" konuşma
         # dilidir; akademik metinde kipi bozuyordu (bir test koşusu: 4 vuruş,
         # "epey küçüktür", "epey önemlidir"; Yol A referansı "oldukça").
@@ -65,12 +71,10 @@ class TurkishNaturalizer:
     ]
 
     # Turkce'de dogal olmayan kaliplar
-    UNNATURAL_PATTERNS = [
-        # "Bu ... dir" -> "... dir" (gereksiz "Bu")
-        (r'^Bu\s+(.+?)\s+(dır|dir|tır|tir|dur|dür)\s*\.', r'\1 \2.'),
-        # "O ... dır" -> "... dır"
-        (r'^O\s+(.+?)\s+(dır|dir|tır|tir|dur|dür)\s*\.', r'\1 \2.'),
-    ]
+    # Cümle başındaki "Bu"/"O"yu silen iki kalıp KALDIRILDI: gösterme
+    # sözcüğü ya da özne kaynağa bakmadan siliniyordu ("O yalnızca bir
+    # varsayım dır." -> "yalnızca bir varsayım dır.").
+    UNNATURAL_PATTERNS: List[Tuple[str, str]] = []
 
     def __init__(self, aggressive: bool = False):
         """
@@ -78,6 +82,9 @@ class TurkishNaturalizer:
             aggressive: True ise daha fazla degisiklik yapar
         """
         self.aggressive = aggressive
+        # Ardışık yineleme temizliğinin bu nesne ömründe sildiği sözcük
+        # sayısı (her silme ayrıca günlüğe yazılır).
+        self.silinen_sozcuk = 0
 
     def naturalize(self, text: str) -> str:
         """
@@ -128,23 +135,36 @@ class TurkishNaturalizer:
         Turkce'de ikileme mesru bir yapidir ("yavas yavas", "ayri ayri"):
         ikili tekrara DOKUNULMAZ. Yalnizca MT stutter'i olan 3 ve uzeri
         ardisik tekrar tekile indirilir (audit 2026-07-16 #27).
+
+        Yalnız harflerden oluşan sözcüklere uygulanır (``_YINELEME_SOZCUK_RE``):
+        rakam ve simge dizileri içeriktir ("0 0 0 1 1 1" kod sözcüğü). Silinen
+        sözcükler ``silinen_sozcuk``'a eklenir ve günlüğe yazılır.
         """
         words = text.split()
         result = []
         run_word = None
         run_len = 0
+        silinen = []
 
         for word in words:
-            if run_word is not None and word.lower() == run_word.lower():
+            if (run_word is not None and word.lower() == run_word.lower()
+                    and _YINELEME_SOZCUK_RE.fullmatch(word)):
                 run_len += 1
                 # Ikileme (2 tekrar) korunur; 3+ tekrar MT stutter'idir
                 if run_len <= 2:
                     result.append(word)
+                else:
+                    silinen.append(word)
                 continue
             run_word = word
             run_len = 1
             result.append(word)
 
+        if silinen:
+            self.silinen_sozcuk += len(silinen)
+            logger.info(
+                "Doğallaştırıcı: ardışık yinelenen %d sözcük silindi (%s).",
+                len(silinen), ", ".join(sorted(set(silinen))[:5]))
         return ' '.join(result)
 
     def fix_word_order(self, text: str) -> str:

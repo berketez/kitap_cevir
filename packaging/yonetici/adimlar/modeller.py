@@ -7,10 +7,13 @@
   her model klasöründe bu koşulu sağlar: ``manifest.json`` öğe olarak indiyse
   listesindeki dosyaları denetler, inmediyse öğelerden yazar
   (``{"files": [...]}``, Surya'nın biçimi).
-- HY-MT (lisans K6): ``LICENSE-Tencent-HY.txt`` (indirilen ``License.txt``'nin
+- HY-MT 1.5 (lisans K6): ``LICENSE-Tencent-HY.txt`` (indirilen ``License.txt``'nin
   birebir kopyası), ``NOTICE`` (lisansın 3(d) cümlesi, birebir) ve
   ``KAYNAK.txt`` (depo, revizyon, indirme tarihi) modelin yanına; ayrıca
   ``<kök>/LICENSES/<lisans_klasoru>/``'na. Onay kaydı olmadan yazılmaz.
+  17 Ekim 2026 (A1): önerilen model Hy-MT2 (Apache-2.0) bu adımı kullanmaz —
+  lisans metni (LICENSE.txt) model dosyalarıyla klasörüne iner; ``lisans_yaz``
+  HY-MT 1.5 bileşenini taşıyan manifestler için kalır.
 """
 
 from __future__ import annotations
@@ -193,7 +196,7 @@ def lisans_yaz(b: Baglam, adim: Mapping[str, Any], kayit: Optional[dict]) -> Adi
 # Kaldırma yardımcısı
 # ---------------------------------------------------------------------------
 def ortak_klasor(ogeler: List[Mapping[str, Any]], alt_kok: str) -> Optional[str]:
-    """Öğelerin ``alt_kok`` altındaki ortak klasörü (ör. ``veri/models/hymt-7b-mlx``).
+    """Öğelerin ``alt_kok`` altındaki ortak klasörü (ör. ``veri/models/hymt2-7b``).
 
     Klasör ``alt_kok``'un kendisi olamaz (``veri/models``'ı silmek kullanıcının
     öteki modellerini de siler); en az bir düzey altı olmalı.

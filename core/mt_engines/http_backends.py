@@ -53,7 +53,9 @@ Ortak kurallar:
   ``MT_HTTP_SERVER_ERROR_MAX_ITEMS`` parçada devre açılır
   (``MSG_SERVER_FAILING``). Gövdesinde bellek hatası olan 5xx ve 404 (model
   yok) -> devre hemen açılır; bağlam aşımı, okuma zaman aşımı ve boş içerik
-  -> yalnız o öğenin hatası.
+  -> yalnız o öğenin hatası. Yanıtsız zaman aşımı ayrı sayaçla art arda
+  ``MT_HTTP_TIMEOUT_MAX_ITEMS`` istekte devreyi açar (``MSG_SERVER_TIMEOUTS``;
+  asılı ya da aşırı yavaş sunucu).
 - Bağlam (F4-03): üretim sınırı bağlamda kalan yere kısılır
   (``backends.context_budget``); kısılan sınıra dayanan çıktı öğe hatasıdır
   (kesik çeviri kabul edilmez).
@@ -107,6 +109,7 @@ from .contracts import (
     MSG_SERVER_FAILING,
     MSG_SERVER_LOST,
     MSG_SERVER_RETRY_FAILED,
+    MSG_SERVER_TIMEOUTS,
     MSG_THINK_BUDGET,
     MSG_TIMEOUT,
     SOURCE_LMSTUDIO,
@@ -171,6 +174,11 @@ _REASONING_EFFORT_OFF = "none"
 # düşünme alanı yok. Yanıt output[] öğe türleri ve akış olay türleri:
 # https://lmstudio.ai/docs/developer/rest/streaming-events
 _LMS_CHAT_PATH = "/api/v1/chat"
+# llama.cpp server özellik ucu (sunucu kökünden; tools/server/README.md "GET /props"):
+# default_generation_settings.n_ctx = yuva başına bağlam (B4, 2026-11-11).
+_LLAMA_SERVER_PROPS_PATH = "/props"
+# llama.cpp server'ın /v1/models öğelerindeki sahip adı (sunucuyu tanıma; B4)
+_LLAMA_SERVER_OWNER = "llamacpp"
 _LMS_OUTPUT_MESSAGE = "message"
 _LMS_OUTPUT_REASONING = "reasoning"
 _LMS_EVENT_REASONING = "reasoning.delta"
@@ -253,6 +261,25 @@ def _requested_tokens(body: Dict[str, Any]) -> int:
 
 def _str_or_none(value: Any) -> Optional[str]:
     return value if isinstance(value, str) else None
+
+
+def raw_stop_tokens(engine: Any) -> List[str]:
+    """Ham tamamlamada durdurma dizileri: motorun özel belirteçleri (B4, 2026-11-11).
+
+    llama.cpp ham yolu (``llamacpp_backend``) ile AYNI kural:
+    ``engine.input_strip_tokens()`` (HY-MT: ``<|eos|>``, ``<|extra_0|>``, …;
+    Hy-MT2 ek olarak ``<|extra_5|>``). Ham uçta sunucu sohbet şablonunun
+    durdurucularını uygulamaz; bu liste verilmezse model EOS'u tanımadan
+    yeni tur açıp üretim sınırına dek sürebilir.
+    """
+    method = getattr(engine, "input_strip_tokens", None)
+    if not callable(method):
+        return []
+    try:
+        tokens = method()
+    except Exception:   # motor listesi alınamadı: durdurucusuz (eski davranış)
+        return []
+    return [t for t in tokens if isinstance(t, str) and t]
 
 
 _OLLAMA_LATEST = ":latest"
@@ -429,6 +456,15 @@ def stream_post(url: str, body: dict, timeout: float,
             except (http.client.HTTPException, OSError):
                 pass
         conn.close()
+
+
+def _stream_silent(reader: "_StreamReader") -> bool:
+    """Akışlı istekte sunucudan hiç düşünme ya da yanıt parçası gelmedi mi.
+
+    Veri gelmişse zaman aşımı sunucunun asılı kaldığını değil, modelin süre
+    sınırını aştığını gösterir (o durumu düşünme bekçisi yönetir)."""
+    meter = reader.meter
+    return not (meter.tokens or meter.content or reader.got_whole)
 
 
 class _StreamReader:
@@ -743,6 +779,21 @@ class _HttpBackend(_b.MTBackend):
         raise BackendUnavailable(MSG_SERVER_RETRY_FAILED.format(
             attempts=attempts, url=self.base_url, detail=_b.short_detail(reason)))
 
+    def _timed_out(self, label_s: float) -> str:
+        """Üretim isteği yanıtsız zaman aşımına uğradı: öğe hatası iletisi döner.
+
+        Art arda ``MT_HTTP_TIMEOUT_MAX_ITEMS`` istek böyle biterse (asılı ya da
+        aşırı yavaş sunucu) devre ``MSG_SERVER_TIMEOUTS`` ile açılır ve
+        ``BackendUnavailable`` fırlar; başarılı yanıt sayacı sıfırlar.
+        """
+        seconds = _b.format_seconds(label_s)
+        tripped = MSG_SERVER_TIMEOUTS.format(
+            server=self.server_label, count=max(1, int(_b.MT_HTTP_TIMEOUT_MAX_ITEMS)),
+            seconds=seconds)
+        if self.record_timeout(tripped):
+            raise BackendUnavailable(self.health() or tripped)
+        return MSG_TIMEOUT.format(seconds=seconds)
+
     def _request(self, path: str,
                  build_body: Callable[[], Dict[str, Any]], *,
                  root: bool = False) -> Tuple[Any, Optional[str]]:
@@ -763,7 +814,7 @@ class _HttpBackend(_b.MTBackend):
             try:
                 data = http_util.post_json(url, body, timeout)
             except http_util.HttpTimeout:
-                return None, MSG_TIMEOUT.format(seconds=_b.format_seconds(timeout))
+                return None, self._timed_out(timeout)
             except http_util.HttpUnreachable as exc:
                 reason = exc.reason or "bağlantı kurulamadı"
             except http_util.HttpStatusError as exc:
@@ -820,6 +871,8 @@ class _HttpBackend(_b.MTBackend):
             try:
                 stream_post(url, body, remaining, reader, on_json=reader.take_whole)
             except http_util.HttpTimeout:
+                if _stream_silent(reader):
+                    return self._timed_out(label)
                 return MSG_TIMEOUT.format(seconds=_b.format_seconds(label))
             except http_util.HttpUnreachable as exc:
                 reason = exc.reason or "bağlantı kurulamadı"
@@ -1143,13 +1196,24 @@ class OllamaBackend(_HttpBackend):
             self._add_optional(body, "think", value)
         return body
 
-    def generate_body(self, prompt: str, max_tokens: int) -> Dict[str, Any]:
+    def generate_body(self, prompt: str, max_tokens: int,
+                      stop: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Ham tamamlama gövdesi (``/api/generate`` + ``raw``).
+
+        *stop*: motorun özel belirteçleri (B4, 2026-11-11; ``raw_stop_tokens``):
+        ham kipte Ollama sohbet şablonu uygulamaz; Modelfile'da ``stop``
+        yoksa model EOS'tan sonra yeni tur açıp sürebilirdi. llama.cpp ham
+        yolu ile MLX'in (EOS kimlikleri) davranışıyla eşit.
+        """
+        options = self._options(max_tokens)
+        if stop:
+            options["stop"] = list(stop)
         return {
             "model": self.model,
             "prompt": prompt,
             "raw": True,
             "stream": False,
-            "options": self._options(max_tokens),
+            "options": options,
             "keep_alive": self.keep_alive,
         }
 
@@ -1161,11 +1225,12 @@ class OllamaBackend(_HttpBackend):
         budget = self.attempt_think_budget(req)
         if self.raw:
             prompt = engine.build_raw_prompt(req.instruction, req.text)
+            stop = raw_stop_tokens(engine)
             limit, early = self._context_budget(len(prompt), req.max_tokens, ctx)
             if early is not None:
                 return early
             data, err = self._request("/api/generate",
-                                      lambda: self.generate_body(prompt, limit))
+                                      lambda: self.generate_body(prompt, limit, stop))
             if err:
                 return GenerationResult(error=err)
             return _b.context_overflow(self._parse(data, raw=True, source=req.text,
@@ -1227,7 +1292,8 @@ class OpenAIBackend(_HttpBackend):
     """OpenAI uyumlu yerel sunucu (``/v1/chat/completions``, ``/v1/completions``)."""
 
     kind = BACKEND_OPENAI
-    optional_keys = ("chat_template_kwargs", "repeat_penalty", "seed", "reasoning_effort")
+    optional_keys = ("chat_template_kwargs", "repeat_penalty", "seed", "reasoning_effort",
+                     "stop")
 
     def __init__(self, spec):
         self.flavor = getattr(spec, "flavor", "") or ""
@@ -1255,6 +1321,8 @@ class OpenAIBackend(_HttpBackend):
         self._reasoning_options: Optional[Tuple[str, ...]] = None
         self._native_low: Optional[bool] = None
         self._native_low_lock = threading.Lock()
+        # B4: /v1/models'taki bu modelin öğesi (llama.cpp server tanıma)
+        self._listed_entry: Optional[Dict[str, Any]] = None
 
     @property
     def is_lmstudio(self) -> bool:
@@ -1292,6 +1360,8 @@ class OpenAIBackend(_HttpBackend):
             self._warm_up("/chat/completions", lambda: self.chat_body(
                 [{"role": "user", "content": WARMUP_TEXT}], 1))
         self._refresh_loaded_config()
+        if not self.is_lmstudio and self._is_llama_server():
+            self._apply_server_props()
         logger.info("[MT ARKA UÇ] %s hazır (bağlam sınırı: %s)", self.describe(),
                     self._ctx_limit if self._ctx_limit else "bilinmiyor")
         self._log_thinking_profile()
@@ -1423,6 +1493,8 @@ class OpenAIBackend(_HttpBackend):
         ids = {str(item.get("id")) for item in items if isinstance(item, dict)}
         if self.model not in ids:
             raise BackendUnavailable(self.not_found_message())
+        self._listed_entry = next((item for item in items if isinstance(item, dict)
+                                   and str(item.get("id")) == self.model), None)
 
     def _lmstudio_entry(self) -> Optional[Dict[str, Any]]:
         """Bu modelin LM Studio REST öğesi (/api/v1/models, yoksa /api/v0/models); yoksa None."""
@@ -1479,6 +1551,57 @@ class OpenAIBackend(_HttpBackend):
             logger.warning("[MT ARKA UÇ] %s: model %d token bağlamla yüklü, kayıttaki "
                            "num_ctx %d; sınır yüklü bağlam (%d)", self.describe(), ctx,
                            self._ctx_limit, ctx)
+            self._ctx_limit = ctx
+
+    def _is_llama_server(self) -> bool:
+        """``/v1/models`` öğesi llama.cpp server'ın mı (``owned_by: "llamacpp"`` ya da
+        ``meta`` nesnesi; tools/server ``/v1/models`` yanıtı). Başka sunucuya
+        (mlx_lm.server, vLLM, Jan) ``/props`` isteği gönderilmez: istek dizisi
+        değişmez (B4, 2026-11-11)."""
+        entry = getattr(self, "_listed_entry", None)
+        if not isinstance(entry, dict):
+            return False
+        return (str(entry.get("owned_by", "")).lower() == _LLAMA_SERVER_OWNER
+                or isinstance(entry.get("meta"), dict))
+
+    def _server_props_context(self) -> Optional[int]:
+        """llama.cpp server ``GET /props`` -> yuva başına bağlam (B4, 2026-11-11).
+
+        llama.cpp server (tools/server/README.md, "GET /props"):
+        ``default_generation_settings.n_ctx`` yuva başına bağlamdır (``-c``
+        toplamı ``--parallel`` yuvaya bölünür). Uç yoksa (mlx_lm.server, Jan,
+        vLLM: 404) ya da yanıt beklenen biçimde değilse None — eski kural
+        sürer (ön denetim yok, sunucunun bağlam hatası öğe hatasıdır).
+        """
+        try:
+            data = http_util.get_json(self._endpoint(_LLAMA_SERVER_PROPS_PATH, root=True),
+                                      float(_b.ENGINE_CHECK_HTTP_TIMEOUT_S))
+        except (http_util.HttpUnreachable, http_util.HttpTimeout, http_util.HttpStatusError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        settings = data.get("default_generation_settings")
+        number = _b._positive_int(settings.get("n_ctx")) if isinstance(settings, dict) else None
+        return number or _b._positive_int(data.get("n_ctx"))
+
+    def _apply_server_props(self) -> None:
+        """Genel OpenAI uyumlu sunucunun bağlamını sınıra uygula (B4, 2026-11-11).
+
+        LM Studio'nun yüklü bağlam kuralıyla (``_apply_loaded_config``) aynı:
+        kayıtta ``num_ctx`` yoksa sınır sunucunun bağlamıdır; varsa ikisinin
+        KÜÇÜĞÜ (sunucu bağlamını aşan istek zaten reddedilir). Böylece sığmayan
+        istem sunucuya hiç gönderilmez, üretim sınırı bağlamda kalan yere
+        kısılır (F4-03; Ollama ``num_ctx`` ve llama.cpp ``n_ctx`` ile eşit).
+        """
+        ctx = self._server_props_context()
+        if ctx is None:
+            return
+        if not self._ctx_declared or self._ctx_limit is None:
+            self._ctx_limit = ctx
+        elif ctx < self._ctx_limit:
+            logger.warning("[MT ARKA UÇ] %s: sunucu yuva başına %d token bağlamla çalışıyor, "
+                           "kayıttaki num_ctx %d; sınır sunucunun bağlamı (%d)",
+                           self.describe(), ctx, self._ctx_limit, ctx)
             self._ctx_limit = ctx
 
     def _refresh_loaded_config(self) -> None:
@@ -1579,7 +1702,11 @@ class OpenAIBackend(_HttpBackend):
             self._add_optional(body, "reasoning_effort", _REASONING_EFFORT_OFF)
         return self._finish_body(body, stream=stream)
 
-    def completion_body(self, prompt: str, max_tokens: int) -> Dict[str, Any]:
+    def completion_body(self, prompt: str, max_tokens: int,
+                        stop: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Ham tamamlama gövdesi (``/completions``). *stop*: motorun özel
+        belirteçleri (B4; ``raw_stop_tokens``); sunucu reddederse alan
+        düşürülür (``optional_keys``)."""
         body: Dict[str, Any] = {
             "model": self.model,
             "prompt": prompt,
@@ -1587,6 +1714,8 @@ class OpenAIBackend(_HttpBackend):
             "temperature": self.temperature(),
             "stream": False,
         }
+        if stop:
+            self._add_optional(body, "stop", list(stop))
         return self._finish_body(body)
 
     # ---------------------------------------------------------------- üretim
@@ -1597,11 +1726,12 @@ class OpenAIBackend(_HttpBackend):
         budget = self.attempt_think_budget(req)
         if self.raw:
             prompt = engine.build_raw_prompt(req.instruction, req.text)
+            stop = raw_stop_tokens(engine)
             limit, early = self._context_budget(len(prompt), req.max_tokens, ctx)
             if early is not None:
                 return early
             data, err = self._request("/completions",
-                                      lambda: self.completion_body(prompt, limit))
+                                      lambda: self.completion_body(prompt, limit, stop))
             if err:
                 return GenerationResult(error=err)
             return _b.context_overflow(self._parse(data, raw=True, source=req.text,

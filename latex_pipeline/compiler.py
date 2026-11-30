@@ -46,6 +46,61 @@ TEX_LOG_MAX_PRINT_LINE = 10000
 # 2026 kurulunca bulunmuyordu). Komut satırı kullanımı içindir: paketli
 # kurulumda PATH'i yönetici kurar.
 MACTEX_BIN_DIR = Path("/Library/TeX/texbin")
+
+# Derleme başarısı: geçerli ve en az bu kadar sayfalık PDF. XeLaTeX'in PDF
+# sürücüsü (xdvipdfmx) düşünce (ör. bulunamayan görsel) geriye boyutu 1 KB'yi
+# aşan ama açılmayan ya da sayfasız bir PDF kalabiliyor; dosya boyutu tek
+# başına ölçüt değildir.
+MIN_PDF_PAGES = 1
+# Sürücü düştüğünde XeLaTeX günlüğe "Error 256 (driver return code)
+# generating output; file … may not be valid." yazar: PDF eksik ya da bozuktur.
+_DRIVER_FAILED_RE = re.compile(r"\(driver return code\) generating output")
+# Sürücüyü en sık düşüren neden: yüklenemeyen görsel dosyası.
+_PICTURE_FAILED_RE = re.compile(r"Unable to load picture or PDF file '([^']+)'")
+MSG_INVALID_PDF = "PDF geçersiz ({why}); derleme başarısız sayıldı."
+MSG_INVALID_PDF_DRIVER = "PDF sürücüsü çıktıyı tamamlayamadı"
+MSG_INVALID_PDF_PAGES = "{pages} sayfa"
+MSG_INVALID_PDF_PICTURES = "yüklenemeyen görsel: {names}"
+
+
+def pdf_page_count(path: Path) -> Optional[int]:
+    """PDF'nin sayfa sayısı; açılamıyorsa 0, PyMuPDF yoksa None (ölçülemedi)."""
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        return None
+    try:
+        with fitz.open(str(path)) as doc:
+            return len(doc)
+    except Exception:  # bozuk / yarım PDF: açılamıyor
+        return 0
+
+
+def invalid_pdf_reason(pdf_path: Path, log_path: Optional[Path]) -> Optional[str]:
+    """Derlemenin bıraktığı PDF geçersizse Türkçe neden; geçerliyse None.
+
+    Ölçüt: günlükte sürücü hatası yok ve PDF en az ``MIN_PDF_PAGES`` sayfa
+    (PyMuPDF yoksa sayfa sayısı ölçülemez; günlük ölçütü yine işler).
+    """
+    log_text = ""
+    if log_path is not None:
+        try:
+            log_text = "\n".join(unwrap_tex_log(
+                log_path.read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            log_text = ""
+    whys: List[str] = []
+    if _DRIVER_FAILED_RE.search(log_text):
+        whys.append(MSG_INVALID_PDF_DRIVER)
+    pages = pdf_page_count(pdf_path)
+    if pages is not None and pages < MIN_PDF_PAGES:
+        whys.append(MSG_INVALID_PDF_PAGES.format(pages=pages))
+    if not whys:
+        return None
+    pictures = list(dict.fromkeys(_PICTURE_FAILED_RE.findall(log_text)))
+    if pictures:
+        whys.append(MSG_INVALID_PDF_PICTURES.format(names=", ".join(pictures)))
+    return MSG_INVALID_PDF.format(why="; ".join(whys))
 TEXLIVE_ROOT = Path("/usr/local/texlive")
 TEXLIVE_BIN_SUBDIR = "bin/universal-darwin"
 
@@ -220,6 +275,15 @@ class LatexCompiler:
             and pdf_path.exists()
             and pdf_path.stat().st_size > 1024
         )
+        # Boyut tek başına yetmez: sürücü düştüyse ya da PDF açılmıyor /
+        # sayfasızsa derleme başarısızdır (önceki sağlam PDF korunur: çıktı
+        # klasörüne yalnız başarıda kopyalanır).
+        if success:
+            invalid = invalid_pdf_reason(pdf_path, log_path)
+            if invalid:
+                logger.error("%s (%s)", invalid, pdf_path)
+                all_errors.append(invalid)
+                success = False
 
         return CompileResult(
             success=success,

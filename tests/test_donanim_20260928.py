@@ -68,6 +68,10 @@ MAC_36GB = (38_654_705_664, 30_150_672_384)
 # HY-MT1.5 7B (models/hymt-7b-mlx): diskte 15 009 177 951 bayt bf16 ağırlık;
 # config.json: 32 katman, 8 KV başlığı, head_dim 128, bfloat16.
 HYMT_WEIGHTS = 15_009_177_951
+# Hy-MT2 7B (models/hymt2-7b; 17 Ekim 2026'dan beri varsayılan motor, A1):
+# diskte 16 059 122 256 bayt bf16 ağırlık (4 safetensors parçasının toplamı,
+# ls -l); config.json şekli HY-MT1.5 ile aynı (HYMT_CONFIG).
+HYMT2_WEIGHTS = 16_059_122_256
 HYMT_CONFIG = {"model_type": "hunyuan_v1_dense", "num_hidden_layers": 32,
                "num_attention_heads": 32, "num_key_value_heads": 8,
                "hidden_size": 4096, "head_dim": 128, "torch_dtype": "bfloat16"}
@@ -106,9 +110,10 @@ def _sparse(path: Path, size: int) -> Path:
     return path
 
 
-def _hymt_dir(models_dir: Path, weights: int = HYMT_WEIGHTS, name: str = "hymt-7b-mlx",
+def _hymt_dir(models_dir: Path, weights: int = HYMT2_WEIGHTS, name: str = "hymt2-7b",
               config: dict | None = None) -> Path:
-    """Yerleşik motorun beklediği klasör: HY-MT config.json + seyrek ağırlık."""
+    """Varsayılan yerleşik motorun (Hy-MT2) beklediği klasör: HY-MT config.json +
+    seyrek ağırlık."""
     cfg = dict(config or HYMT_CONFIG)
     model_type = cfg.pop("model_type")
     path = write_fake_mlx_dir(models_dir / name, model_type, config_extra=cfg)
@@ -517,7 +522,7 @@ class TestKesif:
         report = discovery.discover_all()
         model = report.model_by_id(registry.DEFAULT_ENGINE)
         assert isinstance(model, discovery.MemoryAssessedModel)
-        assert model.usable and model.size_bytes == HYMT_WEIGHTS
+        assert model.usable and model.size_bytes == HYMT2_WEIGHTS
         assert model.memory.fits and model.memory.batch_size == 20
         data = discovery.report_to_json(report)
         memory = data["models"][0]["memory"]
@@ -525,7 +530,7 @@ class TestKesif:
         assert memory["kv_bytes_per_token"] == 128 * 1024
         assert memory["kv_source"] == "config.json"
         assert memory["available_bytes"] == MAC_36GB[1]
-        assert memory["weights_bytes"] == HYMT_WEIGHTS
+        assert memory["weights_bytes"] == HYMT2_WEIGHTS
 
     def test_16gb_hymt_sigmaz(self, monkeypatch, mt_isolation, mlx_arch):
         _use(monkeypatch, MAC_16GB)
@@ -1043,8 +1048,8 @@ class TestArayuz:
 
     def test_16gb_seciside_sigmaz_ve_cevir_kapali(self, monkeypatch, ui_env):
         hw = _use(monkeypatch, MAC_16GB)
-        big = _assessed(registry.DEFAULT_ENGINE, "HY-MT1.5 7B", "builtin", "mlx",
-                        HYMT_WEIGHTS, HYMT_KV, hw, detail="mimari: hunyuan_v1_dense")
+        big = _assessed(registry.DEFAULT_ENGINE, "Hy-MT2 7B", "builtin", "mlx",
+                        HYMT2_WEIGHTS, HYMT_KV, hw, detail="mimari: hunyuan_v1_dense")
         ui_env.discovery.report = DiscoveryReport(models=(big,), sources=(ui_env.status,),
                                                   scanned_at=time.time())
         at = _run_app()
@@ -1053,7 +1058,7 @@ class TestArayuz:
         assert "bu Mac'e sığmaz (gerekli ~" in label
         # K6 (2026-10-05): arayüz "ad · kaynak"tan sonra önerilen işaretini ve
         # düşünme sınıfını ekler; keşfin etiketinin geri kalanı aynen durur.
-        head = "HY-MT1.5 7B · yerleşik"
+        head = "Hy-MT2 7B · yerleşik"
         assert [o for o in picker.options
                 if o.startswith(head) and o.endswith(label[len(head):])] == picker.options
         assert _buttons(at)[TRANSLATE_KEY].disabled
@@ -1072,8 +1077,8 @@ class TestArayuz:
 
     def test_36gb_degisiklik_yok(self, monkeypatch, ui_env):
         hw = _use(monkeypatch, MAC_36GB, chip="Apple M4 Max")
-        model = _assessed(registry.DEFAULT_ENGINE, "HY-MT1.5 7B", "builtin", "mlx",
-                          HYMT_WEIGHTS, HYMT_KV, hw)
+        model = _assessed(registry.DEFAULT_ENGINE, "Hy-MT2 7B", "builtin", "mlx",
+                          HYMT2_WEIGHTS, HYMT_KV, hw)
         ui_env.discovery.report = DiscoveryReport(models=(model,), sources=(ui_env.status,),
                                                   scanned_at=time.time())
         at = _run_app()

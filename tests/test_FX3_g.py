@@ -348,7 +348,11 @@ class TestDaraltilmisBaglamGrubu:
         assert "$k$" in ps[i_a + 1] and "constant" not in ps[i_a + 1]
         assert len(ps) == len(_paras(_SHAPE_BODY))
         assert lt.stats.context_groups == 1
-        assert lt.stats.context_groups_reduced == 1
+        # B1 (2026-11-11): grup artık kurtarma sırasının cümle düzeyi adımıyla
+        # da tutabilir (aynı istekler: ilk cümle display'le, kalan cümle ayrı);
+        # daraltılmış grup yalnız o adım tutmazsa devreye girer.
+        assert (lt.stats.context_groups_reduced
+                + lt.stats.recovered_by_sentences) == 1
         assert lt.stats.context_group_fallbacks == 0
 
     def test_daraltilmis_da_tutmazsa_eski_ayri_ceviri_kayipsiz(self):

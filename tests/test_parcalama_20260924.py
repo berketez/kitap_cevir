@@ -226,8 +226,15 @@ class TestSequentialAndCaptionPaths:
 
         lt = _make_lt(single_fn=single)
         out = lt._translate_line_preserving_placeholders(LINE)
-        assert sent == [LINE, LINE]           # ilk deneme + tekrar; parça yok
-        assert out == LINE
+        # B1 (2026-11-11): kurtarma sırası cümle düzeyini de dener. İstekler
+        # satırın bütünü ya da bütün bir cümlesidir (yer tutucu sınırından
+        # bölünmüş parça yok); hep tutmayan ilk cümle özgün dilde BİREBİR
+        # kalır, sorunsuz ikinci cümle çevrilir, parça "kısmi" işaretlenir.
+        ilk, ikinci = LINE.split(". ", 1)
+        ilk += "."
+        assert sent[:2] == [LINE, LINE] and set(sent) <= {LINE, ilk, ikinci}
+        assert out == ilk + " " + _fake_tr(ikinci)
+        assert lt.stats.kept_source_list[0]["kismi"] is True
         assert lt.stats.placeholder_split_fallbacks == 1
         assert lt.stats.kept_source_segments == 1
 

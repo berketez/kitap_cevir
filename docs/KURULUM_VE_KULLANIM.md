@@ -15,13 +15,13 @@ Aynı içeriğin PDF sürümü: `docs/Kullanma_Kilavuzu.pdf`.
 
 ## İki çeviri yolu
 
-| | **PDF'den TeX çıkar** (önerilen) | **Yerel model ile çevir** (Beta) |
+| | **PDF'den TeX çıkar** (önerilen) | **Yerel model ile çevir** |
 |---|---|---|
-| **Çeviriyi kim yapar** | Siz ya da yapay zekâ asistanınız (Claude Code vb.) | Bu Mac'teki yerel çeviri modeli; önerilen model HY-MT 1.5 7B (MLX). MLX klasörü, Ollama, LM Studio ya da GGUF dosyasındaki bir model de seçilebilir (beta, daha az sınandı) |
-| **Kaynak dil** | İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca | İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca (İngilizceden başka kaynak dillerde çeviri kalitesi seçilen modele bağlıdır; HY-MT 1.5 7B ile bu dillerden yalnız kısa Almanca ve Rusça deneme belgeleri sınandı) |
-| **Çeviri modeli** | Gerekmez | Gerekir (HY-MT 1.5 7B diskte yaklaşık 15 GB) |
+| **Çeviriyi kim yapar** | Siz ya da yapay zekâ asistanınız (Claude Code vb.) | Bu Mac'teki yerel çeviri modeli; önerilen model Hy-MT2 7B (MLX). MLX klasörü, GGUF dosyası, Ollama, LM Studio ya da OpenAI uyumlu yerel sunucudaki bir model de seçilebilir (desteklenir; kalite seçilen modele bağlıdır) |
+| **Kaynak dil** | İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca | İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca (İngilizceden başka kaynak dillerde çeviri kalitesi seçilen modele bağlıdır; Hy-MT2 7B ile bu dillerden yalnız kısa Almanca ve Rusça deneme belgeleri sınandı) |
+| **Çeviri modeli** | Gerekmez | Gerekir (Hy-MT2 7B diskte yaklaşık 16 GB) |
 | **Donanım** | Her Apple Silicon Mac | Güçlü donanım ister (Bölüm 1.1) |
-| **Kalite** | Çeviriyi yapana bağlı; en iyi sonuç bu yoldadır | Ön okuma / taslak kalitesi |
+| **Kalite** | Çeviriyi yapana bağlı; en iyi sonuç bu yoldadır | Seçilen modele bağlı; çıktı gözden geçirilmemiş makine çevirisidir |
 | **Gözetim** | Çeviri adımı sizde | Baştan sona kendiliğinden ilerler |
 
 Hedef dil her zaman Türkçedir. Her iki yol da aynı iskeleti paylaşır:
@@ -34,13 +34,13 @@ ortaktır. Fark, çeviri adımını kimin yaptığıdır.
 > çıkarıldıktan sonra Claude Code'a verilecek hazır istemi gösterir
 > (Bölüm 5.2).
 
-> **Yerel model hakkında dürüst not:** "Yerel model ile çevir" beta
-> aşamasındadır: çeviri modelin gücüne bağlıdır ve çıktı gözden geçirilmemiş
-> bir taslaktır. Eylül 2026'daki karşılaştırmalı denemede bu yolun çevirisi,
-> TeX yolunda yapay zekâ asistanıyla yapılan çeviriden belirgin biçimde düşük
-> kalitede çıktı. Bu yol gözetimsiz ve çevrim dışı çalışır; ön okuma ve taslak
-> için uygundur. Yerel model kullanacaksanız en çok sınanan model olan HY-MT
-> 1.5 7B'yi seçmenizi öneririz.
+> **Yerel model hakkında dürüst not:** "Yerel model ile çevir" yolunda
+> çevirinin kalitesi seçilen modele bağlıdır ve çıktı, bir insanın gözden geçirmediği
+> makine çevirisidir. Eylül 2026'daki karşılaştırmalı denemede bu yolun
+> çevirisi, TeX yolunda yapay zekâ asistanıyla yapılan çeviriden belirgin
+> biçimde düşük kalitede çıktı. Bu yol gözetimsiz ve çevrim dışı çalışır; en iyi
+> sonuç için "PDF'den TeX çıkar" yolu önerilir. Yerel model kullanacaksanız en
+> çok sınanan model olan Hy-MT2 7B'yi seçmenizi öneririz.
 
 ---
 
@@ -56,8 +56,8 @@ ortaktır. Fark, çeviri adımını kimin yaptığıdır.
   TeX yeni bir LaTeX paketine ilk kez gerek duyduğunda onu indirir).
 - **Disk:** PDF desteği (Marker, torch ve Marker modelleri) birkaç GB yer
   tutar; Marker modelleri tek başına yaklaşık 3,5 GB'tır. "Yerel model ile
-  çevir" kullanılacaksa çeviri modeli için ayrıca yer gerekir (HY-MT 1.5 7B
-  yaklaşık 15 GB; başka bir model seçilirse o modelin boyutu). Kurulum
+  çevir" kullanılacaksa çeviri modeli için ayrıca yer gerekir (Hy-MT2 7B
+  yaklaşık 16 GB; başka bir model seçilirse o modelin boyutu). Kurulum
   sihirbazı seçilen bileşenlerin indirme ve disk boyutunu gösterir, boş diski
   ölçer ve yer yetmiyorsa kurulumu başlatmaz.
 - **Bellek ("Yerel model ile çevir" için):** Model çeviri sırasında bütünüyle
@@ -72,9 +72,27 @@ ortaktır. Fark, çeviri adımını kimin yaptığıdır.
 ### 1.1. Donanım gereksinimi
 
 "PDF'den TeX çıkar" her Apple Silicon Mac'te çalışır. "Yerel model ile çevir"
-güçlü donanım ister: önerilen HY-MT 1.5 7B ile 20 sayfalık bir kitabın
-çevirisinde ölçülen tepe bellek kullanımı yaklaşık 26 GB'tı (36 GB belleği
-olan bir Mac'te, 29 Eylül 2026).
+güçlü donanım ister:
+
+- **Önerilen Hy-MT2 7B'nin tam (bf16) sürümü en az 32 GB belleği olan bir
+  Mac ister.** Aşağıdaki hesaba göre model en az yaklaşık 20 GB kullanılabilir
+  bellek gerektirir (model listesi ~19,6 GB, kurulum sihirbazı ~20,9 GB
+  gösterir: sihirbaz indirilecek ağırlık dosyalarının tamamını sayar,
+  uygulama ise modelin yüklemediği 1,05 GB'lık bir kopyayı düşer); 16, 18 ve
+  24 GB'lık Mac'lere sığmaz.
+- **16–24 GB'lık Mac için Hy-MT2 7B'nin 8 bit nicemlenmiş sürümü
+  önerilir.** Aynı modelin daha az bellek isteyen sürümüdür: diskte ~8 GB
+  tutar, çeviride en az ~10,8 GB kullanılabilir bellek ister (hesaba göre
+  16 GB'lık Mac'te dar sığar, aynı anda en çok 3 parça çevrilir; 24 GB'ta
+  rahattır). Tam model
+  sığmadığında uygulama bu sürümü kendisi önerir. Kurulumu: Bölüm 2.7. 8 bit
+  sürümün çeviri kalitesi tam sürümle karşılaştırılarak ölçülmedi.
+- **Başka modeller de seçilebilir:** "Yerel model ile çevir" kartı daha az
+  bellekli Mac'te de açılır; `models/` klasörüne bırakılan daha küçük ya da
+  nicemlenmiş bir MLX klasörü ya da GGUF dosyası, Ollama, LM Studio ya da
+  OpenAI uyumlu yerel bir sunucudaki bir model seçilebilir (Bölüm 6.2).
+- **8 GB'lık Mac'te yerel model önerilmez;** formüle göre kart bu Mac'lerde
+  kapalıdır (aşağıda "Genel kapı").
 
 Uygulama bu Mac'in belleğini **ölçer**: MLX'in bildirdiği, Metal'in önerdiği
 çalışma kümesi (`max_recommended_working_set_size`; belleğin kabaca üçte
@@ -97,10 +115,15 @@ Sonuçlar:
   neden sayılarıyla yazar: "Bu Mac yerel model için yetersiz: en az … GB
   kullanılabilir bellek gerekir, bu Mac'te … GB." Formüle göre bu 8 GB'lık
   Mac'lerde olur. "PDF'den TeX çıkar" kartı normal çalışır. Kurulum
-  sihirbazında da HY-MT ve GGUF seçenekleri bu durumda kapalıdır.
+  sihirbazında da Hy-MT2 ve GGUF seçenekleri bu durumda kapalıdır.
 - **Model başına kapı:** Toplu iş 1 ile bile sığmayan model listede "bu Mac'e
   sığmaz (gerekli ~… GB, kullanılabilir … GB)" diye görünür; seçilirse
-  "Çevir" soluk kalır. Formüle göre HY-MT 1.5 7B 16 GB'lık Mac'e sığmaz.
+  "Çevir" soluk kalır. Formüle göre Hy-MT2 7B'nin tam sürümü 16, 18 ve 24
+  GB'lık Mac'lere sığmaz; 32 GB'lık Mac'te sığar. Tam model sığmıyor ama 8 bit
+  sürümü sığıyorsa nedenin yanına "Bu Mac için Hy-MT2 7B 8 bit önerilir: aynı
+  modelin daha az bellek isteyen sürümü." yazar; 8 bit sürüm kuruluysa
+  listeden seçilebileceğini, kurulu değilse kurulum komutunu ekler
+  (Bölüm 2.7).
   LM Studio ve OpenAI uyumlu sunucular modelin KV önbelleği yapısını
   bildirmediği için oradaki tahmin kabadır: bu modeller engellenmez, listede
   "bu Mac'e sığmayabilir (kaba tahmin ~… GB, kullanılabilir … GB)" uyarısıyla
@@ -177,7 +200,7 @@ olarak gösterilir.
    | TeX dağıtımı (birini seç) | Hafif TeX (tectonic) | Varsayılan. Paketleri gerektikçe indirir; kurulumda şablon bir kez derlenerek ısıtılır |
    | | Tam TeX (MacTeX) | Büyük indirme; macOS Yükleyici açılır ve yönetici parolası ister |
    | | Kurulu olanı kullan | Yalnızca bu Mac'te XeLaTeX içeren bir TeX bulunursa görünür; seçilmeden önce şablon onunla derlenerek sınanır |
-   | İsteğe bağlı | HY-MT 1.5 7B | Önerilen yerel çeviri modeli (yaklaşık 15 GB). Tencent lisansının kabulü gerekir; bu Mac'e sığmıyorsa seçilemez ve nedeni yazar |
+   | İsteğe bağlı | Hy-MT2 7B çeviri modeli (Tencent) | Önerilen yerel çeviri modeli (yaklaşık 16 GB). Lisansı Apache-2.0'dır, onay istemez; lisans metni modelle birlikte iner. Bu Mac'e sığmıyorsa seçilemez ve nedeni yazar |
    | | GGUF desteği | llama-cpp-python (Metal); GGUF dosyalarını doğrudan açmak için |
 
    Ollama ya da LM Studio kuruluysa Kitapçevir onları kendisi bulur; burada
@@ -207,7 +230,7 @@ açar. Tabloda her bileşenin durumu, sürümü ve diskte kapladığı yer
 
 - **Onar:** Bileşenin dosyalarını SHA-256 ile doğrular, bozuk ya da eksik
   olanları yeniden indirir ve yeniden kurar.
-- **İndir / Kaldır (isteğe bağlı bileşenler):** HY-MT 1.5 7B ve GGUF desteği
+- **İndir / Kaldır (isteğe bağlı bileşenler):** Hy-MT2 7B ve GGUF desteği
   sonradan indirilebilir ya da kaldırılabilir. Kaldırırken kitaplarınız ve
   çeviri belleğiniz silinmez.
 - **Türünü değiştir… (TeX):** Hafif TeX, Tam TeX ve kurulu TeX arasında geçiş.
@@ -220,9 +243,9 @@ açar. Tabloda her bileşenin durumu, sürümü ve diskte kapladığı yer
 - **Kaynak kodu · Lisanslar · Günlükleri göster** bağlantıları.
 - **Kitapçevir'i kaldır…:** Silinecek klasörler boyutlarıyla listelenir.
   Varsayılan olarak `veri/` klasörü **korunur**: kitaplarınız, çeviri
-  belleğiniz ve modeller (sihirbazın kurduğu HY-MT 1.5 7B dahil; panel adını
-  ve diskte kapladığı gerçek yeri ayrıca gösterir). Yalnız HY-MT'yi silmek
-  için "Şunu da sil: HY-MT …" kutusunu, verinin tamamını silmek için
+  belleğiniz ve modeller (sihirbazın kurduğu Hy-MT2 7B dahil; panel adını
+  ve diskte kapladığı gerçek yeri ayrıca gösterir). Yalnız çeviri modelini
+  silmek için "Şunu da sil: Hy-MT2 7B çeviri modeli (Tencent) …" kutusunu, verinin tamamını silmek için
   "Kitaplarımı, belleği ve modeller klasörünün tamamını da sil" kutusunu
   işaretleyin. Kaldırma bitince "Şimdi
   uygulamayı kapat (⌘Q) ve Uygulamalar klasöründen Çöp Sepeti'ne sürükle."
@@ -255,7 +278,7 @@ kurulumda aynı klasörler proje klasörünün içindedir.
 | İçerik | DMG kurulumu (`~/Library/Application Support/Kitapçevir/` altında) | Kaynak koddan kurulum (proje klasöründe) |
 |---|---|---|
 | Kitap klasörleri | `veri/output/<kitap_adı>/` | `output/<kitap_adı>/` |
-| Kendi eklediğiniz modeller (MLX klasörleri, GGUF dosyaları); HY-MT de buraya iner | `veri/models/` | `models/` |
+| Kendi eklediğiniz modeller (MLX klasörleri, GGUF dosyaları); Hy-MT2 de buraya iner | `veri/models/` | `models/` |
 | Çeviri belleği | `veri/data/translation_memory.db` | `data/translation_memory.db` |
 | İsteğe bağlı ayar dosyaları | `veri/config/` | `config/` |
 | Marker modelleri | `modeller/datalab/` | Marker'ın kendi önbelleği (`~/Library/Caches/datalab/`) |
@@ -291,25 +314,27 @@ xelatex --version        # kurulumu doğrular
 #### Çeviri modelini hazırla (yalnızca "Yerel model ile çevir" için)
 
 TeX yolunu kullanacaksanız **bu adımı atlayın.** Önerilen çeviri modeli
-HY-MT 1.5 7B'dir. Model, boyutu nedeniyle depoda yoktur (`models/` klasörü
-git dışıdır); tek komutla indirilip MLX biçimine dönüştürülür:
+Hy-MT2 7B'dir (Tencent, Apache-2.0). Model, boyutu nedeniyle depoda yoktur
+(`models/` klasörü git dışıdır); tek komutla indirilir. MLX, Hugging Face'teki
+bf16 ağırlıkları doğrudan yükler, dönüştürme gerekmez:
 
 ```bash
-./venv/bin/mlx_lm.convert --hf-path tencent/HY-MT1.5-7B --mlx-path models/hymt-7b-mlx
+./venv/bin/hf download tencent/Hy-MT2-7B --revision 9b0eb4e8f001def3e5ff6469a0ac96fdb39ec223 --local-dir models/hymt2-7b
 ```
 
-Model `models/hymt-7b-mlx/` altına yerleşir (yaklaşık 15 GB). Arayüz modeli
-bu klasörde arar; kenar çubuğundaki "Sistem" bölümünde çeviri modelinin hazır
-olduğu yazar.
+Model `models/hymt2-7b/` altına yerleşir (yaklaşık 16 GB). Arayüz modeli bu
+klasörde arar; kenar çubuğundaki "Sistem" bölümünde çeviri modelinin hazır
+olduğu yazar. Model kurulu değilken kartta gösterilen
+`mlx_lm.convert --hf-path tencent/Hy-MT2-7B --mlx-path models/hymt2-7b`
+komutu da aynı klasörü hazırlar.
 
-> **Düşük bellekli makineler:** `mlx_lm.convert` komutuna `-q` eklenirse model
-> nicemlenir ve daha az yer kaplar. Ancak bu projede çeviri kalitesi
-> yalnızca nicemlenmemiş modelle denenmiştir; nicemlenmiş modelde kalite
-> garanti edilmez.
+> **Daha az bellekli makineler:** Hy-MT2 7B'nin tam sürümü en az 32 GB bellek
+> ister (Bölüm 1.1). 16–24 GB'lık Mac'te 8 bit sürümünü kurun (Bölüm 2.7) ya
+> da aşağıdaki kaynaklardan daha küçük bir model seçin.
 
-**Başka bir model kullanmak:** HY-MT 1.5 7B yerine dört kaynaktan biri de
-seçilebilir (beta düzeyinde, daha az sınandı); o zaman HY-MT'yi indirmek
-gerekmez:
+**Başka bir model kullanmak:** Hy-MT2 7B yerine dört kaynaktan biri de
+seçilebilir; bu kaynaklar desteklenir, en çok sınanan model ise Hy-MT2 7B'dir
+ve kalite seçilen modele bağlıdır. O zaman Hy-MT2'yi indirmek gerekmez:
 
 | Kaynak | Hazırlık |
 |---|---|
@@ -343,6 +368,51 @@ CMAKE_ARGS="-DGGML_METAL=on" ./venv/bin/pip install llama-cpp-python
   isteğe bağlıdır, depoda ve DMG kurulumunda yoktur. Bulunamazsa günlüğe uyarı
   yazılır ve çalışma sözlüksüz sürer.
 
+### 2.7. 16–24 GB Mac'te Hy-MT2 7B (8 bit sürüm)
+
+Hy-MT2 7B'nin tam sürümü 16, 18 ve 24 GB'lık Mac'lere sığmaz (Bölüm 1.1).
+Bu Mac'ler için aynı modelin 8 bit nicemlenmiş sürümü önerilir: diskte ~8 GB
+tutar, çeviride en az ~10,8 GB kullanılabilir bellek ister. Kurulum
+sihirbazı bu sürümü kurmaz; tek bir komutla siz kurarsınız. Komutu
+Terminal'e tek satır olarak yapıştırın.
+
+**DMG kurulumunda:**
+
+```bash
+"$HOME/Library/Application Support/Kitapçevir/venv/bin/mlx_lm.convert" --hf-path tencent/Hy-MT2-7B --mlx-path "$HOME/Library/Application Support/Kitapçevir/veri/models/hymt2-7b-8bit" -q --q-bits 8 --q-group-size 64
+```
+
+**Kaynak koddan kurulumda** (proje klasöründe):
+
+```bash
+./venv/bin/mlx_lm.convert --hf-path tencent/Hy-MT2-7B --mlx-path models/hymt2-7b-8bit -q --q-bits 8 --q-group-size 64
+```
+
+Komut ne yapar:
+
+1. Özgün modeli (~16 GB) Hugging Face'ten Hugging Face önbelleğine
+   (`~/.cache/huggingface`) indirir.
+2. Ondan 8 bit sürümü (~8 GB) üretir ve `models/hymt2-7b-8bit` klasörüne
+   (DMG kurulumunda `veri/models/hymt2-7b-8bit`) yazar. Dönüştürme sırasında
+   ikisi birlikte diskte durur: yaklaşık 24 GB boş yer gerekir.
+3. Bitince arayüzde **"Modelleri tara"**ya basın: listede **"Hy-MT2 7B 8
+   bit"** görünür; onu seçip çevirin.
+
+Önbellekteki özgün dosyalar sonra silinebilir
+(`~/.cache/huggingface/hub/models--tencent--Hy-MT2-7B`); 8 bit sürüm onlara
+gerek duymaz. Tam model bu Mac'te zaten kuruluysa (`models/hymt2-7b`)
+uygulamanın gösterdiği komut kaynak olarak o klasörü kullanır, özgün model
+yeniden inmez.
+
+Uygulama aynı komutu kendisi de gösterir: tam model bu Mac'e sığmadığında
+model listesindeki nedenin yanında 8 bit sürüm önerilir ve komut yazılır.
+Kurulum sihirbazı da tam modeli seçtirmediği Mac'te bu sürümü önerir ve
+Kullanma Kılavuzu'na yönlendirir; aynı yönerge kılavuzda da vardır.
+
+> **Dürüst not:** 8 bit sürüm daha az bellek ister. Çeviri kalitesinin tam
+> sürüme göre farkı, dönüştürmenin süresi ve dönüştürme sırasındaki bellek
+> kullanımı bu sürümde ölçülmedi.
+
 ## 3. Uygulamayı başlatma
 
 **DMG kurulumunda:** Uygulamalar klasöründen **Kitapçevir**'i açın. Arayüz
@@ -370,7 +440,7 @@ için terminalde `Ctrl+C`'ye basın.
 | Bölge | İçerik |
 |---|---|
 | **Sol kenar** | **Kitap adı** (isteğe bağlı): çıktı klasörünün adı. Boş bırakılırsa dosya adından çıkarılır; aynı adda başka bir kitap varsa ayırmak için kullanılır. **Sistem:** "macOS · Apple Silicon", çip ve kullanılabilir bellek, seçili çeviri modelinin hazır olup olmadığı. DMG kurulumunda **Bileşenler** bağlantısı (Bölüm 2.4). **Hakkında:** proje ve Tencent'le bağlantısızlık beyanı, **Kaynak kodu** bağlantısı. |
-| **Orta, "Çeviri"** | Kitap yükleme alanı (PDF ya da EPUB). Kitap yüklenince dosya kartı (biçim, boyut, PDF'de sayfa sayısı) ve iki çeviri kartı görünür: **PDF'den TeX çıkar** ve **Yerel model ile çevir** (Beta). İş sürerken ilerleme paneli, iş bitince sonuç burada görünür. |
+| **Orta, "Çeviri"** | Kitap yükleme alanı (PDF ya da EPUB). Kitap yüklenince dosya kartı (biçim, boyut, PDF'de sayfa sayısı) ve iki çeviri kartı görünür: **PDF'den TeX çıkar** ve **Yerel model ile çevir**. İş sürerken ilerleme paneli, iş bitince sonuç burada görünür. |
 | **Sağ, "Araçlar"** | **Terimler**, **Bellek** ve **Karşılaştırma** sekmeleri (bkz. Bölüm 8). |
 
 Aynı anda tek iş çalışır; bir iş sürerken çeviri düğmeleri, kitap adı ve
@@ -443,7 +513,7 @@ Derleme *manuel çeviri kipinde* çalışır: yapısal denetimler (ortam dengesi
 yer tutucu bütünlüğü, derleme) aynen yapılır, ama çevirmenin sözcük
 tercihlerinin üzerine yazılmaz.
 
-## 6. Yerel model ile çevir (Beta)
+## 6. Yerel model ile çevir
 
 1. Orta alana kitabı (PDF ya da EPUB) yükleyin. Kitap bu yolun desteklediği
    kaynak dilde olmalıdır (baştaki "İki çeviri yolu" tablosu; dil denetimi:
@@ -453,7 +523,7 @@ tercihlerinin üzerine yazılmaz.
    "Çevir"den önce dili seçmeniz istenir; tespit yanlışsa dili buradan
    değiştirin.
 3. **Model** listesinden çeviri modelini seçin (önerilen ve varsayılan:
-   HY-MT 1.5 7B; listede "önerilen" diye işaretlidir). Liste, arayüz ilk açıldığında bir kez kendiliğinden
+   Hy-MT2 7B; listede "önerilen" diye işaretlidir). Liste, arayüz ilk açıldığında bir kez kendiliğinden
    taranır; bir modeli yeni hazırladıysanız ya da bir sunucuyu yeni
    açtıysanız **"Modelleri tara"** düğmesine basın (Bölüm 6.2). Kullanılamayan
    bir model seçiliyse **"Çevir"** düğmesi soluk kalır ve nedeni altında
@@ -465,6 +535,12 @@ tercihlerinin üzerine yazılmaz.
 5. İş bitince **"PDF'yi aç"** ve **"İndir"** düğmeleri çıkar. PDF kitap
    klasöründe `compiled/<kitap_adı>_TR.pdf` olarak kaydedilir.
 
+Kitap sözlüğünü çeviriden önce gözden geçirmek isterseniz 4. adımdan önce
+**"Sözlüğü hazırla"** düğmesine basın (Bölüm 8.1). Çeviri yarıda kalırsa
+(iptal, kapanan uygulama, kopan sunucu) aynı kitabı yeniden seçtiğinizde
+**"Çevir"**in yerinde **"Kaldığı yerden devam"** ve **"Baştan çevir"**
+düğmeleri çıkar (Bölüm 6.3).
+
 Bu yolun PDF ve EPUB çıktısının başında (kitabın özgün kapağı basıldıysa onun
 arkasında) kısa bir makine çevirisi künyesi bulunur: metnin bu bilgisayardaki
 hangi yerel modelle çevrildiğini, gözden geçirilmemiş bir taslak olduğunu,
@@ -473,10 +549,11 @@ yoktur). Makine çevirisini kamuya açık bir yerde paylaşacaksanız künyeyi
 silmeyin ve kullandığınız modelin lisansındaki koşullara bakın (lisans
 metinlerinin bağlantıları: Bölüm 13).
 
-Kalite beklentisi için baştaki dürüst nota bakın: bu yolun çıktısı ön okuma
-ve taslak içindir. Kalite denetiminin eşikleri HY-MT 1.5 7B'ye göre ayarlıdır;
-başka bir modelle çevrilen ilk kitapta `qc_report.txt` dosyasını gözden
-geçirin.
+Kalite beklentisi için baştaki dürüst nota bakın: kalite seçilen modele
+bağlıdır ve çıktı gözden geçirilmemiş makine çevirisidir. Kalite
+denetimi her modelde aynı kurallarla çalışır; her çeviriden sonra kitap
+klasöründeki `qc_report.txt` dosyasını, özellikle "KAYIPSIZLIK DENETİMİ"
+bölümünü gözden geçirin (Bölüm 7).
 
 ### 6.1. Dil denetimi
 
@@ -514,13 +591,19 @@ olduğunda kullanılır.
 
 ### 6.2. Model seçimi
 
-- **Önerilen model HY-MT 1.5 7B:** en çok sınanan model budur; kalite
-  denetiminin eşikleri de onun çıktısına göre ayarlıdır. DMG kurulumunda
-  Bileşenler ekranından, kaynak koddan kurulumda Bölüm 2.6'daki komutla
-  kurulur.
-- **Diğer kaynaklar (beta, daha az sınandı):** MLX klasörü (`models/`
-  altında), Ollama, LM Studio (ve llama.cpp sunucusu gibi OpenAI uyumlu yerel
-  sunucular) ve GGUF dosyası (`models/` altında). Hazırlık:
+- **Önerilen model Hy-MT2 7B** (kimliği `hymt2-7b`): en çok sınanan model
+  budur. DMG kurulumunda Bileşenler ekranından, kaynak koddan kurulumda Bölüm
+  2.6'daki komutla kurulur. Tam (bf16) sürümü en az 32 GB bellek ister
+  (Bölüm 1.1).
+- **16–24 GB'lık Mac için Hy-MT2 7B 8 bit** (kimliği `hymt2-7b-8bit`):
+  aynı modelin daha az bellek isteyen sürümü; kuruluysa listede "Hy-MT2 7B 8
+  bit" diye görünür. Kurulumu: Bölüm 2.7. Kalite farkı ölçülmedi.
+- **Diğer kaynaklar:** MLX klasörü (`models/` altında), Ollama, LM Studio (ve
+  llama.cpp sunucusu gibi OpenAI uyumlu yerel sunucular) ve GGUF dosyası
+  (`models/` altında). Bu kaynaklar desteklenir; boru hattı (kalite denetimi,
+  kayıpsızlık denetimi, dizgi) her modelde aynı çalışır, çeviri kalitesi ise
+  seçilen modele bağlıdır. Daha az bellekli Mac'te başka bir küçük ya da
+  nicemlenmiş model de bu kaynaklardan seçilebilir. Hazırlık:
   [`docs/YENI_MODEL_EKLEME.md`](YENI_MODEL_EKLEME.md).
 - **Taranan tek klasör `models/`** (DMG kurulumunda `veri/models/`, Bölüm
   2.5): LM Studio'nun ya da Hugging Face'in indirme klasörleri taranmaz;
@@ -549,12 +632,35 @@ olduğunda kullanılır.
   "düşünen model; yavaş olabilir" notu çıkar. Ayrıntı: [`docs/YENI_MODEL_EKLEME.md`](YENI_MODEL_EKLEME.md),
   Bölüm 6.
 - **Çeviri belleği model başına ayrıdır:** her model yalnızca kendi önceki
-  çevirilerini kullanır; HY-MT'nin mevcut kayıtları olduğu gibi korunur.
+  çevirilerini kullanır; eski HY-MT 1.5 kurulumlarının kayıtları olduğu gibi
+  korunur, Hy-MT2 onları görmez.
 - **Yalnızca bu bilgisayar:** Ollama, LM Studio ve diğer sunuculara yalnızca
   yerel adresle (`127.0.0.1`, `localhost`, `::1`) bağlanılır.
 - **Model çeviri sırasında kullanılamaz hâle gelirse** (ör. sunucu kapandı)
   iş çıkış kodu 5 ile biter ve arayüz "Seçili model kullanılamadı; nedeni
-  aşağıda." iletisini gösterir.
+  aşağıda." iletisini gösterir. Bitmiş parçalar kaybolmaz; iş Bölüm 6.3'teki
+  gibi kaldığı yerden sürdürülebilir.
+
+### 6.3. Kaldığı yerden devam ve baştan çeviri
+
+Çeviri yarıda kaldıysa (iptal, kapanan uygulama, kopan sunucu) kitap yeniden
+seçildiğinde kart bunu "Bu kitabın çevirisi yarıda kalmış (…)" diye, yarım
+işin modeli ve son kayıt anıyla yazar; çeviri bitmiş ama kalite denetimi ve
+dizgi yarıda kalmışsa bunu ayrıca söyler. **"Çevir"**in yerinde iki düğme
+çıkar:
+
+- **"Kaldığı yerden devam":** bitmiş parçalar çeviri belleğinden gelir,
+  modele yalnız kalan parçalar gider; çeviri bitmişse kalite denetimi ve
+  dizgiden devam edilir. Kitap sözlüğü korunur. Devam yalnızca **aynı
+  modelle** olur, iki modelin çevirisi karışmasın diye: başka bir model
+  seçiliyse düğme soluk kalır ve kart nedenini yazar.
+- **"Baştan çevir":** çeviri belleğini okumadan kitabı seçili modelle baştan
+  çevirir; bütün parçalar modele gider. Kitap sözlüğü korunur.
+
+Komut satırındaki karşılıkları `--resume` ve `--bastan`'dır (Bölüm 9.2).
+Klasördeki çeviri başka bir modelle yapılmışsa `--resume` hiçbir dosyaya
+dokunmadan **çıkış kodu 6** ile durur; arayüz "Kaldığı yerden devam
+edilmedi: klasördeki çeviri başka bir modelle yapılmış." der.
 
 ## 7. İlerleme, iptal ve sonuç
 
@@ -569,6 +675,22 @@ olduğunda kullanılır.
   kaldı" iletisi çıkar. PDF yine açılabilir; ayrıntı kitap klasöründeki
   `qc_report.txt` dosyasındadır. TeX yolunda sık neden, çeviride bir başlığın
   ya da ortamın düşmesi ya da metnin bir kısmının çevrilmeden kalmasıdır.
+- **Kayıpsızlık denetimi:** `qc_report.txt`'teki "KAYIPSIZLIK DENETİMİ"
+  bölümü, kanıtı bulunan her içerik kaybını (ör. atlanmış paragraf, sayıya
+  dönmüş formül) ve kaynakta olmayan eklenmiş içeriği (ör. modelin ön sözü
+  ya da açıklama notu) konumuyla yazar: bölüm, çeviri satırı, kaynak satırı ve
+  kaynaktan bir parça. Tek bir kayıp, kitap uzunluğundan bağımsız olarak
+  puanı eşiğin altına indirir. Sayfalama artıkları (sayfa numarası, sızmış üst
+  bilgi, devam eden tablonun yinelenen başlığı) ayrı sayılır ve puanı
+  etkilemez. Kayıp ya da artık yoksa bölüm yazılmaz.
+- **Kayıp onarımı (yerel model ile çeviride):** Denetimin kaybını bulduğu
+  paragraf, çeviriden sonra kaynağından yeniden çevrilir (en çok üç farklı
+  bölmeyle). Yeni çeviri ancak aynı denetimi geçerse eskisinin yerine yazılır;
+  onarılamayan kayıp raporda kalır. Tablo, şekil, başlık ve kod bloğu
+  kayıpları ile ayrı satır denklemi içeren ya da ona komşu paragraflar
+  onarılmaz. Onarımın süresi sınırlıdır
+  (kitap başına en çok 15 dakika); sonucu `pipeline.log`'da "Kayıp onarımı"
+  satırlarında yazar.
 - **Hata:** Hata iletisi ve "Son çıktı" bölümünde işin son satırları
   gösterilir. Tam kayıt kitap klasöründeki `pipeline.log` dosyasındadır.
   Seçili çeviri modeli kullanılamadıysa (çıkış kodu 5) ileti bunu söyler ve
@@ -577,10 +699,16 @@ olduğunda kullanılır.
 ## 8. Araçlar
 
 - **Terimler:** Seçili kitabın kendi sözlüğünü (kitap klasöründeki
-  `glossary_shared.tsv`; bkz. Bölüm 8.1) gösterir. Kaynak dildeki terimde ya
-  da Türkçe karşılıkta arar; tam eşleşme yoksa en yakın terimi benzerlik
-  oranıyla önerir. Sözlükteki terim sayısı da yazılır. Kitap seçilmemişse ya
-  da kitabın sözlüğü henüz yoksa sekme bunu söyler.
+  `glossary_shared.tsv`; bkz. Bölüm 8.1) gösterir ve düzenletir: tabloda
+  karşılığı değiştirin, satır silin ya da yeni satır ekleyin, sonra
+  **"Sözlüğü kaydet"**e basın. Kaydedilen sözlük çeviride üzerine yazılmadan
+  kullanılır. Çeviri başladıktan sonra değiştirirseniz bitmiş parçalar eski
+  karşılığı korur; yeni karşılığın bütün kitaba girmesi için **"Baştan
+  çevir"**i kullanın (Bölüm 6.3). İş sürerken sözlük düzenlenemez. Arama
+  kutusu kaynak dildeki terimde ya da Türkçe karşılıkta arar; tam eşleşme
+  yoksa en yakın terimi benzerlik oranıyla önerir (arama sonucu yalnız
+  gösterilir, düzenlemek için aramayı temizleyin). Kitap seçilmemişse ya da
+  kitabın sözlüğü henüz yoksa sekme bunu söyler.
 - **Bellek:** Çeviri belleğindeki kayıt ve onaylı kayıt sayısını gösterir;
   yazdığınız metne benzeyen kayıtları (en çok beş) kaynak ve çevirisiyle
   listeler. Bu sekme belleğe yalnızca bakar, bir şey değiştirmez.
@@ -603,20 +731,32 @@ dilindedir. İki yol aynı biçimi kullanır.
   kitaba özel `CEVIRI_TALIMATI.md` gereği çeviriden önce kitabın tekrar eden
   teknik terimlerini (50–100 terim) bu dosyaya yazar ve bütün parçalarda
   kullanır. Kendiniz çeviriyorsanız aynı dosyayı siz de tutabilirsiniz.
-- **Yerel model ile çevir:** Kitap klasöründe sözlük yoksa uygulama, çeviri
-  bittikten sonra kitabın sık geçen terimlerini kaynak dilde (altı dilin
-  hepsinde) çıkarır, her terimi bir kez, geçtiği cümleyle birlikte seçili
-  modele çevirtir ve dosyaya yazar. Kaynak dili İngilizce olan kitapta, elle
-  doğrulanmış başlangıç terimlerinden (`glossary/curated.json`) kitapta
-  geçenler önce gelir. Ardından çeviri bu sözlükle denetlenir ("Sözlük
-  geçişi" fazı): çıktıda özgün dilinde kalmış terim sözlükteki karşılığıyla
+- **Yerel model ile çevir (sözlük önce):** Kitap klasöründe sözlük yoksa
+  uygulama, çeviriden **önce** kitabın sık geçen terimlerini kaynak dilde
+  (altı dilin hepsinde) çıkarır, her terimi bir kez, geçtiği cümleyle
+  birlikte seçili modele çevirtir ve dosyaya yazar. Kaynak dili İngilizce
+  olan kitapta, elle doğrulanmış başlangıç terimlerinden
+  (`glossary/curated.json`) kitapta geçenler önce gelir. Çeviri sırasında
+  bir parçada geçen terimler karşılıklarıyla birlikte modele verilir. Çeviri
+  bittikten sonra metin bu sözlükle ayrıca denetlenir ("Sözlük geçişi"
+  fazı): çıktıda özgün dilinde kalmış terim sözlükteki karşılığıyla
   değiştirilir; aynı terimin farklı çevrildiği yerler kalite raporunda düşük
   önemli uyarı olarak görünür. Model terimleri çeviremezse sözlük yazılmaz,
   bir sonraki çeviride yeniden denenir.
+- **Sözlük raporu:** Sözlük kurulurken modelin bozuk, cümle hâlinde, başka
+  dilde ya da sözlüğün kendisiyle çelişen karşılıkları elenir. Eleme
+  nedenleriyle birlikte kitap klasöründeki `glossary_shared.rapor.json`
+  dosyasına yazılır; sözlük dosyasının biçimi değişmez.
+- **"Sözlüğü hazırla":** Kartın bu düğmesi (komut satırında
+  `--sozluk-hazirla`) yalnız kitap sözlüğünü seçili modelle hazırlar, çeviri
+  yapmaz. Sözlüğü Terimler sekmesinde gözden geçirip düzeltin, sonra
+  çeviriyi başlatın: düzenlediğiniz sözlük çeviride üzerine yazılmadan
+  kullanılır.
 - **Var olan sözlük korunur:** Dosya zaten varsa (sizin, TeX yolunun ya da
   önceki bir çevirinin yazdığı) üzerine yazılmaz, olduğu gibi kullanılır.
   Sözlüğü elle düzeltirseniz sonraki çeviride sözlük geçişi ve kalite
-  denetimi düzelttiğiniz karşılıkları kullanır.
+  denetimi düzelttiğiniz karşılıkları kullanır. Sözlük başka bir kaynak
+  dosya için hazırlanmışsa Terimler sekmesi bunu uyarır.
 
 ## 9. Komut satırı (kaynak koddan kurulumda)
 
@@ -664,13 +804,15 @@ Sık kullanılan seçenekler:
 | `--name "Kitap Adı"` | Çıktı klasörünün ve PDF'nin adı (varsayılan: dosya adından) |
 | `--output-dir DİZİN` | Çıktı klasörü (varsayılan: `output/<ad>/`) |
 | `--book-type {science,philosophy,novel}` | Kitap türü (`science`: bilim ve teknik, `philosophy`: felsefe ve kişisel gelişim, `novel`: roman); türe göre kuralları (ör. kalite denetimi) etkiler (varsayılan: kendiliğinden tespit) |
-| `--resume` | Çökme sonrasında kaldığı yerden devam eder |
+| `--resume` | Kesilen çeviriyi kaldığı yerden sürdürür: bitmiş parçalar çeviri belleğinden gelir, modele yalnız kalan parçalar gider; çeviri bitmişse kalite denetimi ve dizgiden devam edilir. Yalnızca aynı modelle; klasördeki çeviri başka bir modelle yapılmışsa hiçbir dosyaya dokunmadan çıkış kodu 6 ile durur (Bölüm 6.3) |
+| `--bastan` | Kitabı baştan çevirir: çeviri belleği okunmaz, bütün parçalar modele gider. Çıkarım ve kitap sözlüğü yeniden kullanılır. `--resume` ile birlikte verilemez |
+| `--sozluk-hazirla` | Yalnızca kitap sözlüğünü (`glossary_shared.tsv`) hazırlar ve durur; çeviri yapmaz. Klasörde sözlük varsa yeniden kurulmaz (Bölüm 8.1) |
 | `--skip-qc` | Kalite denetimi ve AutoFix fazını atlar (önerilmez; kitap sözlüğü de çıkarılmaz) |
 | `--extract-only` | Yalnızca çıkarım yapar |
 | `--skip-compile` | Yalnızca çevrilmiş `.tex` üretir, PDF derlemez |
 | `--no-epub-output` | EPUB kaynaklı kitapta Türkçe EPUB üretmez |
 | `--batch dosya1 dosya2 ...` | Birden çok kitabı sırayla işler |
-| `--mt-engine KİMLİK` | Çeviri modelini seçer (varsayılan `hymt-7b`). Biçimler: `mlx:<klasör>`, `gguf:<dosya>`, `ollama:<model>`, `lmstudio:<model>`, `openai:<adres>\|<model>`; ayrıntı `docs/YENI_MODEL_EKLEME.md`. Arayüzün son seçimini okumaz |
+| `--mt-engine KİMLİK` | Çeviri modelini seçer (varsayılan `hymt2-7b`, Hy-MT2 7B). Biçimler: `mlx:<klasör>`, `gguf:<dosya>`, `ollama:<model>`, `lmstudio:<model>`, `openai:<adres>\|<model>`; ayrıntı `docs/YENI_MODEL_EKLEME.md`. Arayüzün son seçimini okumaz |
 | `--dil-kontrolu-yok` | Kaynak dilin iki kapısını birden (çıkarımdan önceki ön kapı ve çıkarımdan sonraki tam kapı) atlar ve kaynağı İngilizce varsayar. Yalnızca dil tespiti yanlışsa, yani kitabın dili aslında destekleniyorken kullanılır (başka bir dil için `--kaynak-dil`); arayüzde yoktur (bkz. Bölüm 6.1) |
 | `--kaynak-dil KOD` | Kitabın kaynak dilini elle verir: `en`, `de`, `ru`, `fr`, `es` ya da `it`. İki dil kapısını da atlar; arayüzdeki karşılığı kartın **Kaynak dil** listesidir (bkz. Bölüm 6.1) |
 
@@ -697,7 +839,8 @@ model gerektirmeyen TeX yolu önerilir.
 | 2 | Derleme başarısız; ya da kitap TeX yoluyla çevrildiği için yerel model çeviriyi reddetti |
 | 3 | Kalite denetimi eşiğin altında (PDF yine üretilir) |
 | 4 | Kaynak dil bu yolda desteklenmiyor: dil kapısı işi çeviri başlamadan durdurdu (Bölüm 6.1) |
-| 5 | Seçili çeviri modeli kullanılamıyor: kimlik geçersiz, klasör ya da dosya yok, sunucu kapalı, model sunucuda yok, llama-cpp-python kurulu değil, bu Mac'in belleği yerel model için yetersiz ya da model bu Mac'e sığmıyor (Bölüm 1.1), çeviri sırasında sunucu bağlantısı koptu (Bölüm 6.2) ya da düşünen model parçaların çoğunda cevap üretemedi (Bölüm 6.2) |
+| 5 | Seçili çeviri modeli kullanılamıyor: kimlik geçersiz, klasör ya da dosya yok, sunucu kapalı, model sunucuda yok, llama-cpp-python kurulu değil, bu Mac'in belleği yerel model için yetersiz ya da model bu Mac'e sığmıyor (Bölüm 1.1), çeviri sırasında sunucu bağlantısı koptu ya da sunucu art arda zaman aşımına düştü, yani yanıt vermiyor ya da aşırı yavaş (Bölüm 6.2), ya da düşünen model parçaların çoğunda cevap üretemedi (Bölüm 6.2) |
+| 6 | `--resume` başka modelin çevirisini sürdüremez: klasördeki çeviri başka bir modelle yapılmış ya da onunla yarım kalmış. Hiçbir dosyaya dokunulmaz; aynı modelle `--resume` ya da `--bastan` ile baştan çevir |
 | 130 | Kullanıcı kesti (`Ctrl+C`) |
 
 ## 10. Kitap klasörü
@@ -716,6 +859,9 @@ Her kitap kendi klasöründe toplanır: kaynak koddan kurulumda
 ├── kitap.json                kitap kimliği (TeX yolu)
 ├── CEVIRI_TALIMATI.md        bu kitaba özel çeviri talimatı (TeX yolu)
 ├── glossary_shared.tsv       kitap sözlüğü (Bölüm 8.1)
+├── glossary_shared.rapor.json  sözlük kurulumunun raporu: elenen terimler ve nedenleri (yerel model)
+├── ocr_onarim.json           taranmış kitapta OCR onarımları ve şüpheli yerler (varsa)
+├── matematik_supheli.json    kaynak PDF'yle uyuşmayan formüller (PDF kaynağında)
 ├── source/                   ara LaTeX dosyaları ve görseller
 ├── compiled/                 derlenmiş PDF
 ├── <kitap_adı>_TR.pdf        Türkçe PDF (TeX yolu)
@@ -730,17 +876,18 @@ Her kitap kendi klasöründe toplanır: kaynak koddan kurulumda
 | macOS uygulamayı açmıyor (tanınmayan geliştirici uyarısı) | Uygulama imzasızdır; Bölüm 2.2'deki adımları izleyin: Finder'da sağ tık → Aç; macOS 15 ve sonrasında Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç. |
 | Açılış ekranında "Kitapçevir'i Uygulamalar klasörüne taşıyıp oradan açman önerilir." | Uygulama DMG'nin içinden ya da taşınmadan açıldı. Uygulamayı Uygulamalar klasörüne sürükleyip oradan açın. |
 | Sihirbaz: "Datalab model lisansı kabul edilmeden kurulum sürdürülemez" | PDF desteği zorunlu bileşendir ve modelleri olmadan çalışmaz. Kurulumu sürdürmek için lisansı okuyup kabul edin. |
-| Sihirbaz: "Boş disk: … Yetmiyor: … daha gerekiyor." | Yer açın ya da isteğe bağlı bileşenleri (ör. HY-MT) seçmeden kurun; onları sonra Bileşenler ekranından ekleyebilirsiniz. |
+| Sihirbaz: "Boş disk: … Yetmiyor: … daha gerekiyor." | Yer açın ya da isteğe bağlı bileşenleri (ör. Hy-MT2 7B) seçmeden kurun; onları sonra Bileşenler ekranından ekleyebilirsiniz. |
 | Sihirbaz: "Bağlantı yok." | İnternet bağlantısını açıp "Yeniden dene"ye basın. Yarım inen dosyalar saklanır. |
-| Sihirbazda HY-MT seçilemiyor ("Bu Mac yerel model için yetersiz" ya da "bu Mac'e sığmaz") | Bu Mac'in belleği HY-MT'ye yetmiyor (Bölüm 1.1). "PDF'den TeX çıkar" yolunu kullanın. |
+| Sihirbazda Hy-MT2 7B seçilemiyor ("Bu Mac yerel model için yetersiz" ya da "bu Mac'e sığmaz") | Bu Mac'in belleği Hy-MT2 7B'nin tam sürümüne yetmiyor; en az 32 GB gerekir (Bölüm 1.1). 16–24 GB'lık Mac'te sihirbaz 8 bit sürümü önerir: kurulum bitince Bölüm 2.7'deki komutla kurun. Başka bir modeli de kendiniz ekleyebilirsiniz (Bölüm 6.2) ya da "PDF'den TeX çıkar" yolunu kullanın. |
 | "Kurulum başlatılamadı" ekranı | Ekrandaki iletiyi ve günlüğü okuyun ("Göster" günlük dosyasını açar). Günlükler `~/Library/Logs/Kitapçevir/` altındadır. |
 | Arayüz "yalnızca macOS'ta çalışır" ya da "Apple Silicon (M serisi) bir Mac ister" yazıp duruyor | Kitapçevir yalnızca Apple Silicon Mac'te çalışır. Kaynak koddan kurulumda Apple Silicon Mac'te bile bu ileti çıkıyorsa Python Rosetta altında (x86_64) çalışıyordur; sanal ortamı arm64 Python ile yeniden kurun. |
-| "Çevir" düğmesi soluk, seçili model "kullanılamaz" | Nedeni kartta yazar. HY-MT kurulu değilse DMG kurulumunda Bileşenler ekranından indirin; kaynak koddan kurulumda Bölüm 2.6'daki `mlx_lm.convert` komutunu çalıştırın. Diğer modeller için `docs/YENI_MODEL_EKLEME.md`, Bölüm 8. |
+| "Çevir" düğmesi soluk, seçili model "kullanılamaz" | Nedeni kartta yazar. Hy-MT2 7B kurulu değilse DMG kurulumunda Bileşenler ekranından indirin; kaynak koddan kurulumda Bölüm 2.6'daki indirme komutunu çalıştırın. Diğer modeller için `docs/YENI_MODEL_EKLEME.md`, Bölüm 8. |
 | Ollama ya da LM Studio modeli listede yok | Sunucu kapalıdır; kartta durumu yazar. Ollama uygulamasını açın (ya da `ollama serve`) veya LM Studio'da yerel sunucuyu başlatın (`lms server start`), sonra "Modelleri tara". LM Studio'da model yüklü değilse ve isteğe bağlı yükleme (Just-in-Time) kapalıysa model listelenmez. Sunucu varsayılandan farklı bir portta çalışıyorsa adresi `config/mt_sources.json`'a yazın (`docs/YENI_MODEL_EKLEME.md`, Bölüm 5.1). |
 | Başka klasördeki bir model (ör. LM Studio'nun indirdiği) listede yok | Yalnızca `models/` taranır; `models/` altına sembolik bağ koyun: `ln -s <asıl klasör> models/<ad>` (DMG kurulumunda hedef klasör `~/Library/Application Support/Kitapçevir/veri/models/`). |
 | GGUF dosyası "kullanılamaz", kurulum komutu yazıyor | llama-cpp-python kurulu değil (isteğe bağlıdır). DMG kurulumunda Bileşenler ekranından GGUF desteğini indirin; kaynak koddan kurulumda Bölüm 2.6'daki komutla kurun ya da dosyayı Ollama / LM Studio üzerinden kullanın. |
-| Çeviri çıkış kodu 5 ile bitti, "Seçili model kullanılamadı; nedeni aşağıda." | Model çeviriden önce ya da çeviri sırasında kullanılamaz hâle geldi (sunucu kapalı, model yok, bağlantı koptu). Nedeni iletinin altında ve `pipeline.log`'da yazar; sorunu giderip "Modelleri tara" ile yeniden deneyin. |
-| "Bu model düşünmesini bitirip çeviri üretemiyor: …" (çıkış kodu 5) | Düşünmesi kapatılamayan model parçaların çoğunda düşünme payını doldurup cevap vermedi (Bölüm 6.2). İletide önerilen modeli (HY-MT 1.5 7B) ya da düşünmeyen başka bir model seçin. |
+| Çeviri çıkış kodu 5 ile bitti, "Seçili model kullanılamadı; nedeni aşağıda." | Model çeviriden önce ya da çeviri sırasında kullanılamaz hâle geldi (sunucu kapalı, model yok, bağlantı koptu, sunucu art arda yanıt vermedi). Nedeni iletinin altında ve `pipeline.log`'da yazar; sorunu giderip "Modelleri tara" ile yeniden deneyin. Çeviri yarıda kaldıysa "Kaldığı yerden devam" bitmiş parçaları yeniden çevirmez (Bölüm 6.3). |
+| "Kaldığı yerden devam edilmedi: klasördeki çeviri başka bir modelle yapılmış." (çıkış kodu 6) | Yarım iş başka bir modelle yapılıyordu; iki modelin çevirisi karışmasın diye devam yalnız aynı modelle olur. Hiçbir dosyaya dokunulmadı. Aynı modeli seçin ya da "Baştan çevir"i kullanın (komut satırında `--bastan`). |
+| "Bu model düşünmesini bitirip çeviri üretemiyor: …" (çıkış kodu 5) | Düşünmesi kapatılamayan model parçaların çoğunda düşünme payını doldurup cevap vermedi (Bölüm 6.2). İletide önerilen modeli (Hy-MT2 7B) ya da düşünmeyen başka bir model seçin. |
 | "Yalnız bu bilgisayardaki sunuculara bağlanılır; …" | Başka bir bilgisayardaki sunucu desteklenmez; adres `127.0.0.1`, `localhost` ya da `::1` olmalı. |
 | "2 · Çevrilmiş TeX'i derle" soluk | Çeviri, `EXPORT.tex` ile aynı klasörde tam olarak `EXPORT_TR.tex` adıyla durmalıdır. Dosya kaydedildikten sonra düğme birkaç saniye içinde kendiliğinden açılır; açılmazsa sol kenardaki **Kitap adı**nın TeX'i çıkarırken kullandığınızla aynı olduğuna bakın. |
 | Kitap yüklenmiyor, boyut sınırı iletisi çıkıyor | Yükleme sınırı 500 MB'tır. Daha büyük kitaplar için kaynak koddan kurulumda komut satırını kullanın. |
@@ -755,7 +902,7 @@ Her kitap kendi klasöründe toplanır: kaynak koddan kurulumda
 | `[Dictionary] Sözlük bulunamadı` uyarısı | Zararsızdır; `data/dictionary/` isteğe bağlıdır. |
 | Çeviri sırasında bellek baskısı | Diğer uygulamaları kapatın, Ollama / LM Studio'da yüklü kullanılmayan modelleri boşaltın; bellek gereksinimi için Bölüm 1.1'e bakın. |
 | "Bu Mac yerel model için yetersiz: en az … GB kullanılabilir bellek gerekir, bu Mac'te … GB." ("Yerel model ile çevir" kartı kapalı) | Bu Mac 4 bit bir 7B modeli bile rahat çalıştıramaz (Bölüm 1.1). Model gerektirmeyen "PDF'den TeX çıkar" yolunu kullanın. |
-| Model listede "bu Mac'e sığmaz (gerekli ~… GB, kullanılabilir … GB)" | Modelin tahmini gereksinimi bu Mac'in kullanılabilir belleğini aşıyor. Daha küçük ya da daha çok nicemlenmiş (ör. 4 bit) bir model seçin (`docs/YENI_MODEL_EKLEME.md`). |
+| Model listede "bu Mac'e sığmaz (gerekli ~… GB, kullanılabilir … GB)" | Modelin tahmini gereksinimi bu Mac'in kullanılabilir belleğini aşıyor (Hy-MT2 7B'nin tam sürümü en az 32 GB'lık Mac ister). Hy-MT2 7B için "Bu Mac için Hy-MT2 7B 8 bit önerilir" yazıyorsa 8 bit sürümü kurun (Bölüm 2.7). Başka bir modelde daha küçük ya da daha çok nicemlenmiş (ör. 4 bit) bir model seçin (`docs/YENI_MODEL_EKLEME.md`). |
 
 ## 12. Testler (geliştiriciler için)
 
@@ -787,17 +934,18 @@ lisans metinleridir:
 - **PyMuPDF** (GNU AGPL-3.0 ya da Artifex ticari lisansı) ve **EbookLib**
   (GNU AGPL-3.0-or-later). Kaynak kodları ve lisans metinleri:
   https://github.com/pymupdf/PyMuPDF ve https://github.com/aerkalov/ebooklib.
-- **HY-MT 1.5 7B** (isteğe bağlı): Tencent HY Community License; metin:
-  https://huggingface.co/tencent/HY-MT1.5-7B (`License.txt`). Kitapçevir
-  bağımsız bir projedir; Tencent ile bağlantılı değildir, Tencent tarafından
-  desteklenmez ya da onaylanmaz.
+- **Hy-MT2 7B** (isteğe bağlı çeviri modeli, Tencent): Apache-2.0; metin
+  modelle birlikte iner (`LICENSE.txt`), model sayfası:
+  https://huggingface.co/tencent/Hy-MT2-7B. Kitapçevir bağımsız bir
+  projedir; Tencent ile bağlantılı değildir, Tencent tarafından desteklenmez
+  ya da onaylanmaz.
 - **TeX:** tectonic (MIT; https://github.com/tectonic-typesetting/tectonic);
   tectonic'in indirdiği TeX paketleri ve MacTeX, TeX Live bileşenlerinin
   kendi özgür lisanslarıyla gelir.
 
 Bileşenler ekranındaki **Lisanslar** bağlantısı uygulamanın lisans klasörünü
-açar: Kitapçevir'in GPL metni, kaynak kodu bağlantıları, Datalab ve Tencent
-lisanslarının resmî metinleri, DMG'deki Python'un (python-build-standalone;
+açar: Kitapçevir'in GPL metni, kaynak kodu bağlantıları, Datalab model
+lisansının resmî metni, standart lisans metinleri (Apache-2.0 dahil), DMG'deki Python'un (python-build-standalone;
 içine derlenen OpenSSL, SQLite, Tcl/Tk gibi kitaplıklar dahil) ve kurulumda
 inen uv, tectonic ve GGUF bileşenlerinin kendi lisans dosyaları; `00_OKU.txt`
 hepsini sıralar. Kurulan Python paketlerinin lisansları kendi `*.dist-info`

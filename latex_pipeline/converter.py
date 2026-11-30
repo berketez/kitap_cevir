@@ -30,7 +30,8 @@ from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 from latex_pipeline import kod_vurgu, marker_onarim, pdf_metin_onarim, vurgu_onarim
-from latex_pipeline import kutu_onarim
+from latex_pipeline import kiril_indis, kutu_onarim, matematik_bekci, matematik_onarim
+from latex_pipeline import ocr_cop, ocr_rapor
 from latex_pipeline.config import PipelineConfig
 from latex_pipeline.patterns import (
     ALTAD_MARKER,
@@ -1125,6 +1126,50 @@ def _html_varliklarini_coz(markdown: str) -> str:
     return "".join(parcalar)
 
 
+# Marker'ın düz yazdığı tek başına κ / δ simgesi matematik harfine çevrilir;
+# komşusu Yunan harfi (Yunan ve Kıpti, Genişletilmiş Yunan blokları) ya da
+# birleşen aksan olan harf bir Yunanca sözcüğün parçasıdır, dokunulmaz.
+_GREEK_NEIGHBOUR = "Ͱ-Ͽἀ-῿̀-ͯ"
+_LONE_GREEK_SYMBOL_RE = re.compile(
+    f"(?<![{_GREEK_NEIGHBOUR}])[κδ](?![{_GREEK_NEIGHBOUR}])")
+_LONE_GREEK_SYMBOL_MATH = {"κ": "$\\kappa$", "δ": "$\\delta$"}
+
+# Satır içi kod parçası (`…`; ``_html_varliklarini_coz`` ile aynı tanım).
+# HTML ön işlemesi kod parçasının içine girmez: belirtece alınır, sonra
+# aynen geri yazılır. Kod çitleri (```…```) eşleşmesin diye önce onlar
+# tanınır ve OLDUĞU GİBİ bırakılır (çitteki işleyiş değişmez: Marker'ın
+# "</pre>" sarmalayıcı artığı orada silinmeye devam eder). Belirteç,
+# metinde ve öteki nöbetçilerde (\x00, \x02) geçmeyen \x03 ile çevrilidir
+# ve kod parçasının ters tırnaklarını korur: HTML adımları belirtecin
+# komşusunu özgün metindeki gibi "`" görür (ör. "`ABC`<sup>2</sup>"
+# dipnot işareti olarak tanınmaya devam eder).
+_KOD_PARCASI_RE = re.compile(r"(```.*?```)|`[^`\n]+`", re.DOTALL)
+_KOD_BELIRTECI = "`\x03K{}\x03`"
+_KOD_BELIRTECI_RE = re.compile("`\x03K(\\d+)\x03`")
+
+
+def _stash_code_spans(text: str) -> Tuple[str, List[str]]:
+    """Satır içi kod parçalarını belirtece al (kod çitlerine dokunmaz)."""
+    spans: List[str] = []
+    if "`" not in text:
+        return text, spans
+
+    def _al(m: "re.Match[str]") -> str:
+        if m.group(1) is not None:
+            return m.group(0)
+        spans.append(m.group(0))
+        return _KOD_BELIRTECI.format(len(spans) - 1)
+
+    return _KOD_PARCASI_RE.sub(_al, text), spans
+
+
+def _restore_code_spans(text: str, spans: List[str]) -> str:
+    """``_stash_code_spans``'ın belirteçlerini özgün kodla değiştir."""
+    if not spans:
+        return text
+    return _KOD_BELIRTECI_RE.sub(lambda m: spans[int(m.group(1))], text)
+
+
 def _protect_and_escape(text: str) -> str:
     """
     Escape TeX-special characters in *text* while leaving math spans intact.
@@ -1280,6 +1325,105 @@ _PAREN_MATH_SUP_RE = re.compile(
 # Ayraç içinin düzyazı denetimi için açılış ayracı en çok bu kadar karakter
 # geride aranır (ölçülen en uzun örnekte ayraç ~110 karakter).
 _PAREN_PROSE_MAX = 300
+# C5/B-20 (2026-11-11): noktalamadan sonra tek başına matematik üst simgesi
+# (Marker: "турбинах.  $^1$"); ardından düzyazı, noktalama ya da satır sonu.
+# Tabansız (yalnız üst simgeden oluşan) matematik formül değil işarettir.
+# Noktalamasız "км $^3$" (birim üssü) aday DEĞİL; kapanan ayraçtan sonrakini
+# (FX1) _PAREN_MATH_SUP_RE ayraç içi düzyazı denetimiyle ele alır.
+_MATH_SUP_MARK_RE = re.compile(
+    r"(?<=[.,;:!?»”\"])[ \t]*\$[ \t]*(?:\{\})?\^[ \t]*\{?[ \t]*"
+    r"(\d{1,3}|\\?\*{1,3}|[†‡§¶])[ \t]*\}?[ \t]*\$"
+    r"(?=[ \t]+[^\W\d_]|[.,;:][ \t]|[ \t]*$)")
+# C5/B-20: sözcüğe bitişik KAÇIŞLI yıldız ("теплоты\* запишется"; JRD).
+# Kaçışsız "*" Markdown vurgusudur, aday değil.
+_STAR_MARK_RE = re.compile(r"(?<=[^\W\d_]{2})(\\\*)(?=[ \t]+[^\W\d_]|[.,;:][ \t]|[ \t]*$)")
+
+
+# C5/B-15 (2026-11-11): ön bölgedeki kitap adı (\chapter*) ile İçindekiler /
+# ilk bölüm arasındaki kısa satırlar (Marker başlık sayfasının alt başlıkları:
+# "Leitung, Speicherung und Zeitverhalten", "Ein Lehrbuch für …"). Eskiden düz
+# paragraf basılıyordu (başlıktan sonraki girintisiz, ikincisi girintili);
+# artık tek ortalı blok. center ortamının açılış/kapanışı çeviride modele
+# gitmez (translator _INLINE_CMD_STASH_RE), satırlar çevrilir.
+ALT_BASLIK_EN_COK_SATIR = 4
+ALT_BASLIK_EN_UZUN = 150
+_ON_BOLGE_SONU_RE = re.compile(
+    r"\\(?:tableofcontents|mainmatter|chapter\{|part\{)")
+_KITAP_ADI_RE = re.compile(r"^\\chapter\*\{[^\n]*\}[^\n]*$", re.MULTILINE)
+
+# Yeniden kurulan başlık sayfasının satır biçimleri (boyut sırası: kitap adı
+# > alt başlık > yazar). "Yerel model ile çevir" çevirmeni
+# (translator._translate_titlepage_texts) kitap adını ve alt başlıkları bu
+# biçimlerden tanıyıp modele gönderir; yazar / kurum / yayıncı satırları
+# kaynak dilde kalır. Her satır kendi grubunda ve \par grubun içinde: çok
+# satırlı kitap adında satır aralığı punto ile uyumlu olur.
+BASLIK_SAYFASI_AD = "\\Huge\\bfseries"
+BASLIK_SAYFASI_ALT = "\\LARGE"
+BASLIK_SAYFASI_YAZAR = "\\Large"
+# Kitap adından önceki ön satırlar ("## Yazar" + "# **Kitap adı**";
+# kurum, dizi adı): en çok bu kadar dolu satır. Daha uzun ön bölge başlık
+# sayfası değildir (eski kural geçerli: ilk başlık kitap adı).
+ON_SATIR_EN_COK = 6
+# Alt başlık olamayan etiketli künye satırı ("Author: …", "Teacher: …").
+_KUNYE_ETIKETI_RE = re.compile(r"^[^\W\d_]+\s*:\s")
+_NUMARALI_BASLIK_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s")
+# Kitap adı olamayan ilk başlık: bölüm numarası, genel etiket.
+_GECERSIZ_KITAP_ADI_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)+\s|Example\s+\d|Figure\s+\d|Table\s+\d|NOTE\b|FIGURE\s+\d)",
+    re.IGNORECASE)
+
+
+def _on_satir_mi(text: str) -> bool:
+    """Başlık sayfasının kısa satırı mı (yazar, kurum, dizi adı)? Harf
+    içerir, ``ALT_BASLIK_EN_UZUN``'dan kısa; matematik, görsel, bağlantı,
+    tablo satırı değil."""
+    return (bool(text) and len(text) <= ALT_BASLIK_EN_UZUN
+            and any(c.isalpha() for c in text)
+            and "$" not in text and "![" not in text and "](" not in text
+            and "\\[" not in text and not text.startswith("|"))
+
+
+def _alt_baslik_satiri_mi(text: str) -> bool:
+    """Kitap adının altındaki alt başlık satırı mı? Kısa satır kuralına ek
+    olarak: cümle noktalamasıyla bitmez, ters bölü / e-posta / adres
+    içermez, etiketli künye satırı değil, Markdown vurgu / liste / alıntı
+    işaretiyle başlamaz (EPUB künyesindeki "*Yazar*" satırı alt başlık
+    değildir)."""
+    return (_on_satir_mi(text) and text[-1] not in ".!?;:"
+            and "\\" not in text and "@" not in text and "://" not in text
+            and not _KUNYE_ETIKETI_RE.match(text)
+            and text[0] not in "*_-+>#")
+
+
+def _title_subtitle_block(body: str) -> str:
+    """Kitap adının (ön bölgedeki ilk ``\\chapter*``) ardından gelen, her
+    biri tek satırlık, kısa, sonu cümle noktalamasıyla bitmeyen ve
+    matematik/komut içermeyen 1–ALT_BASLIK_EN_COK_SATIR paragraf bir komutla
+    (İçindekiler, bölüm) biten ön bölgede kalıyorsa ``center`` bloğu olur.
+    Metin değişmez; koşul tutmazsa gövde aynen döner."""
+    son = _ON_BOLGE_SONU_RE.search(body)
+    if son is None:
+        return body
+    m = _KITAP_ADI_RE.search(body, 0, son.start())
+    if m is None:
+        return body
+    ara = body[m.end():son.start()]
+    paragraflar = [x.strip() for x in re.split(r"\n[ \t]*\n", ara) if x.strip()]
+    if not (1 <= len(paragraflar) <= ALT_BASLIK_EN_COK_SATIR):
+        return body
+    for x in paragraflar:
+        if ("\n" in x or len(x) > ALT_BASLIK_EN_UZUN or "$" in x or "\\" in x
+                or x[-1] in ".!?;:"):
+            return body
+    blok = "\\begin{center}\n" + "\n\n".join(paragraflar) + "\n\\end{center}"
+    return body[:m.end()] + "\n\n" + blok + "\n\n" + body[son.start():]
+
+
+def _isaret_norm(isaret: str) -> str:
+    """Dipnot işaretinin karşılaştırma biçimi ("\\*" = "*")."""
+    return isaret.replace("\\", "").strip()
+
+
 # FX1: işaretten hemen önce kapanan HTML metin etiketi ("</u>³"):
 # Marker'ın altı çizili/italik metni dönüştürücüde sonradan komuta döner.
 _CLOSING_TEXT_TAG_RE = re.compile(
@@ -1381,6 +1525,52 @@ _FIGURE_CAPTION_RE = re.compile(
     r"^\s*(?:\*{1,3}|_{1,3})?\s*(?:" + xref_label_alternation(["figure"])
     + r")\s*(?P<num>\d+(?:\s?[.\-–]\s?\d+|\s\d+)*[a-z]?)(?P<after>.*)$",
     re.IGNORECASE | re.DOTALL)
+# C5/B-9 (2026-11-11): tablo altyazısı paragrafı ("Table 2.1: Orbit types",
+# "Таблица 2.1", "Tabelle 1.1: …"). Etiket sözcükleri tek kaynaktan
+# (patterns.XREF_LABEL_WORDS["table"]); numara biçimi şekildekiyle aynı.
+_TABLE_CAPTION_RE = re.compile(
+    r"^\s*(?:\*{1,3}|_{1,3})?\s*(?:" + xref_label_alternation(["table"])
+    + r")\s*(?P<num>\d+(?:\s?[.\-–]\s?\d+|\s\d+)*[a-z]?)(?P<after>.*)$",
+    re.IGNORECASE | re.DOTALL)
+# Altyazının PDF'te bulunması için karşılaştırılan baştaki en az karakter
+# (boşluksuz, normalleştirilmiş). Daha kısası ("Table 1") belgede tek değil.
+TABLO_ALTYAZI_PDF_EN_AZ = 8
+# Tablo metninin PDF'te aranan en kısa hücre parçası (normalleştirilmiş).
+TABLO_HUCRE_PDF_EN_AZ = 4
+# Altyazı ile tablo ayrı sayfadaysa uzaklığa sayfa başına eklenen pay (pt;
+# bir sayfanın yüksekliğinden büyük: aynı sayfadaki aday her zaman önce).
+TABLO_SAYFA_UZAKLIGI = 10000.0
+# Belgenin altyazı yönüne TERS yandaki adayın uzaklık çarpanı. Tablonun
+# altı ile sonraki altyazı arasındaki boşluk, altyazı ile kendi tablosunun
+# başlık satırı arasındakinden kısa olabilir (AI/ML: 19 pt'ye karşı 29 pt);
+# ters yandaki aday ancak yarı uzaklıktan da yakınsa seçilir (astro107
+# "Table 7.3": 7 pt'ye karşı 33 pt).
+TABLO_KARSI_YON_CARPANI = 2.0
+
+
+def _pdf_norm_sayfa_araligi(akis, sayfa: int) -> Tuple[Optional[int], Optional[int]]:
+    """PDF akışının normalleştirilmiş dizgisinde *sayfa*nın [ilk, son)
+    aralığı (sayfa yoksa (None, None)). Akış sayfa sırasıyla kurulur; sınırlar
+    ikili aramayla bulunur."""
+    n = len(akis.norm)
+    if not n:
+        return None, None
+
+    def sayfa_of(t: int) -> int:
+        return akis.sayfa[akis.kaynak[t]]
+
+    def ilk_buyuk_esit(p: int) -> int:
+        lo, hi = 0, n
+        while lo < hi:
+            m = (lo + hi) // 2
+            if sayfa_of(m) < p:
+                lo = m + 1
+            else:
+                hi = m
+        return lo
+
+    a, b = ilk_buyuk_esit(sayfa), ilk_buyuk_esit(sayfa + 1)
+    return (a, b) if a < b else (None, None)
 # Numaradan sonra altyazı ayracı ("Рис. 1.3. X", "Figura 1.1: X",
 # "**Abb. 1.1** X"): noktalama ya da kapanan vurgu.
 _CAPTION_SEP_RE = re.compile(r"^\s*(?:\*{1,3}|_{1,3})?\s*[.:–—\-]|^(?:\*{1,3}|_{1,3})(?:\s|$)")
@@ -1574,6 +1764,8 @@ class MarkdownToLatex:
         self._footnote_defs: Dict[str, str] = {}  # kimlik -> tanım metni
         # R13: görsel satırı -> (altyazı metni, "before"/"after").
         self._figure_captions: Dict[int, Tuple[str, str]] = {}
+        # C5/B-9: tablonun ilk satırı -> (altyazı metni, "before"/"after").
+        self._table_captions: Dict[int, Tuple[str, str]] = {}
         # F1-15: kaynak PDF'teki başlık puntoları (convert() başına bir kez).
         self._pdf_heading_sizes_cache: Optional[Dict[str, float]] = None
         # 2026-10-05 (G1a-1): kaynak PDF'in yer imleri (outline), (düzey, ad).
@@ -1625,6 +1817,7 @@ class MarkdownToLatex:
         self._footnote_marks = []
         self._footnote_defs = {}
         self._figure_captions = {}
+        self._table_captions = {}
         self._pdf_heading_sizes_cache = None
         self._pdf_link_index_cache = None
         self.marker_onarim_sayaci: Dict[str, int] = {}
@@ -1637,6 +1830,52 @@ class MarkdownToLatex:
             lambda m: html.unescape("&" + m.group(1) + ";"), markdown)
         markdown = _html_varliklarini_coz(markdown)
 
+        # 2026-10-17 (A4): Marker matematiğinin kesin biçim bozuklukları —
+        # kaçışı yenmiş \begin ("egin{subarray}") ve tek ters bölüye inmiş
+        # satır ayırıcı ("j=1 \ j \neq i"); yalnız ters bölü eklenir (bkz.
+        # matematik_onarim). PDF gerektirmez; PDF onarımlarından ÖNCE.
+        markdown, self.matematik_raporu = matematik_onarim.onar_raporlu_guvenli(
+            markdown)
+        # 2026-11-10 (BUG_CORPUS P17, P19): OCR'ın uydurduğu yineleme
+        # döngüleri ("of the control of the control …"), tek tük yabancı
+        # yazı karakteri ve iki kez yazılmış parçalar ayıklanır; her yer
+        # rapora yazılır (bkz. ocr_cop).
+        # Dördü de yalnız PDF (Marker/OCR) yolunda: EPUB'da OCR yoktur.
+        pdf_kaynak = self._kaynak_pdf_var()
+        self.cop_raporu = ocr_cop.CopRaporu()
+        self.indis_raporu = kiril_indis.IndisRaporu()
+        self.bekci_raporu = matematik_bekci.BekciRaporu()
+        # Yineleme döngüsü / yabancı yazı ayıklaması yalnız TARANMIŞ kaynakta
+        # (Marker sayfayı OCR'dan geçirdi): metin katmanlı PDF'te yabancı
+        # yazılı sözcük ya da art arda yinelenen dizi gerçek metindir.
+        # Taranmış kaynakta da PDF'in metninde geçen parça silinmez. Sayfa
+        # sınırındaki çift yazım her PDF kaynağında teke indirilir.
+        if pdf_kaynak:
+            taranmis = pdf_metin_onarim.taranmis_pdf(self.config.input_pdf)
+            if not taranmis:
+                logger.info("OCR çöpü ayıklama (yineleme, yabancı yazı) atlandı: "
+                            "kaynak PDF taranmış değil")
+            markdown, self.cop_raporu = ocr_cop.ayikla_raporlu_guvenli(
+                markdown,
+                (pdf_metin_onarim.kaynakta_var_denetcisi(self.config.input_pdf)
+                 if taranmis else None),
+                taranmis)
+        # 2026-11-10 (BUG_CORPUS P8, P15): Kiril kitapta formül OCR'ının
+        # Latin/Yunan benzerine çevirdiği Kiril indisler ("p_{\kappa}" ->
+        # "p_{\text{к}}") ve matematiğe düşmüş düzyazı kısaltmaları
+        # ("$\Pi C$" -> "ПС") onarılır; belge Kiril değilse dokunulmaz.
+        # Bekçiden ÖNCE: "\rm \phi" gibi dik sarmal, indisin Kiril
+        # olduğunun kanıtıdır (bekçi o sarmalı açar).
+        if pdf_kaynak:
+            markdown, self.indis_raporu = kiril_indis.onar_raporlu_guvenli(markdown)
+        # 2026-11-10 (BUG_CORPUS P23): yapıca bozuk OCR matematiği (dengesiz
+        # ayraç, eşi olmayan \left/\right, kapanmamış ortam, çift simge, içi
+        # boş bölge) derlenebilir hâle getirilir; görünür içerik değişmez
+        # (bkz. matematik_bekci). Onarılan yerler rapora yazılır.
+        if pdf_kaynak:
+            markdown, self.bekci_raporu = matematik_bekci.onar_raporlu_guvenli(
+                markdown)
+
         # 2026-10-05 (bağlama, G1c — 30 Eylül modülü): Marker'ın satır içi
         # simge hataları (alt/üst simge, vektör oku, r³→m³, derece, tablo
         # sayıları) kaynak PDF'in metin katmanıyla onarılır. Ham <sup>/<sub>/
@@ -1644,6 +1883,18 @@ class MarkdownToLatex:
         # ÖNCE (G1a-2 notu). PDF yoksa (EPUB) Markdown aynen döner.
         markdown = pdf_metin_onarim.onar(
             markdown, getattr(self.config, "input_pdf", None))
+        # 2026-10-17 (A4): matematik doğrulaması — her matematik PDF metin
+        # katmanıyla karşılaştırılır; yalnız kesin 1'e 1 rakam ikamesi
+        # onarılır, geri kalan farklar (fazladan/eksik rakam, yeri değişmiş
+        # üs, harf) kitap klasörüne matematik_supheli.json olarak yazılır.
+        self.matematik_dogrulama = matematik_onarim.DogrulamaRaporu()
+        if self._kaynak_pdf_var():
+            markdown, self.matematik_dogrulama = (
+                matematik_onarim.dogrula_raporlu_guvenli(
+                    markdown, self.config.input_pdf))
+            matematik_onarim.supheli_yaz(
+                self.matematik_dogrulama, matematik_onarim.kitap_klasoru(
+                    self.config.input_pdf, getattr(self.config, "output_dir", None)))
         # 2026-10-05: Marker'ın düşürdüğü kalın/italik vurgu PDF yazı
         # tiplerinden geri gelir (bkz. vurgu_onarim); ham Markdown
         # üzerinde, kod sarmalamadan önce. PDF yoksa Markdown aynen döner.
@@ -1655,6 +1906,11 @@ class MarkdownToLatex:
             self.vurgu_raporu = vurgu_onarim.VurguRaporu()
         if self.vurgu_raporu.sayac:
             logger.info("PDF vurgu onarımı: %s", self.vurgu_raporu.sayac)
+        # C5/B-10 (2026-11-11): düzyazıya düşmüş tek harfli değişken (PDF'te
+        # matematik harfi) "$m$" olur. Vurgu onarımından SONRA: eklenen "$"
+        # vurgu koşularının bağlamını bozmasın. PDF yoksa Markdown aynen.
+        markdown = pdf_metin_onarim.tek_harf_onar(
+            markdown, getattr(self.config, "input_pdf", None))
 
         # E (2026-10-06, mt okuma MT-24): Marker kaynak PDF'teki çerçeveli /
         # renkli zeminli kutuları düşürüyordu. Kutuya TAM düşen bütün bloklar
@@ -1768,6 +2024,12 @@ class MarkdownToLatex:
                         self._book_title = clean
                         self._seen_headings.add(f"{len(m.group(1))}:{clean}")
                         break
+                # Kitap adı ilk başlık değilse ("## Yazar" + "# Kitap adı")
+                # kitap adı onun başlığıdır; o da görüldü sayılır.
+                tp_key = getattr(self, "_title_page_heading", None)
+                if tp_key:
+                    self._book_title = tp_key.split(":", 1)[1]
+                    self._seen_headings.add(tp_key)
 
             # NOT: \frontmatter kaldirildi -- sayfa numaralari her zaman
             # arap rakami (1, 2, 3) olsun.  Kisa test cevirilerinde roman
@@ -1788,6 +2050,8 @@ class MarkdownToLatex:
         # bitişiğindeki altyazı paragrafları (R13) gövdeye ayrıca basılmaz.
         self._plan_running_headers(lines, start_line)
         self._plan_figure_captions(lines, start_line)
+        # C5/B-9 (2026-11-11): tablonun bitişiğindeki altyazı tabloya.
+        self._plan_table_captions(lines, start_line)
 
         i = start_line
         while i < len(lines):
@@ -1882,9 +2146,27 @@ class MarkdownToLatex:
                 i += 1
                 continue
 
+            # --- Alıntı bloğu (> …; EPUB <blockquote>) -> quote ortamı ------
+            if self._BLOCKQUOTE_RE.match(line):
+                block, consumed = self._consume_blockquote(lines, i)
+                output.append(block)
+                i += consumed
+                continue
+
             # --- Blank line (paragraph separator) --------------------------
             if line.strip() == "":
                 output.append("")
+                i += 1
+                continue
+
+            # --- P9: satır içi matematik olarak gelmiş numaralı denklem ----
+            m_eq = self._EQ_NUM_INLINE_LINE_RE.match(line)
+            if m_eq and r"\tag{" not in m_eq.group("ic"):
+                ic = m_eq.group("ic").strip()
+                if m_eq.group("p") and not ic.endswith((".", ",", ";")):
+                    ic += m_eq.group("p")
+                output.append("\\begin{equation*}\n%s\n\\tag{%s}\n\\end{equation*}"
+                              % (ic, m_eq.group("num")))
                 i += 1
                 continue
 
@@ -1907,6 +2189,27 @@ class MarkdownToLatex:
 
         body = "\n".join(output)
         body = self._resolve_inline_marks(body)
+        # C5/B-15 (2026-11-11): kitap adının altındaki alt başlık satırları.
+        body = _title_subtitle_block(body)
+        # 2026-11-10 (BUG_CORPUS P14): harf ekli denklem numarasında rakama
+        # dönmüş ek ("2.71б" -> OCR "2.716") etiket dizisinden onarılır.
+        self.etiket_onarimi = {}
+        if pdf_kaynak:
+            try:
+                body, self.etiket_onarimi = kiril_indis.etiket_harfi_onar(
+                    body, bool(getattr(self.indis_raporu, "uygulandi", False)))
+            except Exception as exc:  # noqa: BLE001 - onarım dönüşümü durdurmaz
+                logger.warning("Denklem etiketi onarımı atlandı: %s", exc)
+        # OCR onarımlarının dökümü kitap klasörüne (ocr_onarim.json).
+        try:
+            ocr_rapor.yaz(
+                matematik_onarim.kitap_klasoru(
+                    getattr(self.config, "input_pdf", None),
+                    getattr(self.config, "output_dir", None)),
+                cop=self.cop_raporu, indis=self.indis_raporu,
+                bekci=self.bekci_raporu, etiket=self.etiket_onarimi)
+        except Exception as exc:  # noqa: BLE001 - rapor dönüşümü durdurmaz
+            logger.warning("OCR onarım raporu yazılamadı: %s", exc)
         if self.kod_vurgu_raporu.sayac:
             logger.info("Düzyazı kod çiti (vurgulu alıntı): %s", self.kod_vurgu_raporu.sayac)
         logger.info("Converted %d markdown lines -> %d chars LaTeX", len(lines), len(body))
@@ -2036,8 +2339,29 @@ class MarkdownToLatex:
         lines_consumed = 0
         found_title = False
         self._text_before_first_heading = False
+        # Kitap adı başlığının yapı anahtarı ("düzey:ad"); çağıran gövdede
+        # yinelenmesin diye görüldü işaretler.
+        self._title_page_heading: Optional[str] = None
 
-        for idx, line in enumerate(lines):
+        # Kitap adından önce daha küçük başlık(lar) varsa ("## Yazar" +
+        # "# **Kitap adı**"): kitap adı büyük başlıktır, öncekiler yazar /
+        # kurum satırıdır. Eskiden ilk başlık kitap adı sayılıyor, yazar adı
+        # kitap adı biçiminde basılıyor, gerçek kitap adı gövdede \chapter*
+        # kalıyordu.
+        start_idx = 0
+        onden = self._lead_before_title(lines)
+        if onden is not None:
+            title_idx, lead = onden
+            m0 = re.match(r"^(#{1,6})\s+(.*)", lines[title_idx].strip())
+            title = re.sub(r"\*\*(.+?)\*\*", r"\1", m0.group(2).strip()).strip()
+            found_title = True
+            authors = list(lead)
+            lines_consumed = title_idx + 1
+            start_idx = title_idx + 1
+            self._title_page_heading = f"{len(m0.group(1))}:{title}"
+
+        for idx in range(start_idx, len(lines)):
+            line = lines[idx]
             stripped = line.strip()
 
             # Skip blank lines (count them as consumed if before/near title)
@@ -2055,6 +2379,7 @@ class MarkdownToLatex:
                     title = re.sub(r"\*\*(.+?)\*\*", r"\1", raw).strip()
                     found_title = True
                     lines_consumed = idx + 1
+                    self._title_page_heading = f"{len(m.group(1))}:{title}"
                     continue
                 else:
                     # Second heading = stop
@@ -2112,11 +2437,7 @@ class MarkdownToLatex:
             return "", 0
 
         # Validate title: reject section numbers and generic labels
-        _bad_title_re = re.compile(
-            r"^(?:\d+(?:\.\d+)+\s|Example\s+\d|Figure\s+\d|Table\s+\d|NOTE\b|FIGURE\s+\d)",
-            re.IGNORECASE,
-        )
-        if _bad_title_re.match(title) or len(title) < 3:
+        if _GECERSIZ_KITAP_ADI_RE.match(title) or len(title) < 3:
             logger.warning("Rejected invalid title '%s' — skipping titlepage", title)
             return "", 0
 
@@ -2140,35 +2461,109 @@ class MarkdownToLatex:
             )
             return "", 0
 
+        # Kitap adının (ya da kapak görselinin) altındaki kısa satırlar bir
+        # başlıkla bitiyorsa alt başlıktır: başlık sayfasına girer, çevrilir.
+        subtitles, sub_end = self._title_page_subtitles(lines, lines_consumed)
+        if subtitles:
+            lines_consumed = sub_end
+
         # Build titlepage LaTeX
         parts = [
             "\\begin{titlepage}",
             "  \\centering",
             "  \\vspace*{3cm}",
-            f"  {{\\Huge\\bfseries {_protect_and_escape(title)}}}\\par",
-            "  \\vspace{1.5cm}",
+            f"  {{{BASLIK_SAYFASI_AD} {_protect_and_escape(title)}\\par}}",
         ]
+        if subtitles:
+            parts.append("  \\vspace{1cm}")
+            parts.extend(f"  {{{BASLIK_SAYFASI_ALT} {_protect_and_escape(s)}\\par}}"
+                         for s in subtitles)
+        parts.append("  \\vspace{1.5cm}")
 
         if cover_images:
             parts.append(f"  \\includegraphics[width=0.5\\textwidth]{{{cover_images[0]}}}")
             parts.append("  \\vfill")
 
         if authors:
-            author_str = " \\\\\n  ".join(
-                _protect_and_escape(a) for a in authors
-            )
-            parts.append(f"  {{\\Large {author_str}}}\\par")
+            # Her satır kendi grubunda (eskiden "\\" ile tek grup: çok
+            # satırlı açık ayraç denetimlere "kapanmamış" görünüyordu).
+            parts.extend(f"  {{{BASLIK_SAYFASI_YAZAR} {_protect_and_escape(a)}\\par}}"
+                         for a in authors)
         else:
             parts.append("  \\vfill")
 
         parts.append("  \\vfill")
         parts.append("\\end{titlepage}")
 
-        logger.info("Built title page: '%s' by %s (%d lines consumed)",
-                     title, ", ".join(authors), lines_consumed)
+        logger.info("Built title page: '%s' (%d subtitle) by %s (%d lines consumed)",
+                     title, len(subtitles), ", ".join(authors), lines_consumed)
         # Yazar adları yapı planında "yazar adı başlığı" tanımak için tutulur.
         self._title_authors = list(authors)
         return "\n".join(parts), lines_consumed
+
+    def _book_title_rejected(self, title: str) -> bool:
+        """Kitap adı olamayacak başlık mı (numara, genel etiket, bölüm /
+        kısım etiketi, Roma rakamlı bölüm, ön madde adı)?"""
+        if _GECERSIZ_KITAP_ADI_RE.match(title) or len(title) < 3:
+            return True
+        clean = self._clean_heading_title(title)
+        roman = parse_roman_heading(clean)
+        if parse_heading_label(clean) is not None or (roman is not None and roman[2]):
+            return True
+        return _norm_name(clean) in FRONT_MATTER_HEADING_NAMES
+
+    def _lead_before_title(self, lines: List[str]) -> Optional[Tuple[int, List[str]]]:
+        """Kitap adından önce daha küçük başlık(lar) var mı?
+
+        Belge en çok ``ON_SATIR_EN_COK`` kısa satırla (en az biri ``##``…
+        başlık; yazar, kurum, dizi adı) başlayıp ardından bir ``#`` başlığa
+        geliyorsa döner: (kitap adı satırı, ön satırların metni). Ön
+        satırlardan biri bölüm etiketi, numaralı başlık, ön madde adı ya da
+        kısa satır değilse ya da ``#`` başlık kitap adı olamıyorsa None (eski
+        kural: ilk başlık kitap adı)."""
+        lead: List[str] = []
+        heading_seen = False
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            m = re.match(r"^(#{1,6})\s+(.*)", stripped)
+            text = (re.sub(r"\*\*(.+?)\*\*", r"\1", m.group(2).strip()).strip()
+                    if m else stripped)
+            if m and len(m.group(1)) == 1:
+                if not heading_seen or self._book_title_rejected(text):
+                    return None
+                return idx, lead
+            if not _on_satir_mi(text) or (m and (
+                    self._book_title_rejected(text)
+                    or _NUMARALI_BASLIK_RE.match(text))):
+                return None
+            heading_seen = heading_seen or m is not None
+            lead.append(text)
+            if len(lead) > ON_SATIR_EN_COK:
+                return None
+        return None
+
+    def _title_page_subtitles(self, lines: List[str],
+                              start: int) -> Tuple[List[str], int]:
+        """Kitap adının ardındaki alt başlık satırları ve tüketilen satır
+        sonu. 1–``ALT_BASLIK_EN_COK_SATIR`` alt başlık satırı
+        (``_alt_baslik_satiri_mi``) bir başlıkla bitmeli; koşul tutmazsa
+        hiçbir satır alınmaz (gövde aynen kalır)."""
+        subtitles: List[str] = []
+        end = start
+        for idx in range(start, len(lines)):
+            stripped = lines[idx].strip()
+            if not stripped:
+                continue
+            if re.match(r"^#{1,6}\s", stripped):
+                return (subtitles, end) if subtitles else ([], start)
+            if (len(subtitles) >= ALT_BASLIK_EN_COK_SATIR
+                    or not _alt_baslik_satiri_mi(stripped)):
+                return [], start
+            subtitles.append(stripped)
+            end = idx + 1
+        return [], start
 
     # ------------------------------------------------------------------
     # Markdown preprocessing -- clean Marker artifacts
@@ -2207,6 +2602,11 @@ class MarkdownToLatex:
         #   Inline math ($...$) is stashed first so formulas are never touched.
         text = self._fix_italic_concatenation(text)
 
+        # 1-3 (HTML adımları) satır içi kod parçasına uygulanmaz: HTML'i
+        # anlatan kitapta `<p>`, `<sub>` kod metnidir. Kod parçaları
+        # belirtece alınır, adımlardan sonra aynen geri yazılır.
+        text, code_spans = _stash_code_spans(text)
+
         # 1. Strip HTML tags: <br>, <br/>, <br />, etc.
         text = re.sub(r"<br\s*/?\s*>", " ", text, flags=re.IGNORECASE)
 
@@ -2233,6 +2633,7 @@ class MarkdownToLatex:
 
         # 3. Convert auto-links <https://url> to plain text
         text = re.sub(r"<(https?://[^>]+)>", r"\1", text)
+        text = _restore_code_spans(text, code_spans)
 
         # 4. Remove page header artifacts ("xii Contents", "Contents xiii", "2.2 Title 11")
         lines = text.split("\n")
@@ -2664,6 +3065,23 @@ class MarkdownToLatex:
                     lines[j] = (line[:x.start()] + f"{_MARK_SENTINEL}S{kk}{_MARK_SENTINEL}"
                                 + line[x.end():])
                     found = (j, kk)
+                    line = lines[j]
+                    mm = _SUP_SENTINEL_RE.search(line, x.start())
+                # C5/B-20 (2026-11-11): noktalamadan sonra tek başına
+                # matematik üst simgesi ("турбинах.  $^1$") ve sözcüğe bitişik
+                # kaçışlı yıldız ("теплоты\\* запишется"; OCR üst simgeyi düz
+                # metne indirmiş). Tanımla aynı işaretse ve daha sağdaysa
+                # (tanıma daha yakın) nöbetçi adayından önce gelir.
+                ek = [x for rx in (_MATH_SUP_MARK_RE, _STAR_MARK_RE)
+                      for x in rx.finditer(line)
+                      if _isaret_norm(x.group(1)) == _isaret_norm(content)]
+                if ek:
+                    x = max(ek, key=lambda e: e.start())
+                    if found is None or x.start() > mm.start():
+                        kk = self._sup_mark_index(content)
+                        lines[j] = (line[:x.start()] + f"{_MARK_SENTINEL}S{kk}{_MARK_SENTINEL}"
+                                    + line[x.end():])
+                        found = (j, kk)
                 if found or j in barrier:
                     break   # numaralandırmanın yeniden başladığı bölüm başlığı
                 j -= 1
@@ -2746,6 +3164,11 @@ class MarkdownToLatex:
         self._fn_pdf_cache = {}
         pdf = Path(getattr(self.config, "input_pdf", "") or "")
         if pdf.suffix.lower() != ".pdf" or not pdf.is_file():
+            return None
+        # C5/B-20 (2026-11-11): taranmış PDF'te (metin katmanı yok) kanıt
+        # yoktur; sayfaları tek tek okumak boşa (JRD: eşlenen 3 dipnotla
+        # dönüştürme 13 sn -> 79 sn oluyordu). Denetim G1c akış önbelleğinden.
+        if not pdf_metin_onarim.metin_katmani_var(str(pdf)):
             return None
         try:
             import fitz  # PyMuPDF
@@ -3232,15 +3655,16 @@ class MarkdownToLatex:
                     break
 
     @staticmethod
-    def _is_caption_text(text: str) -> bool:
+    def _is_caption_text(text: str, rx: "re.Pattern[str]" = _FIGURE_CAPTION_RE) -> bool:
         """Paragraf bir şekil altyazısı mı ("Рис. 1.3. X", "**Abb. 1.1** X",
         "Figura 1.1: X", OCR'de "Рис 11 X")? Atıfla başlayan gövde cümlesi
         ("Figure 3.4 shows ...", "Abb. 1.2 zeigt ...") değildir: numaradan
         sonra ayraç ya da kapanan vurgu, yoksa büyük harfle başlayan ad gelir.
+        *rx*: etiket deseni (C5/B-9: tablo altyazısı için _TABLE_CAPTION_RE).
         """
         if len(text) > FLOAT_CAPTION_MAX_CHARS or _MARK_SENTINEL + "F" in text:
             return False
-        m = _FIGURE_CAPTION_RE.match(text)
+        m = rx.match(text)
         if not m:
             return False
         after = m.group("after")
@@ -3371,11 +3795,210 @@ class MarkdownToLatex:
                     and all(q in pairs for q in run_of[p] if q != p)):
                 pairs[p] = (c, side)
                 claimed.add(c)
+        # (5) C5/B-9 (2026-11-11): art arda görseller TEK altyazı paylaşıyor
+        # (alt şekilleri ayrı görsel çıkmış bir şekil: JRD "Рис 3 14." iki
+        # görselin ardında). Dizinin hiçbir görseli altyazı almadıysa ve
+        # dizinin tercih edilen ucundaki altyazının öbür komşusu görsel
+        # değilse altyazı o uçtaki görsele bağlanır (eskiden kopuk paragraf
+        # kalıyordu; altyazı yine kaynaktaki yanında).
+        for run in runs:
+            if len(run) < 2 or any(q in pairs for q in run):
+                continue
+            p = run[-1] if step > 0 else run[0]
+            c = p + step
+            if (kind(c) == "caption" and c not in claimed
+                    and kind(c + step) != "image"):
+                pairs[p] = (c, side)
+                claimed.add(c)
 
         for p, (c, where) in pairs.items():
             b = blocks[c]
             self._figure_captions[blocks[p][1]] = (texts[c], where)
             self._skip_lines.update(range(b[1], b[2] + 1))
+
+    def _plan_table_captions(self, lines: List[str], start: int) -> None:
+        """C5/B-9 (2026-11-11): tablonun bitişiğindeki altyazı paragrafını
+        tablonun içine al (``\\caption*``; numara metinde kalır).
+
+        Eskiden tablo altyazısı düz paragraf kalıyor, ancak tam belgenin
+        derlenmesinde sanitizer onu yalnız belgenin çoğunluk yönündeyse
+        tabloya yapıştırıyordu; öbür yandaki altyazı (Marker'ın tablonun
+        ARDINA yazdığı, PDF'te tablonun ÜSTÜNDEKİ "Table 2.1: Orbit types")
+        tablodan kopuk, sola yaslı paragraf olarak basılıyordu.
+
+        Eşleme: (1) belgenin altyazı yönündeki (tek yanında altyazı olan
+        tabloların oyu; eşitlikte "önü": tablo altyazısı geleneksel olarak
+        üsttedir) bitişik altyazı, (2) yoksa öbür yandaki. Bir altyazı tek
+        tabloya bağlanır. Yerleşim: kaynak PDF'te altyazı ile tablonun yeri
+        karşılaştırılır (``_pdf_table_caption_geom``); PDF yoksa ya da yer
+        bulunamazsa Markdown'daki yan. Şekil altyazısı (R13) önce planlanır;
+        onun aldığı satırlar burada "başka" bloktur.
+        """
+        self._table_captions = {}
+        blocks: List[list] = []   # [tür, ilk satır, son satır]
+        cur: Optional[list] = None
+        i = start
+        while i < len(lines):
+            s = lines[i].strip()
+            if not s:
+                cur = None
+                i += 1
+                continue
+            if i in self._skip_lines:
+                cur = None
+                blocks.append(["other", i, i])
+                i += 1
+                continue
+            if s.startswith("|"):
+                j = i
+                while j < len(lines) and lines[j].strip().startswith("|"):
+                    j += 1
+                blocks.append(["table" if j - i >= 2 else "other", i, j - 1])
+                cur = None
+                i = j
+                continue
+            if self._BLOCK_START_RE.match(s):
+                cur = ["other", i, i]
+                blocks.append(cur)
+            elif cur is None:
+                cur = ["text", i, i]
+                blocks.append(cur)
+            else:
+                cur[2] = i
+            i += 1
+        texts: Dict[int, str] = {}
+        for p, b in enumerate(blocks):
+            if b[0] != "text":
+                continue
+            t = " ".join(lines[k].strip() for k in range(b[1], b[2] + 1))
+            if (self._is_caption_text(t, _TABLE_CAPTION_RE)
+                    and _tex_balanced(self._convert_inline(t))):
+                b[0] = "caption"
+                texts[p] = t
+        tables = [p for p, b in enumerate(blocks) if b[0] == "table"]
+        if not tables or not texts:
+            return
+
+        def kind(p: int) -> Optional[str]:
+            return blocks[p][0] if 0 <= p < len(blocks) else None
+
+        votes = {"after": 0, "before": 0}
+        for p in tables:
+            a, b = kind(p + 1) == "caption", kind(p - 1) == "caption"
+            if a != b:
+                votes["after" if a else "before"] += 1
+        step = 1 if votes["after"] > votes["before"] else -1
+        # Aday çiftler: (sıra anahtarı, tablo, altyazı, yan). PDF'te yeri
+        # bulunan çiftlerden belgenin PDF'teki altyazı yönü (çoğunluk;
+        # eşitlikte "önü") çıkarılır. Sıra: (0) PDF'te bulunanlar, tabloya
+        # dikey uzaklığa göre (belge yönüne ters yandaki çiftin uzaklığı
+        # TABLO_KARSI_YON_CARPANI ile büyütülür); (2) PDF'te bulunamayanlar,
+        # Markdown'daki belge yönüne göre. İki tablonun
+        # arasındaki altyazı böylece PDF'te bitişik olduğu ve belgenin
+        # düzenine uyan tabloya bağlanır (astro107 "Table 7.3" Marker'da
+        # önceki tablonun ardında, PDF'te sonrakinin 7 pt üstünde; AI/ML
+        # "Table 12.4" PDF'te önceki tablonun 19 pt altında, sonrakinin 29 pt
+        # üstünde: belge yönü "önü", sonrakine). Her tablo ve her altyazı en
+        # çok bir kez bağlanır.
+        hamlar = []
+        for p in tables:
+            t = blocks[p]
+            for c in (p - 1, p + 1):
+                if kind(c) != "caption":
+                    continue
+                geom = self._pdf_table_caption_geom(texts[c], lines[t[1]:t[2] + 1])
+                hamlar.append((p, c, geom))
+        pdf_oy = {"after": 0, "before": 0}
+        for _, _, geom in hamlar:
+            if geom is not None:
+                pdf_oy[geom[0]] += 1
+        pdf_yon = "after" if pdf_oy["after"] > pdf_oy["before"] else "before"
+        adaylar = []
+        for p, c, geom in hamlar:
+            if geom is not None:
+                carpan = 1.0 if geom[0] == pdf_yon else TABLO_KARSI_YON_CARPANI
+                anahtar = (0, geom[1] * carpan)
+                side = geom[0]
+            else:
+                anahtar = (2, 0 if (c - p) == step else 1)
+                side = "after" if c > p else "before"
+            adaylar.append((anahtar, p, c, side))
+        adaylar.sort(key=lambda x: (x[0], x[1], x[2]))
+        bagli_tablo: Set[int] = set()
+        claimed: Set[int] = set()
+        for _, p, c, side in adaylar:
+            if p in bagli_tablo or c in claimed:
+                continue
+            bagli_tablo.add(p)
+            claimed.add(c)
+            b, t = blocks[c], blocks[p]
+            self._table_captions[t[1]] = (texts[c], side)
+            self._skip_lines.update(range(b[1], b[2] + 1))
+
+    def _pdf_table_caption_geom(self, caption: str, table_lines: List[str]
+                                ) -> Optional[Tuple[str, float]]:
+        """Kaynak PDF'te altyazı tablonun üstünde mi ("before") altında mı
+        ("after") ve tabloya dikey uzaklığı (pt; başka sayfadaysa sayfa
+        başına TABLO_SAYFA_UZAKLIGI eklenir). Altyazının başı PDF metin
+        katmanında (boşluksuz, normalleştirilmiş) TEK kez, tablonun hücreleri
+        altyazının sayfasında ya da komşu sayfada o sayfada TEK kez
+        bulunmalı; yoksa ya da PDF yoksa (EPUB, taranmış kitap) None."""
+        if not self._kaynak_pdf_var():
+            return None
+        try:
+            akis = pdf_metin_onarim._pdf_akisi_kur(str(self.config.input_pdf))
+        except Exception:  # noqa: BLE001 - yer bilgisi isteğe bağlı
+            return None
+        if akis is None:
+            return None
+        norm = pdf_metin_onarim._norm_birlestir
+
+        def tek(w: str, a: int = 0, b: Optional[int] = None) -> Optional[int]:
+            b = len(akis.norm) if b is None else b
+            j = akis.norm.find(w, a, b)
+            if j < 0 or akis.norm.find(w, j + 1, b) >= 0:
+                return None
+            return j
+
+        # Altyazının matematik/komut/işaret içermeyen baş kısmı.
+        bas = re.split(r"[$\\\x00-\x08\x0b-\x1f<]", caption, maxsplit=1)[0]
+        w = norm(bas)
+        if len(w) < TABLO_ALTYAZI_PDF_EN_AZ:
+            return None
+        jc = tek(w)
+        if jc is None:
+            return None
+        hucreler: List[str] = []
+        for satir in table_lines:
+            if re.match(r"^\|[\s\-:|]+\|$", satir.strip()):
+                continue
+            hucreler.extend(norm(re.sub(r"\$[^$]*\$|<[^<>]*>|\\[A-Za-z]+", "", h))
+                            for h in self._parse_table_row(satir.strip()))
+        hucreler = [h for h in dict.fromkeys(hucreler) if len(h) >= TABLO_HUCRE_PDF_EN_AZ]
+        kc = akis.kaynak[jc]
+        pc = akis.sayfa[kc]
+        cap_y0, cap_y1 = akis.y0[kc], akis.y1[akis.kaynak[jc + len(w) - 1]]
+        for sayfa in (pc, pc + 1, pc - 1):
+            a, b = _pdf_norm_sayfa_araligi(akis, sayfa)
+            if a is None:
+                continue
+            ys = []
+            for h in hucreler:
+                jt = tek(h, a, b)
+                if jt is None or jc <= jt < jc + len(w):
+                    continue
+                k = akis.kaynak[jt]
+                ys.append((akis.y0[k], akis.y1[k]))
+            if not ys:
+                continue
+            ust, alt = min(y[0] for y in ys), max(y[1] for y in ys)
+            sayfa_farki = abs(sayfa - pc) * TABLO_SAYFA_UZAKLIGI
+            if sayfa > pc or (sayfa == pc and cap_y1 <= ust):
+                return "before", sayfa_farki + max(0.0, ust - cap_y1)
+            if sayfa < pc or (sayfa == pc and cap_y0 >= alt):
+                return "after", sayfa_farki + max(0.0, cap_y0 - alt)
+            return None   # altyazı tablonun içinde görünüyor: belirsiz
+        return None
 
     # ------------------------------------------------------------------
     # Italic concatenation fix (OCR artifact)
@@ -3531,13 +4154,27 @@ class MarkdownToLatex:
     # ------------------------------------------------------------------
 
     # Regex for standalone equation numbers like "(2.1)" or "(2.4a)"
-    _EQ_NUM_RE = re.compile(r"^\s*\((\d+(?:\.\d+)*[a-zA-Z]?)\)\s*$")
+    # Harf eki Latin ya da Kiril olabilir ("(2.71б)", Rusça kitap).
+    _EQ_NUM_RE = re.compile(r"^\s*\((\d+(?:\.\d+)*[a-zA-Zа-яё]?)\)\s*$")
+    # P9 (BUG_CORPUS, 2026-11-10): numaradan önce denklemin kapanış
+    # noktalaması ayrı satıra düşmüş: ", (2.35)" / ". (2.98)".
+    _EQ_NUM_PUNCT_RE = re.compile(
+        r"^\s*(?P<p>[.,;])\s*\((?P<num>\d+(?:\.\d+)*[a-zA-Zа-яё]?)\)\s*$")
+    # P9: yalnız numaradan oluşan ayrı görüntü matematiği: "$$(7.8)$$".
+    _EQ_NUM_DISPLAY_RE = re.compile(
+        r"^\s*\$\$\s*\((?P<num>\d+(?:\.\d+)*[a-zA-Zа-яё]?)\)\s*\$\$\s*$")
+    # P9: Marker'ın satır içi matematik olarak verdiği numaralı denklem;
+    # satır YALNIZ tek bir "$…$", isteğe bağlı noktalama ve numaradan oluşur
+    # ("$f = 1/[2(\tau_M + \tau_\pi)].$  (9.29)").
+    _EQ_NUM_INLINE_LINE_RE = re.compile(
+        r"^\s*\$(?!\$)(?P<ic>[^$]+)\$\s*(?P<p>[.,;])?\s*"
+        r"\((?P<num>\d+\.\d+(?:\.\d+)*[a-zA-Zа-яё]?)\)\s*$")
 
     # R16: display matematiğin sonundaki düz metin denklem numarası. Önünde
     # en az bir boşluk/aralık komutu olmalı ("f(2)" işlev uygulamasıdır).
     _EQ_NUM_IN_MATH_RE = re.compile(
         r"(?P<sp>(?:\s|~|\\q?quad\b|\\hfill\b|\\[,;:!])+)"
-        r"\((?P<num>\d+(?:\.\d+)*[a-zA-Z]?)\)\s*$")
+        r"\((?P<num>\d+(?:\.\d+)*[a-zA-Zа-яё]?)\)\s*$")
     _EQ_NUM_OPERATOR_END_RE = re.compile(
         r"(?:[+\-=*/^_(<>|&]|\\(?:cdot|times|div|pm|mp|left))\s*$")
 
@@ -3638,9 +4275,16 @@ class MarkdownToLatex:
 
         # Peek ahead: search up to 3 lines for standalone equation number "(N.N)"
         # Marker sometimes puts 1-2 blank lines between $$ and the eq number.
+        # Check if \tag{} is already inside the math
+        has_tag = r"\tag{" in inner
+
+        # P9 (2026-11-10): matematiğin kendi \tag'i varken ardındaki numara
+        # satırı tüketilmez (eskiden tüketilip basılmıyordu: sessiz kayıp);
+        # kuyruk metni varken de bakılmaz (numara o metnin ardında kalır).
         peek = j
         lines_checked = 0
-        while eq_num is None and peek < len(lines) and lines_checked < 3:
+        while (eq_num is None and not has_tag and not tail_latex
+               and peek < len(lines) and lines_checked < 3):
             stripped_peek = lines[peek].strip()
             if not stripped_peek:
                 # Blank line -- skip but count toward the 3-line window
@@ -3651,10 +4295,21 @@ class MarkdownToLatex:
             if m:
                 eq_num = m.group(1)
                 j = peek + 1  # consume the equation number line
+                break
+            # P9: ", (2.35)" -> noktalama denklemin sonuna, numara \tag'e.
+            m = self._EQ_NUM_PUNCT_RE.match(stripped_peek)
+            if m:
+                eq_num = m.group("num")
+                if not inner.rstrip().endswith((".", ",", ";")):
+                    inner = inner.rstrip() + m.group("p")
+                j = peek + 1
+                break
+            # P9: "$$(7.8)$$" -> önceki denklemin numarası.
+            m = self._EQ_NUM_DISPLAY_RE.match(stripped_peek)
+            if m:
+                eq_num = m.group("num")
+                j = peek + 1
             break  # Stop at first non-blank line (whether matched or not)
-
-        # Check if \tag{} is already inside the math
-        has_tag = r"\tag{" in inner
 
         # Use equation* environment when we have an equation number
         if eq_num or has_tag:
@@ -3740,9 +4395,18 @@ class MarkdownToLatex:
 
         # Build LaTeX
         col_spec = " ".join(["l"] * ncols)
+        # C5/B-9: _plan_table_captions bu tabloya altyazı bağladıysa
+        # kaynaktaki yanına (üst/alt) \caption* olarak yazılır.
+        glued = self._table_captions.get(start)
+        caption = (f"\\caption*{{{_protect_href_urls(self._convert_inline(glued[0]))}}}"
+                   if glued else None)
         parts = [
             f"\\begin{{table}}[H]",
             f"\\centering",
+        ]
+        if glued and glued[1] == "before":
+            parts.append(caption)
+        parts += [
             f"\\begin{{tabular}}{{{col_spec}}}",
             "\\toprule",
         ]
@@ -3765,6 +4429,8 @@ class MarkdownToLatex:
 
         parts.append("\\bottomrule")
         parts.append("\\end{tabular}")
+        if glued and glued[1] == "after":
+            parts.append(caption)
         parts.append("\\end{table}")
 
         return "\n".join(parts), j - start
@@ -3956,6 +4622,57 @@ class MarkdownToLatex:
     @staticmethod
     def _with_nested(items: List[str], nested: List[str]) -> List[str]:
         return [it + ("\n" + inner if inner else "") for it, inner in zip(items, nested)]
+
+    # Alıntı bloğu satırı: en çok 3 boşluk girinti + ">" (CommonMark).
+    _BLOCKQUOTE_RE = re.compile(r"^ {0,3}> ?")
+
+    def _consume_blockquote(self, lines: List[str], start: int) -> tuple[str, int]:
+        """Ardışık ``>`` satırlarını tek ``quote`` ortamına çevir.
+
+        Bir düzey ``>`` soyulur; iç satırlar ``_convert_quote_lines`` ile
+        işlenir (iç içe alıntı, liste, paragraf sınırı: boş ``>`` satırı).
+        Alıntının ardından boş satırsız gelen ve yeni blok başlatmayan satır
+        (ör. atıf "— Ad") CommonMark'taki gibi alıntının son paragrafına
+        katılır. İçerikten hiçbir şey atılmaz.
+        """
+        inner: List[str] = []
+        j = start
+        while j < len(lines):
+            ln = lines[j]
+            if self._BLOCKQUOTE_RE.match(ln):
+                inner.append(self._BLOCKQUOTE_RE.sub("", ln, count=1))
+                j += 1
+                continue
+            s = ln.strip()
+            if (s and inner and inner[-1].strip()
+                    and not self._BLOCK_START_RE.match(s)):
+                inner.append(ln)        # tembel devam satırı
+                j += 1
+                continue
+            break
+        body = self._convert_quote_lines(inner).strip("\n")
+        return "\\begin{quote}\n" + body + "\n\\end{quote}", j - start
+
+    def _convert_quote_lines(self, lines: List[str]) -> str:
+        """Alıntının iç satırları: iç içe alıntı, madde listeleri, boş satır
+        (paragraf sınırı) ve düz paragraf satırı (``_convert_inline``)."""
+        out: List[str] = []
+        k = 0
+        while k < len(lines):
+            ln = lines[k]
+            if self._BLOCKQUOTE_RE.match(ln):
+                block, n = self._consume_blockquote(lines, k)
+            elif re.match(r"^\s*[-*]\s+", ln):
+                block, n = self._consume_unordered_list(lines, k)
+            elif re.match(r"^\s*\d+\.\s+", ln):
+                block, n = self._consume_ordered_list(lines, k)
+            elif not ln.strip():
+                block, n = "", 1
+            else:
+                block, n = self._convert_inline(ln), 1
+            out.append(block)
+            k += max(1, n)
+        return "\n".join(out)
 
     def _consume_unordered_list(self, lines: List[str], start: int) -> tuple[str, int]:
         """Consume contiguous unordered list items."""
@@ -6504,11 +7221,16 @@ class MarkdownToLatex:
             "𝜅": "$\\kappa$", "𝜆": "$\\lambda$", "𝜇": "$\\mu$",
             "𝜎": "$\\sigma$", "𝜔": "$\\omega$", "𝜙": "$\\phi$",
             "𝜋": "$\\pi$", "𝜏": "$\\tau$",
-            "κ": "$\\kappa$", "δ": "$\\delta$",
         }
         for uchar, replacement in _MATH_UNICODE.items():
             if uchar in out:
                 out = out.replace(uchar, _stash(replacement))
+        # Düz κ ve δ yalnız TEK BAŞINA simgeyken (komşusu Yunan harfi ya da
+        # birleşen aksan değilken) matematiğe alınır: Yunanca sözcük
+        # ("κόσμος", "εἶδος") bölünmez.
+        if "κ" in out or "δ" in out:
+            out = _LONE_GREEK_SYMBOL_RE.sub(
+                lambda m: _stash(_LONE_GREEK_SYMBOL_MATH[m.group(0)]), out)
 
         # Step 2: Convert Markdown formatting to LaTeX and stash results.
 

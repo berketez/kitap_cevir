@@ -419,7 +419,9 @@ class TestCozumSirasi:
         _write_user_specs(mt_isolation, {"yeni-mlx": _USER_SPECS["yeni-mlx"]})
         registry.resolve_spec("ollama:qwen3:8b")
         names = set(registry.available_engines())
-        assert names == {registry.DEFAULT_ENGINE, "yeni-mlx"}
+        # yerleşikler (A1, 17 Ekim 2026: hymt2-7b varsayılan + hymt-7b) + kayıt
+        assert names == {*registry.BUILTIN_SPECS, "yeni-mlx"}
+        assert registry.DEFAULT_ENGINE in names
         assert not any(contracts.ID_PREFIX_SEP in n for n in names)
 
     def test_imzalar_sabit(self):

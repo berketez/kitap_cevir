@@ -507,6 +507,11 @@ class TestKipGecisi:
             return FakeReply(content=ANSWER, thinking=_thought(N_THINK))   # "off" tutmuyor
 
         srv = _lms_server(fake_llm_server, reply, native=True)
+        # Parça başına kısa bekleme: bekleme yokken sahte sunucu 768 parçalık
+        # akışın tamamını istemci kapatmadan soket arabelleğine yazabiliyor ve
+        # erken kapanışı göremiyordu (yük altında aralıklı kırmızı). Erken
+        # kapanışı sınayan öteki testlerle aynı ayar.
+        srv.stream_chunk_delay_s = 0.001
         backend, eng = _loaded(_lms_spec(srv.base_url))
         assert backend.thinking_class() == C.THINKING_CAN_DISABLE and not backend.thinking_mode()
         res = backend.generate(eng, _req())

@@ -306,7 +306,7 @@ def _pdf_satirlari(doc) -> List[_Satir]:
     out: List[_Satir] = []
     for pno, page in enumerate(doc):
         try:
-            d = page.get_text("dict")
+            d = _pmo.gorselsiz_dict(page)
         except Exception:  # noqa: BLE001 - okunamayan sayfa atlanır
             continue
         yuk = float(page.rect.height) or 1.0

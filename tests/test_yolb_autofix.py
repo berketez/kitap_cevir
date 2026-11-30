@@ -228,8 +228,13 @@ def test_qcn1_manual_mode_structural_map_disabled():
 
 
 def test_qcn1_auto_mode_structural_map_active():
-    """manual_translation=False: unambiguous MT error still fixed."""
+    """manual_translation=False: unambiguous MT error still fixed.
+
+    Değiştirme kaynak terime bağlıdır ("eylem fonksiyonu" aynı zamanda
+    "action function"ın doğru karşılığıdır): kaynakta "activation
+    function" geçmelidir (kaynaksız durumda metin değişmez)."""
     af = AutoFixer(manual_translation=False)
+    af._source_body = "This activation function is used."
     out, fixes = af._apply_wrong_translation_map_always(
         "Bu eylem fonksiyonu kullanılır.")
     assert "aktivasyon fonksiyonu" in out
@@ -380,28 +385,35 @@ def test_af09_second_category_targets_correct_line_after_deletion():
     handler) must still hit the shifted heading -- not miss it or hit an
     unrelated line."""
     af = AutoFixer(translator=_GlossaryTranslator(), manual_translation=False)
+    # B2 (2026-11-11): satır silen kategori artık istem sızıntısı temizliği.
+    # Eskiden yer tutucu yetimi kullanılıyordu; yer tutucular artık
+    # silinmiyor (kaynaktan geri yüklenir ya da yerinde kalır).
     lines = [
         "Birinci satir metni.",       # 1
-        "<<LATEX_1>>",                # 2  placeholder_orphan deletes
-        "<<LATEX_2>>",                # 3  placeholder_orphan deletes
+        "Sadece çeviriyi ver",        # 2  prompt_leakage deletes
+        "",                           # 3
         "",                           # 4
-        "Ara metin.",                 # 5
-        r"\section{Introduction}",    # 6  heading, shifts up after deletes
-        "Son metin.",                 # 7
+        "",                           # 5  (3+ boş satır tek boşluğa iner)
+        "Ara metin.",                 # 6
+        r"\section{Introduction}",    # 7  heading, shifts up after deletes
+        "Son metin.",                 # 8
     ]
     body = "\n".join(lines)
     issues = [
-        _issue("placeholder_orphans", 2),
-        _issue("placeholder_orphans", 3),
-        _issue("untranslated_heading", 6),  # stale after A deletes lines 2,3
+        _issue("prompt_leakage", 2),
+        _issue("untranslated_heading", 7),  # stale after A deletes lines
     ]
     fixed, fixes = af._apply_fixes(body, issues)
     # Heading was found at the REMAPPED line and translated.
     assert "Giriş" in fixed
     assert "Introduction" not in fixed
+    assert "Sadece çeviriyi ver" not in fixed
+    out_lines = fixed.split("\n")
+    assert len(out_lines) < len(lines)          # satır sayısı gerçekten değişti
     # The recorded fix line reflects the post-deletion position.
     head_fix = [f for f in fixes if f.check_name == "untranslated_heading"]
-    assert head_fix and head_fix[0].line_number == 4
+    expected = next(n for n, ln in enumerate(out_lines, 1) if "Giriş" in ln)
+    assert head_fix and head_fix[0].line_number == expected < 7
 
 
 def test_af09_no_line_count_change_leaves_line_nums_untouched():

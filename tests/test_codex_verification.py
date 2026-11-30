@@ -1166,10 +1166,10 @@ class TestTranslationConfigInvariants:
             f"memory_threshold mantikli degil: {config.memory_threshold}"
 
     def test_default_engine_is_hymt(self):
-        """Varsayilan MT motoru hymt-7b olmali."""
+        """Varsayılan MT motoru hymt2-7b olmalı (A1, 17 Ekim 2026: Hy-MT2 7B)."""
         from core.translator import TranslationConfig
         config = TranslationConfig()
-        assert config.mt_engine == "hymt-7b"
+        assert config.mt_engine == "hymt2-7b"
 
     def test_default_glossary_mode_is_post(self):
         """Varsayilan glossary mode 'post' olmali."""

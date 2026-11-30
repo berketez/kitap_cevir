@@ -187,6 +187,7 @@ __all__ = [
     "context_overflow",
     "is_context_error",
     "MT_HTTP_SERVER_ERROR_MAX_ITEMS",
+    "MT_HTTP_TIMEOUT_MAX_ITEMS",
     "short_detail",
     "format_seconds",
     "output_token_limit",
@@ -228,6 +229,20 @@ _DETAIL_MAX_CHARS = 300
 # Yamalanabilir (çağrı anında ``backends.MT_HTTP_SERVER_ERROR_MAX_ITEMS``).
 # NOT: config/defaults.py'ye taşınmalı (bu dalgada dondurulmuş dosya).
 MT_HTTP_SERVER_ERROR_MAX_ITEMS = 5
+
+# Sunucu bağlantıyı kabul edip hiç yanıt vermiyor (çalıştırıcı asılı kaldı) ya
+# da model her istekte zaman aşımını aşacak kadar yavaş: art arda bu kadar
+# üretim isteği zaman aşımına uğrarsa devre açılır (MSG_SERVER_TIMEOUTS; koşu
+# "model kullanılamıyor" ile biter, kaldığı yerden devam edilebilir). Araya
+# giren başarılı yanıt sayacı sıfırlar. Değer, TEK bir paragrafın en kötü
+# durumda art arda gönderdiği istekten (toplu geçişte 1 + kurtarma zincirinin
+# varsayılan bütçesi 6, latex_pipeline.yerel_kurtarma.KURTARMA_DENEME_BUTCESI)
+# büyük seçildi: sağlıklı sunucuda zaman aşımına uğrayan tek uzun paragraf
+# devreyi tek başına açamaz. Akışlı istekte veri gelmişse (model düşünüyor ya
+# da yazıyor) zaman aşımı sayılmaz: o durumu düşünme bekçisi yönetir.
+# Yamalanabilir (çağrı anında ``backends.MT_HTTP_TIMEOUT_MAX_ITEMS``).
+# NOT: config/defaults.py'ye taşınmalı (bu dalgada başka düzeltmenin dosyası).
+MT_HTTP_TIMEOUT_MAX_ITEMS = 8
 
 
 # ---------------------------------------------------------------------------
@@ -1172,6 +1187,7 @@ class MTBackend:
         self._circuit_lock = threading.Lock()
         self._consecutive_failures = 0
         self._consecutive_item_errors = 0   # sunucu yanıt verdi ama parça HTTP hatası (F4-05)
+        self._consecutive_timeouts = 0      # üretim isteği yanıtsız zaman aşımına uğradı
         self._circuit_reason: Optional[str] = None
         self._circuit_exc: Type[BackendUnavailable] = BackendUnavailable
         self.think_budget = resolve_think_budget(spec)
@@ -1440,10 +1456,27 @@ class MTBackend:
             raise self._circuit_exc(reason)
 
     def record_success(self) -> None:
-        if self._consecutive_failures or self._consecutive_item_errors:
+        if (self._consecutive_failures or self._consecutive_item_errors
+                or self._consecutive_timeouts):
             with self._circuit_lock:
                 self._consecutive_failures = 0
                 self._consecutive_item_errors = 0
+                self._consecutive_timeouts = 0
+
+    def record_timeout(self, reason: str) -> bool:
+        """Üretim isteği yanıtsız zaman aşımına uğradı.
+
+        Öteki sayaçlardan AYRI art arda sayaç; ``MT_HTTP_TIMEOUT_MAX_ITEMS``
+        istekte bir başarı gelmezse devre ``reason`` ile açılır (True).
+        """
+        with self._circuit_lock:
+            self._consecutive_timeouts += 1
+            limit = max(1, int(MT_HTTP_TIMEOUT_MAX_ITEMS))
+            if self._consecutive_timeouts >= limit and not self._circuit_reason:
+                self._circuit_reason = reason
+                logger.error("[MT ARKA UÇ] Devre açıldı (%d istek art arda zaman aşımı): %s",
+                             self._consecutive_timeouts, reason)
+            return bool(self._circuit_reason)
 
     def record_item_error(self, reason: str) -> bool:
         """Sunucu yanıt verdi ama parça HTTP hatasıyla çevrilemedi (F4-05).

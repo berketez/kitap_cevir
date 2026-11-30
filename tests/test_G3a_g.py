@@ -104,8 +104,10 @@ class TestMT22Substack:
 # ===========================================================================
 # (5) mt okuma MT-21 — formülden sonra ek önünde boşluk
 # ===========================================================================
-# Kanıt: iki model çıktısında yedi yer. Yalnız boşluk silinir; ekin ünlü
-# uyumu ("$\vec{e}$’nın") model hatasıdır, dokunulmaz.
+# Kanıt: iki model çıktısında yedi yer. Bu kural yalnız boşluğu siler;
+# harfle biten formülden sonraki ekin uyumu ("$\vec{e}$’nın") dokunulmaz.
+# Rakamla biten sayı / göndermeden sonraki ekin uyumunu C4 (2026-11-11)
+# düzeltir: "Şekil 2.1 ’dan" -> "Şekil 2.1’den" (tests/test_C4_dizgi_20261111.py).
 class TestMT21EkOnundeBosluk:
     @pytest.mark.parametrize("before,after", [
         (r"(kabaca küçük kütle sınırında) $t^{1/3}$ ’nin",
@@ -113,9 +115,9 @@ class TestMT21EkOnundeBosluk:
         (r"“düğüm vektörü” diye anılan $\vec{e}$ ’nın",
          r"“düğüm vektörü” diye anılan $\vec{e}$’nın"),
         ("bu eksen takımında da yazılabilir. Şekil 2.1 ’dan",
-         "bu eksen takımında da yazılabilir. Şekil 2.1’dan"),
+         "bu eksen takımında da yazılabilir. Şekil 2.1’den"),
         ("Denk. (1.3) ’ın geçerli olduğu bölgede.",
-         "Denk. (1.3)’ın geçerli olduğu bölgede."),
+         "Denk. (1.3)’ün geçerli olduğu bölgede."),
         (r"zira $v \to 0$ iken $r \to \infty$ ’te kalır.",
          r"zira $v \to 0$ iken $r \to \infty$’te kalır."),
         (r"yüzeyindeki sıcaklık $T_2=2\,^{\circ}\mathrm{C}$ ’tür",
@@ -133,18 +135,20 @@ class TestMT21EkOnundeBosluk:
             assert after in out, (manual, out)
 
     @pytest.mark.parametrize("text", [
-        # Açılış tırnağı gibi kullanılan ASCII kesme (kapanışlı sözcük)
-        "Bu $x$ 'nin' sözcüğü değil.",
+        # Açılış tırnağı gibi kullanılan ASCII kesme (kapanışlı sözcük):
+        # birleşmez; C4 B-5 (2026-11-11) tırnağı Türkçe ‘…’ yapar.
+        ("Bu $x$ 'nin' sözcüğü değil.", "Bu $x$ ‘nin’ sözcüğü değil."),
         # Kesmeden sonra boşluk: ek değil
         "Değer $x$ ’ ve devamı.",
         # Harften sonra: kapsam dışı (formül/sayı değil)
         "Ankara ’da toplantı.",
-        # Kesmeden sonra büyük harf: ek değil
-        "Sonuç $x$ ’Ali’ dedi.",
+        # Kesmeden sonra büyük harf: ek değil (C4 B-5: tırnak ‘…’ olur)
+        ("Sonuç $x$ ’Ali’ dedi.", "Sonuç $x$ ‘Ali’ dedi."),
     ])
     def test_dokunulmayanlar(self, text):
+        text, expected = text if isinstance(text, tuple) else (text, text)
         out, _ = _san(text + "\n")
-        assert text in out
+        assert expected in out
 
     def test_kod_ornegine_dokunulmaz(self):
         code = "\\begin{verbatim}\n$x$ ’nin\n\\end{verbatim}\n"

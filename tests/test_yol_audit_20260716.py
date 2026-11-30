@@ -304,10 +304,12 @@ class TestG3Naturalizer:
         assert "hiçkabul" not in out
         assert "hiçbir şekilde" in out
 
-    def test_bir_sekilde_still_removed_standalone(self):
+    def test_bir_sekilde_korunur(self):
+        # "bir şekilde" silme kuralı kaldırıldı: kaynağa bakmadan doğru
+        # çeviriden sözcük siliyordu ("herhangi bir şekilde etkilemez" ->
+        # "herhangi etkilemez"). Modelin çevirisi aynen kalır.
         out = self._nat().naturalize("Adam garip bir şekilde davrandı çünkü kızgındı.")
-        assert "bir şekilde" not in out
-        assert "garip davrandı" in out
+        assert "garip bir şekilde davrandı" in out
 
     def test_turkish_reduplication_preserved(self):
         # #27: ikileme ('yavas yavas') mesru — silinmemeli

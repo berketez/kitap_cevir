@@ -1,16 +1,21 @@
 # Yerel Model ile Çevir: Model Kaynakları ve Yeni Model Ekleme
 
 "Yerel model ile çevir" kitabı bu bilgisayarda çalışan bir dil modeliyle
-baştan sona çevirir. Bu yol **beta** aşamasındadır: çeviri modelin gücüne
-bağlıdır ve çıktı gözden geçirilmemiş bir taslaktır.
+baştan sona çevirir. Çeviri kalitesi seçilen modele bağlıdır ve çıktı, bir
+insanın gözden geçirmediği makine çevirisidir; en iyi sonuç için "PDF'den TeX
+çıkar" yolu önerilir.
 
-Önerilen ve varsayılan model **HY-MT 1.5 7B**'dir (Tencent; MLX, kimliği
-`hymt-7b`). En çok sınanan model budur ve kalite denetiminin eşikleri onun
-çıktısına göre ayarlıdır; yerel model kullanacaksanız onu seçmenizi öneririz.
-DMG kurulumunda Bileşenler ekranından, kaynak koddan kurulumda kurulum
+Önerilen ve varsayılan model **Hy-MT2 7B**'dir (Tencent; Apache-2.0; MLX,
+kimliği `hymt2-7b`). En çok sınanan model budur; yerel model kullanacaksanız
+onu seçmenizi öneririz. Tam (bf16) sürümü en az 32 GB belleği olan bir Mac
+ister. DMG kurulumunda Bileşenler ekranından, kaynak koddan kurulumda kurulum
 rehberindeki komutla kurulur (`docs/KURULUM_VE_KULLANIM.md`, Bölüm 2.3 ve
-2.6). Onun yerine dört kaynaktan bir model seçilebilir; bu kaynaklar
-desteklenir ama **beta düzeyindedir ve daha az sınanmıştır**:
+2.6). Onun yerine dört kaynaktan bir model seçilebilir. Bu kaynaklar
+desteklenir: boru hattı (kalite denetimi, kayıpsızlık denetimi, dizgi) her
+modelde aynı çalışır, çeviri kalitesi ise seçilen modele bağlıdır.
+16–24 GB'lık Mac için Hy-MT2 7B'nin 8 bit nicemlenmiş sürümü önerilir
+(kimliği `hymt2-7b-8bit`; kurulumu: `docs/KURULUM_VE_KULLANIM.md`, Bölüm
+2.7). Başka bir küçük ya da nicemlenmiş model de bu kaynaklardan seçilebilir:
 
 1. **MLX klasörü:** `models/` klasöründeki MLX biçimli model; mlx-lm ile
    uygulamanın kendi sürecinde çalışır.
@@ -38,11 +43,11 @@ dosyaları yalnızca nadir durumlar içindir (Bölüm 5).
 | Kural | Açıklama |
 |---|---|
 | Yalnız bu bilgisayar | Sunucu adresi yalnız `127.0.0.1`, `localhost` ya da `::1` olabilir. Yerel ağdaki ya da internetteki bir sunucuya bağlanılmaz, API anahtarı desteği yoktur ve sistemin proxy ayarı bu isteklerde kullanılmaz. |
-| Kaynak dil | "Yerel model ile çevir" yolunun kaynak dilleri: İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca. Bu liste bütün modellerde (HY-MT 1.5 7B dahil) aynıdır. İngilizceden başka kaynak dillerde çeviri kalitesi seçilen modele bağlıdır; HY-MT 1.5 7B ile bu dillerden yalnız kısa Almanca ve Rusça deneme belgeleri sınandı. |
+| Kaynak dil | "Yerel model ile çevir" yolunun kaynak dilleri: İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca. Bu liste bütün modellerde (Hy-MT2 7B dahil) aynıdır. İngilizceden başka kaynak dillerde çeviri kalitesi seçilen modele bağlıdır; Hy-MT2 7B ile bu dillerden yalnız kısa Almanca ve Rusça deneme belgeleri sınandı. |
 | Dil kapıları | Kitabın dili her modelde aynı iki kapıda ölçülür ve ölçülen dil çeviriye aktarılır (modele verilen talimat, çevrilmeden kalan satırın denetimi). Dili desteklenmeyen kitap çıkış kodu 4 ile durur. Tespit yanlışsa dil kartın **Kaynak dil** listesinden, komut satırında `--kaynak-dil` ile verilir. |
 | Hedef dil yalnız Türkçe | Hedef dil seçeneği yoktur; her model Türkçeye çevirir. |
 | Taranan tek klasör `models/` | MLX klasörleri ve GGUF dosyaları yalnız `models/` klasöründe aranır. LM Studio'nun ya da Hugging Face'in indirme klasörleri taranmaz; başka yerdeki bir model `models/` altına sembolik bağla konur (Bölüm 3.5). |
-| Çeviri belleği model başına ayrı | Her model yalnız kendi önceki çevirilerini bellekten kullanır; bir modelin kayıtları başka modelde görünmez. HY-MT 1.5 7B'nin mevcut kayıtları olduğu gibi korunur. |
+| Çeviri belleği model başına ayrı | Her model yalnız kendi önceki çevirilerini bellekten kullanır; bir modelin kayıtları başka modelde görünmez. Eski HY-MT 1.5 7B kurulumlarının kayıtları olduğu gibi korunur; Hy-MT2 onları görmez. |
 | Düşünen modeller | Düşünme resmî yolla kapatılabiliyorsa kapatılır; kapatılamıyorsa model düşünerek çevirir (daha yavaştır); model cevap üretemezse çeviri açık bir iletiyle durur (Bölüm 6). |
 | Platform | Uygulama yine yalnızca macOS + Apple Silicon (M serisi) bir Mac'te çalışır. |
 
@@ -50,7 +55,7 @@ dosyaları yalnızca nadir durumlar içindir (Bölüm 5).
 
 | Kaynak | Hazırlık | Kimlik örneği | Çeviri nerede çalışır |
 |---|---|---|---|
-| Yerleşik HY-MT 1.5 7B (önerilen) | DMG: Bileşenler ekranı; kaynak koddan: `models/hymt-7b-mlx` (kurulum rehberi, Bölüm 2.6) | `hymt-7b` | Uygulamanın süreci, mlx-lm |
+| Yerleşik Hy-MT2 7B (önerilen) | DMG: Bileşenler ekranı; kaynak koddan: `models/hymt2-7b` (kurulum rehberi, Bölüm 2.6) | `hymt2-7b` | Uygulamanın süreci, mlx-lm |
 | MLX klasörü | `models/` altında MLX klasörü | `mlx:qwen3-8b-mlx` | Uygulamanın süreci, mlx-lm |
 | Ollama | Ollama kurulu, model indirilmiş, sunucu açık | `ollama:qwen3:8b` | Ollama sunucusu (bu bilgisayarda) |
 | LM Studio | Model LM Studio'da indirilmiş, yerel sunucu açık | `lmstudio:qwen/qwen3-8b` | LM Studio sunucusu (bu bilgisayarda) |
@@ -79,7 +84,7 @@ Her kaynakta akış aynıdır: **hazırla → Modelleri tara → seç → Çevir
    düğmeyle yenilenir. Kartta son taramanın saati yazar.
 3. **Seç:** **Model** listesinden modeli seçin. Her seçenekte modelin adı ve
    kaynağı, düşünme durumu, biliniyorsa ayrıntısı (parametre sayısı, niceleme,
-   mimari) ve boyutu yazar; HY-MT 1.5 7B "önerilen" diye işaretlidir. Seçim
+   mimari) ve boyutu yazar; Hy-MT2 7B "önerilen" diye işaretlidir. Seçim
    hatırlanır.
 4. **Çevir:** Düğmeye basınca model önce birkaç saniyelik son bir denetimden
    geçer. Sunucu kapandıysa ya da model artık yoksa iş başlamaz ve nedeni
@@ -90,7 +95,7 @@ Bilmeniz gerekenler:
 - Listede yalnızca taramada gerçekten bulunan modeller görünür. Sunucusu
   kapalı bir kaynaktan model listelenmez; onun yerine kartta o kaynağın
   durumu yazar (ör. "Ollama sunucusu kapalı ya da erişilemiyor (…)").
-  Yerleşik HY-MT 1.5 7B listede her zaman bulunur.
+  Yerleşik Hy-MT2 7B listede her zaman bulunur (kurulu değilse nedeniyle).
 - Kullanılamayan bir model (mimarisi tanınmayan MLX klasörü, llama-cpp-python
   kurulu değilken GGUF dosyası, gömme modeli vb.) listede "kullanılamaz" diye
   görünür. Böyle bir model seçilirse **Çevir** soluk kalır ve nedeni altında
@@ -130,8 +135,10 @@ depoları) doğrudan `models/` altına indirilebilir.
 - Kimlik: `mlx:<klasör adı>`, örneğin `mlx:qwen3-8b-mlx`.
 - `models/<klasör>` yoksa `models/<klasör>.nosync` da denenir (iCloud
   eşitlemesinden kaçınma deseni).
-- Klasör adında "HY-MT" geçiyorsa HY-MT'nin özel istem biçimi, geçmiyorsa
-  modelin kendi sohbet şablonu kullanılır. Adında "HY-MT" geçmeyen, HY-MT'den
+- Klasör adında "HY-MT" geçiyorsa HY-MT'nin özel istem biçimi (adında
+  "Hy-MT2" geçiyorsa Hy-MT2'nin istem kalıbı), geçmiyorsa modelin kendi
+  sohbet şablonu kullanılır. Kendi nicemlediğiniz bir Hy-MT2 klasörü (ör.
+  `Hy-MT2-7B-6bit`) böylece önerilen modelle aynı istemle çalışır. Adında "HY-MT" geçmeyen, HY-MT'den
   türetilmiş bir model için biçim bir kayıtla belirtilir (Bölüm 5.2).
 - Kurulu mlx-lm sürümünün tanımadığı mimariler listede "kullanılamaz"
   görünür (ör. mlx-lm 0.30.7 `gemma4`'ü tanımıyor). Böyle bir model LM Studio
@@ -282,7 +289,7 @@ python translate_book.py kitap.pdf --mt-engine 'openai:http://127.0.0.1:8080/v1|
 ```
 
 `|` kabukta boru işaretidir; `openai:` kimliğini tek tırnak içinde yazın.
-`--mt-engine` verilmezse varsayılan `hymt-7b` kullanılır; komut satırı
+`--mt-engine` verilmezse varsayılan `hymt2-7b` kullanılır; komut satırı
 arayüzün son seçimini okumaz.
 
 Taramayı terminalde görmek için:
@@ -300,7 +307,9 @@ alanında yazar (Bölüm 6).
 
 | Kimlik | Anlamı |
 |---|---|
-| `hymt-7b` | Yerleşik HY-MT 1.5 7B (varsayılan, önerilen) |
+| `hymt2-7b` | Yerleşik Hy-MT2 7B (varsayılan, önerilen) |
+| `hymt2-7b-8bit` | Yerleşik Hy-MT2 7B 8 bit (16–24 GB'lık Mac için; yalnız `models/hymt2-7b-8bit` varsa listelenir) |
+| `hymt-7b` | Yerleşik HY-MT 1.5 7B (eski kurulumlar için; yalnız `models/hymt-7b-mlx` varsa listelenir) |
 | `<ad>` | `config/mt_engines.json`'daki kayıt (ad `:` içeremez) |
 | `mlx:<klasör>` | `models/<klasör>` (ya da `models/<klasör>.nosync`), mlx-lm ile |
 | `gguf:<dosya>.gguf` | `models/<dosya>.gguf`, llama-cpp-python ile |
@@ -430,7 +439,8 @@ Kayıt kuralları:
 
 - Ad yalnızca harf, rakam, `.`, `_` ve `-` içerebilir (en çok 64 karakter);
   `:` içeremez, böylece önekli kimliklerle karışmaz.
-- Yerleşik `hymt-7b` adı kullanıcı kaydıyla ezilemez.
+- Yerleşik motor adları (`hymt2-7b`, `hymt-7b` ve öteki yerleşik kimlikler)
+  kullanıcı kaydıyla ezilemez.
 - Bozuk ya da eksik bir kayıt çeviriyi durdurmaz: günlüğe uyarı yazılır ve
   kayıt atlanır. Model yükleme hatası ise her zaman açık bir hatadır.
 
@@ -438,7 +448,7 @@ Kayıt kuralları:
 
 Qwen3, gpt-oss, DeepSeek-R1 gibi modeller yanıttan önce "düşünür". Kural
 şudur: **düşünme resmî yolla kapatılabiliyorsa kapatılır; kapatılamıyorsa
-model düşünerek çevirir.** HY-MT 1.5 7B düşünmeyen bir modeldir; bu bölüm onun
+model düşünerek çevirir.** Hy-MT2 7B düşünmeyen bir modeldir; bu bölüm onun
 çevirisini değiştirmez.
 
 **Düşünme durumu.** Tarama, kaynağın bildirdiğinden her modelin düşünme
@@ -532,8 +542,10 @@ dayandı" uyarısı, çeviri sonunda da toplam sayı yazılır.
   kalıpları temizler ("Here is the translation:" ya da "İşte çeviri:" gibi
   önsözler, çıktıyı tırnağa ya da kod çitine sarma, sona eklenen not,
   `<think>` blokları); kalanını kalite denetimi yakalar.
-- **Kalite denetiminin eşikleri HY-MT 1.5 7B çıktısına göre ayarlıdır.** Yeni
-  bir modelle çevrilen ilk kitapta `qc_report.txt` dosyasını gözden geçirin.
+- **Kalite denetimi her modelde aynı kurallarla çalışır;** hangi modelin
+  çevirdiğine değil, kaynağa göre neyin eksik ya da fazla olduğuna bakar. Yeni
+  bir modelle çevrilen ilk kitapta `qc_report.txt` dosyasını, özellikle
+  "KAYIPSIZLIK DENETİMİ" bölümünü gözden geçirin.
 - **Korunan öğeler:** formül, atıf gibi öğeler modele `<<LATEX_3>>` gibi yer
   tutucularla gider. Model bir yer tutucuyu kaybederse o paragraf özgün
   hâline döner.
@@ -577,7 +589,7 @@ aşımı, boş çıktı, düşünme sınırı, üretim hatası gibi) işi durdur
 | GGUF modeli llama-cpp-python ile yüklenemedi (…) | Kurulu llama.cpp bu mimariyi tanımıyor olabilir; modeli Ollama ya da LM Studio üzerinden deneyin. |
 | Geçerli bir GGUF model dosyası değil (…) | Dosya yarım inmiş ya da bozuk olabilir, ya da bir görsel projektör (`mmproj`) dosyasıdır; modeli yeniden indirin. |
 | GGUF dosyası bulunamadı: … | Dosya adını ve `models/` altında durduğunu denetleyin; sembolik bağ kırılmış olabilir (`ls -l models/`). |
-| Çeviri modeli kurulu değil: … | HY-MT 1.5 7B kurulu değil. DMG kurulumunda Bileşenler ekranından indirin; kaynak koddan kurulumda kurulum rehberindeki `mlx_lm.convert` komutunu çalıştırın (`docs/KURULUM_VE_KULLANIM.md`, Bölüm 2.6). |
+| Çeviri modeli kurulu değil: … | Hy-MT2 7B kurulu değil. DMG kurulumunda Bileşenler ekranından indirin; kaynak koddan kurulumda kurulum rehberindeki indirme komutunu çalıştırın (`docs/KURULUM_VE_KULLANIM.md`, Bölüm 2.6). |
 | MLX model klasörü bulunamadı: … | Klasör adını ve `models/` altında durduğunu denetleyin; sembolik bağ kırılmış olabilir. |
 | MLX klasöründe model dosyaları eksik (…): … | İndirme ya da dönüştürme yarım kalmış: `config.json`, `*.safetensors` ve tokenizer dosyaları bulunmalı. |
 | Kurulu mlx-lm bu mimariyi tanımıyor (gemma4); mlx-lm güncellenmeli ya da model LM Studio üzerinden kullanılmalı. | Modeli LM Studio'da açın ya da mlx-lm'i güncelleyin (güncellemeden sonra varsayılan modelle kısa bir deneme yapın). |
@@ -591,11 +603,12 @@ aşımı, boş çıktı, düşünme sınırı, üretim hatası gibi) işi durdur
 | Model yüklenemedi (…): … | Sunucu modeli belleğe alamadı; ayrıntı iletide. Sunucunun kendi günlüğüne bakın; gerekirse modeli yeniden indirin ya da başka bir model seçin. |
 | … isteği başarısız oldu (HTTP …): … | Sunucu isteği reddetti; nedeni iletideki ayrıntıda. Sunucu sürümü ya da model ayarı uyumsuz olabilir. |
 | … yanıtı beklenen biçimde değil: … | Sunucu tanınmayan bir yanıt verdi (çoğunlukla sürüm uyumsuzluğu); sunucuyu güncelleyin ya da modeli başka bir kaynaktan deneyin. |
-| Bu model düşünmesini bitirip çeviri üretemiyor: son … parçanın … tanesinde düşünme payı doldu, yeniden denemede de cevap gelmedi. Başka bir model seç — önerilen: … | Düşünmesi kapatılamayan model paragrafların çoğunda cevap üretemedi; çeviri çıkış kodu 5 ile durdu (Bölüm 6). Önerilen modeli (HY-MT 1.5 7B) ya da düşünmeyen başka bir model seçin. |
+| Bu model düşünmesini bitirip çeviri üretemiyor: son … parçanın … tanesinde düşünme payı doldu, yeniden denemede de cevap gelmedi. Başka bir model seç — önerilen: … | Düşünmesi kapatılamayan model paragrafların çoğunda cevap üretemedi; çeviri çıkış kodu 5 ile durdu (Bölüm 6). Önerilen modeli (Hy-MT2 7B) ya da düşünmeyen başka bir model seçin. |
 | Seçilen model düşünmeyi kapatmıyor ve düşünme sınırını aşıyor (ilk … parçadan … tanesinde); düşünmeyen bir model seçin. | Bu ileti önceki sürümlerden kalmadır; eski bir kitap klasörünün `pipeline.log` dosyasında görülebilir. Bu sürümde düşünmesi kapatılamayan model durdurulmaz, düşünerek çevirir (Bölüm 6). |
 | Segment modelin bağlam sınırını aşıyor (… > … token). | Kayıtta `num_ctx` (Ollama) ya da `n_ctx` (GGUF) değerini artırın (Bölüm 5.2); LM Studio'da modeli daha uzun bağlam uzunluğuyla (Context Length) yükleyin. Paragrafın çevirisi bağlamda kalan yere sığmadığında da bu ileti görünür: kesik çeviri kabul edilmez, paragraf özgün kalır. |
 | Model boş çıktı döndürdü. | Düşünen bir model payını düşünmeye harcamış olabilir (Bölüm 6); başka bir model deneyin. |
 | Model 240 sn içinde yanıt vermedi. | Model bu bilgisayar için çok yavaş; daha küçük bir model seçin ya da kayıtta `request_timeout_s` değerini artırın. Düşünerek çeviride iletideki süre paragrafın o denemedeki süre sınırıdır. |
+| … art arda … istekte … sn içinde yanıt vermedi. Sunucu takılmış ya da model bu bilgisayar için çok yavaş görünüyor; kalan segmentler denenmeden geçildi. | Sunucu bağlantıyı kabul ediyor ama art arda gelen istekler zaman aşımına uğradı (çalıştırıcı asılı kaldı ya da model bu bilgisayar için çok yavaş). Çeviri çıkış kodu 5 ile durur; sunucuyu yeniden başlatıp kaldığı yerden devam edin. Sürerse daha küçük bir model seçin ya da kayıtta `request_timeout_s` değerini artırın. Tek tük uzun paragrafta görülen zaman aşımı işi durdurmaz: o paragraf özgün kalır. |
 | Model düşünme sınırını aştı (… > … token); parça çevrilmedi. | Model, düşünme payı içinde cevap vermedi (Bölüm 6). Paragraf özgün kalır ve işaretlenir; çok sık görülüyorsa düşünmeyen bir model seçin ya da kayıtta `think_budget` değerini değiştirin. |
 | … üretimi başarısız oldu: … | Model üretim sırasında hata verdi; o paragraf özgün kalır. Sık tekrarlanırsa modeli yeniden yükleyin ya da başka bir model deneyin. |
 | “…” bir Ollama bulut modeli, bu bilgisayarda çalışmaz: çevrilecek metin … adresine gönderilirdi. Yalnız bu bilgisayarda çalışan modeller kullanılır. | Bulut modelleri (adı `-cloud` / `:cloud` ile biten ya da ollama.com'a bağlı modeller) yerel Ollama'dan listelense de çeviriyi ollama.com'da yapar; kitap metni bu bilgisayardan çıkardı. Yerel bir model indirin (ör. `ollama pull qwen3:8b`) ve onu seçin. |

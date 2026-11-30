@@ -161,7 +161,13 @@ class TestMT1ParcaliYol:
         lt, srv = ollama_translator("en", reply=_lose_over(0))
         out = lt.translate(EN_PARCALI)
         sent = _requests(srv)
-        assert all(t.startswith("Take a pair of bodies") for t in sent), sent
+        # B1 (2026-11-11): kurtarma sırası cümle düzeyini de dener; istekler
+        # satırın BÜTÜNÜ ya da BÜTÜN bir cümlesidir (yer tutucu sınırından
+        # bölünmüş parça yok).
+        assert all(t.startswith(("Take a pair of bodies",
+                                 "Pick an inertial reference",
+                                 "The location of"))
+                   for t in sent), [t[:40] for t in sent]
         # özgün satır (translate() sonu çift boşlukları tekler; metin birebir)
         assert _ws(out) == _ws(EN_PARCALI)
         assert EN_PARCALI_TR_BOZUK not in out
@@ -206,8 +212,14 @@ class TestMT1ParcaliYol:
         stashed, stash = lt._stash_protected(DE_107)
         lt._stash_list = stash
         out = lt._translate_line_preserving_placeholders(stashed)
-        assert out == stashed
+        # B1 (2026-11-11): cümle düzeyi kurtarma — yer tutucusuz ilk cümle
+        # çevrilir, hep tutmayan ikinci cümle özgün dilde BİREBİR kalır;
+        # parça "kısmi" işaretlenir (eskiden bütün satır özgün kalıyordu).
+        ikinci = stashed[stashed.index("Bei Stahl"):]
+        assert out.endswith(ikinci)
+        assert "Überschlagsrechnungen" not in out
         assert lt.stats.kept_source_segments == 1
+        assert lt.stats.kept_source_list[0]["kismi"] is True
 
     def test_altyazi_yolu_parcalamaz(self):
         calls = []
@@ -255,7 +267,11 @@ class TestMT7SayiKorumasi:
         lt, srv = ollama_translator("de", reply=_insert_leq)
         out = lt.translate(DE_153)
         assert "≤" not in out and "\\leq" not in out
-        assert _ws(out) == _ws(DE_153)                   # özgün (Almanca) kaldı
+        # B1 (2026-11-11): bekçiye takılan ilk cümle özgün (Almanca) kalır;
+        # sorunsuz ikinci cümle cümle düzeyi kurtarmayla çevrilir.
+        ilk = DE_153[:DE_153.index("Die Energiebilanz")].strip()
+        assert _ws(ilk) in _ws(out)
+        assert "Energiebilanz" not in out
         assert lt.stats.number_reverts >= 1
         assert lt.stats.kept_source_segments == 1
 

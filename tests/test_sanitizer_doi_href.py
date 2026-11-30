@@ -42,11 +42,15 @@ def test_href_url_doi_preserved():
     assert _balance(out) == 0
 
 
-def test_bare_doi_still_removed():
-    """Bare (href disinda) standalone DOI boilerplate yine silinebilmeli."""
+def test_bare_doi_kept():
+    """Çıplak DOI artık silinmez (11 Kas 2026, Berke: yalnız kesin gereksiz olan
+    silinir). Eski davranış kaynakçadaki makale DOI'lerini siliyordu (AI/ML
+    kitabında 313 DOI'den 162'si). DOI korunur; derleme güvenliği için
+    ``\\url{}`` içine alınır."""
     line = "Some text https://doi.org/10.1007/978-3-642-99999-9 trailing"
     out = _sanitize(line)
-    assert "doi.org/10.1007/978-3-642-99999-9" not in out
+    assert "doi.org/10.1007/978-3-642-99999-9" in out
+    assert _balance(out) == 0
 
 
 def test_multiple_href_dois_balanced():

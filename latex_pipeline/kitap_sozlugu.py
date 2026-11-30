@@ -23,11 +23,14 @@ Bölümler:
    önüne geçer.
 3. Uygulama — (a) istem düzeyi: :meth:`KitapSozlugu.istem_bloku` segmentte
    geçen terimlerin karşılıklarını talimata ekler (HY-MT'nin resmî
-   "terminology intervention" biçimi; VARSAYILAN KAPALI, bkz.
-   :data:`ISTEM_TERIMLERI_VARSAYILAN`); (b) :meth:`KitapSozlugu.verify_terms`
+   "terminology intervention" biçimi; VARSAYILAN AÇIK, bkz.
+   :data:`ISTEM_TERIMLERI_VARSAYILAN`; kalıp karşılığın cümleye bölünmeden
+   sığmayacağı geçişte terim verilmez); (b) :meth:`KitapSozlugu.verify_terms`
    yalnız çıktıda ÖZGÜN dilde kalmış terimi tam eşleşmeyle karşılığına
-   çevirir; (c) :func:`tutarlilik_bulgulari` QC'ye "aynı kaynak terime
-   farklı karşılık" UYARILARINI verir (otomatik değiştirme yok).
+   çevirir (cümleyi bozacak değişikliği yapmaz) ve sözlük karşılığının
+   büyük harf yazımını onarır ("Iyon" -> "İyon"); (c)
+   :func:`tutarlilik_bulgulari` QC'ye "aynı kaynak terime farklı karşılık"
+   UYARILARINI verir (otomatik değiştirme yok).
 
 Modül yalnız standart kütüphaneye ve ``core.lang_detect``'e dayanır; model
 yüklemez. Çevirmen nesnesi dışarıdan verilir (ördek tipleme:
@@ -36,16 +39,20 @@ yüklemez. Çevirmen nesnesi dışarıdan verilir (ördek tipleme:
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import logging
 import math
 import os
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
-    Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple,
+    Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence,
+    Set, Tuple,
 )
 
 logger = logging.getLogger(__name__)
@@ -196,25 +203,73 @@ def _belirtecler(parca: str) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# Hafif biçim birleştirme (yalnız SAYIM için; yüzey biçim korunur)
+# Hafif biçim birleştirme ve sözlük biçimi (C2, 2026-11-11; bulgu B-18)
 # ---------------------------------------------------------------------------
-# Aynı terimin çekimli biçimleri (Almanca çoğul, Rusça hâl ekleri, İtalyanca
-# tekil/çoğul) sıklığı bölmesin diye sayım anahtarı kaba bir kök kullanır.
-# Sözlüğe yazılan biçim kitapta EN SIK geçen yüzey biçimdir (kök değil).
+# Aynı terimin çekimli biçimleri (Almanca çoğul ve hâl, Rusça hâl ekleri,
+# İtalyanca tekil/çoğul) sıklığı bölmesin diye sayım anahtarı kaba bir kök
+# kullanır. Sözlüğe yazılan biçim SÖZLÜK BİÇİMİDİR (yalın tekil): kitapta
+# geçiyorsa oradan seçilir; geçmiyorsa yalnız kuralı kesin olan durumda
+# üretilir (:func:`_ru_ad_yalini`), aksi hâlde en sık yüzey biçim kalır ve
+# aday "yalın değil" diye işaretlenir. Biçimbilim kütüphanesi yoktur (yeni
+# bağımlılık eklenmez); kurallar dilbilgisi sabitleridir, sözlük değildir.
 
+#: Rusça ad ve sıfat çekim ekleri (kök adayı üretimi; hepsi denenir).
 _RU_EKLER = (
-    "ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими", "иях", "ах",
-    "ях", "ой", "ей", "ом", "ем", "ую", "юю", "ая", "яя", "ое", "ее", "ые",
-    "ие", "ый", "ий", "ов", "ев", "ам", "ям", "а", "я", "у", "ю", "е", "ы",
-    "и", "о", "ь", "й",
+    "иями", "иях", "иям", "ией", "ием", "ами", "ями", "ого", "его", "ому",
+    "ему", "ыми", "ими", "ия", "ие", "ии", "ий", "ию", "ах", "ях", "ой",
+    "ей", "ом", "ем", "ую", "юю", "ая", "яя", "ое", "ее", "ые", "ый", "ов",
+    "ев", "ам", "ям", "ых", "их", "ым", "им", "ью", "а", "я", "у", "ю", "е",
+    "ы", "и", "о", "ь", "й",
 )
+
+#: Almanca ad çekim ekleri (çoğul ve hâl).
+_DE_EKLER = ("ern", "en", "es", "er", "e", "n", "s")
+
+#: Almanca çoğul ünlü değişimi (Wand / Wände) kök adayında geri alınır.
+_DE_UMLAUT = str.maketrans("äöü", "aou")
+
+#: Almancada adı (büyük harfli) sıfat ve eylemden ayıran kök öneki:
+#: "Wärme" (ad) ile "warme" (sıfat) ünlü değişimi geri alınınca aynı harf
+#: dizisine iner; önek ikisini ayrı tutar.
+_DE_AD_ONEKI = "^"
 
 #: Kök kesmede sözcükte en az kalacak harf (kısa sözcük kesilmez).
 _KOK_EN_AZ_HARF = 4
 
+_RU_UNLULER = "аеёиоуыэюя"
+
+#: Rusçada kök en az üç harf kalır: kısa anahtar terimler ("сила", "тело")
+#: bir harflik ekle çekilir; dört harf sınırı bunları biçimlerine bölüyordu.
+_RU_KOK_EN_AZ_HARF = 3
+
+
+#: Uçucu ünlü aranan sözcüğün en az harfi ("сон" gibi kısa sözcükler dışarıda).
+_RU_UCUCU_EN_AZ_HARF = 5
+
+
+def _ru_ucucu_unlusuz(duz: str) -> Optional[str]:
+    """Sondaki iki ünsüzün arasındaki "о/е" atılmış biçim; kalıp yoksa None.
+
+    Rusçada ek almayan biçimde kök sonundaki ünsüz kümesinin arasına ünlü
+    girer (uçucu ünlü): eril yalın "скачок" (скачка, скачком), dişil ve nötr
+    çoğul ilgi hâli "форсунок" (форсунка), "сопел" (сопло). Ünlüsüz biçim
+    öteki çekimlerle ortak köktür.
+    """
+    if (len(duz) >= _RU_UCUCU_EN_AZ_HARF and duz[-2] in "ое"
+            and duz[-1] not in _RU_UNLULER + "ьйъ"
+            and duz[-3] not in _RU_UNLULER + "ьйъ"):
+        return duz[:-2] + duz[-1]
+    return None
+
 
 def _sayim_koku(sozcuk: str, dil: str) -> str:
-    """Sayım anahtarı için kaba kök (küçük harf)."""
+    """Sayım anahtarı için kaba kök (küçük harf; bağlamsız, tek değerli).
+
+    Rusça ve Almancada kitap düzeyindeki birleştirme
+    (:func:`_kitap_kokleri`) ve eşleşme (:func:`_kok_adaylari`) bunun
+    yerine bütün kök adaylarını kullanır; bu işlev öteki dillerin ve QC
+    çelişki denetiminin (:class:`KarsilikSecimleri`) anahtarıdır.
+    """
     w = sozcuk.lower()
     if len(w) <= _KOK_EN_AZ_HARF:
         return w
@@ -241,6 +296,498 @@ def _sayim_koku(sozcuk: str, dil: str) -> str:
             return w[:-1]
         return w
     return w
+
+
+@functools.lru_cache(maxsize=65536)
+def _kok_adaylari(sozcuk: str, dil: str) -> FrozenSet[str]:
+    """Sözcüğün olası kökleri (kendisi dahil).
+
+    Rusça ve Almancada tek bir "en uzun ek" kesimi yanıltır: yalın biçimi ek
+    gibi biten ad ("режим": -им, "нагрев": -ев, "Körper": -er) yanlış kesilir
+    ve çekimli biçimiyle buluşmaz. Bu yüzden eşleşen HER ek bir aday üretir;
+    iki sözcük ortak adayı varsa aynı sözcüğün biçimidir. Öteki dillerde tek
+    aday: :func:`_sayim_koku`.
+    """
+    if dil == "ru":
+        w = sozcuk.lower().replace("ё", "е")
+        out = {w}
+        for ek in _RU_EKLER:
+            if w.endswith(ek) and len(w) - len(ek) >= _RU_KOK_EN_AZ_HARF:
+                out.add(w[: -len(ek)])
+        ucucusuz = _ru_ucucu_unlusuz(w)
+        if ucucusuz:
+            out.add(ucucusuz)              # "скачок" ~ "скачка", "форсунок"
+        return frozenset(out)
+    if dil == "de":
+        onek = _DE_AD_ONEKI if sozcuk[:1].isupper() else ""
+        w = sozcuk.lower().translate(_DE_UMLAUT)
+        out = {onek + w}
+        for ek in _DE_EKLER:
+            if w.endswith(ek) and len(w) - len(ek) >= _KOK_EN_AZ_HARF:
+                out.add(onek + w[: -len(ek)])
+        return frozenset(out)
+    return frozenset((_sayim_koku(sozcuk, dil),))
+
+
+def _kitap_kokleri(sozcukler: Iterable[str], dil: str) -> Dict[str, str]:
+    """Kitabın sözcüklerini köke bağla: ``{sözcük: kök}``.
+
+    Rusça / Almanca: her sözcük, kök adayları içinden kitapta EN ÇOK sözcüğün
+    paylaştığı adaya bağlanır (karşılıklı kanıt; eşitlikte uzun aday). Yalın
+    "режим" ile "режима", "режиме" ortak adayda ("режим") buluşur; "реж"
+    adayını başka sözcük paylaşmaz. Öteki diller: :func:`_sayim_koku`.
+    """
+    sozcukler = list(dict.fromkeys(sozcukler))
+    if dil not in ("ru", "de"):
+        return {w: _sayim_koku(w, dil) for w in sozcukler}
+    adaylar = {w: _kok_adaylari(w, dil) for w in sozcukler}
+    destek: Counter = Counter(k for ks in adaylar.values() for k in ks)
+    return {w: max(ks, key=lambda k: (destek[k], len(k), k))
+            for w, ks in adaylar.items()}
+
+
+# --- Rusça: adın yalın biçimi ------------------------------------------------
+
+#: Ad çekim sınıfları: (ad, yalın eki, kök "и" ile mi biter, çekim ekleri).
+#: Sıra eşitlikte önceliktir (yaygın olan önce).
+_RU_AD_SINIFLARI: Tuple[Tuple[str, str, bool, FrozenSet[str]], ...] = (
+    ("eril", "", False, frozenset({"", "а", "у", "ом", "е", "ы", "и", "ов",
+                                   "ам", "ами", "ах"})),
+    ("eril-ь", "ь", False, frozenset({"ь", "я", "ю", "ем", "е", "и", "ей",
+                                      "ям", "ями", "ях"})),
+    ("dişil-ь", "ь", False, frozenset({"ь", "и", "ью", "ей", "ям", "ями",
+                                       "ях"})),
+    ("dişil-а", "а", False, frozenset({"а", "ы", "и", "е", "у", "ой", "ей",
+                                       "", "ам", "ами", "ах"})),
+    ("nötr-о", "о", False, frozenset({"о", "а", "у", "ом", "е", "", "ам",
+                                      "ами", "ах"})),
+    ("eril-й", "й", False, frozenset({"й", "я", "ю", "ем", "е", "и", "ев",
+                                      "ям", "ями", "ях"})),
+    ("dişil-я", "я", False, frozenset({"я", "и", "е", "ю", "ей", "ь", "й",
+                                       "ям", "ями", "ях"})),
+    ("nötr-е", "е", False, frozenset({"е", "я", "ю", "ем", "ей", "ям", "ями",
+                                      "ях"})),
+    ("nötr-ие", "е", True, frozenset({"е", "я", "ю", "ем", "и", "й", "ям",
+                                      "ями", "ях"})),
+    ("dişil-ия", "я", True, frozenset({"я", "и", "ю", "ей", "й", "ям", "ями",
+                                       "ях"})),
+    ("eril-ий", "й", True, frozenset({"й", "я", "ю", "ем", "и", "ев", "ям",
+                                      "ями", "ях"})),
+)
+
+#: Sınıfın cinsiyeti (sıfat uyumu için).
+_RU_SINIF_CINSI = {"eril": "e", "eril-ь": "e", "eril-й": "e", "eril-ий": "e",
+                   "dişil-ь": "d", "dişil-а": "d", "dişil-я": "d",
+                   "dişil-ия": "d", "nötr-о": "n", "nötr-е": "n",
+                   "nötr-ие": "n"}
+
+#: Yapım eki kuralında yapım ekinden önce kalması gereken en az harf (çok
+#: kısa sözcükte son, yapım eki değil kökün parçasıdır).
+_RU_YAPIM_ONCE_EN_AZ_HARF = 2
+#: "-тели" geçmiş zaman eylemi de olabilir ("хотели", "летели"): "-тель"
+#: kuralı için ekten önce en az dört harf ("двигателя", "носителя").
+_RU_TEL_ONCE_EN_AZ_HARF = 4
+
+#: Yapım eki kuralları: (biçimin sonu, kesilecek harf sayısı, eklenecek yalın
+#: son, cinsiyet, sondan önce en az harf). Türetilmiş adın çekimi kesindir:
+#: "-ость" dişildir (-ости, -остью, -остей), "-тель" erildir, "-ение/-ание"
+#: nötrdür, "-ция" dişildir, "-ство" nötrdür. Uzun son önce denenir. Yalın
+#: biçimin kendisi ("-ость", "-ение") listede YOK: o zaten yalındır.
+_RU_YAPIM_KURALLARI: Tuple[Tuple[str, int, str, str, int], ...] = tuple(
+    [("ост" + ek, len(ek), "ь", "d", _RU_YAPIM_ONCE_EN_AZ_HARF)
+     for ek in ("ями", "ях", "ям", "ью", "ей", "и")]
+    + [("тел" + ek, len(ek), "ь", "e", _RU_TEL_ONCE_EN_AZ_HARF)
+       for ek in ("ями", "ях", "ям", "ем", "ей", "я", "ю", "е", "и")]
+    + [(kok + ek, len(ek), "е", "n", _RU_YAPIM_ONCE_EN_AZ_HARF)
+       for kok in ("ени", "ани", "яни")
+       for ek in ("ями", "ях", "ям", "ем", "я", "ю", "и", "й")]
+    + [("ци" + ek, len(ek), "я", "d", _RU_YAPIM_ONCE_EN_AZ_HARF)
+       for ek in ("ями", "ях", "ям", "ей", "и", "ю", "й")]
+    + [("ств" + ek, len(ek), "о", "n", _RU_YAPIM_ONCE_EN_AZ_HARF)
+       for ek in ("ами", "ах", "ам", "ом", "а", "у", "е")]
+)
+
+#: Çekim sınıfı, ailedeki geçişlerin en az bu kadarını açıklamalıdır. Büyük
+#: kitapta aileye yabancı biçim karışır ("тел-" ailesinde OCR kırpıntısı
+#: "тель"; "част-" ailesinde belirteç "часто"); tam uyum aranırsa sık geçen
+#: adların yalını bulunamaz. Ölçüm: 386 sayfalık Rusça kitapta yabancı
+#: biçimin payı %3–13.
+_RU_SINIF_EN_AZ_ACIKLAMA = 0.85
+
+#: Eril / dişil-а ayrımında "erilin eki yok" çıkarımı için ailede görülmesi
+#: gereken en az farklı ek sayısı (az hâlde yokluk kanıt değildir).
+_RU_AYIRICI_EN_AZ_EK = 4
+
+#: Önünde ünsüz varken eril yalında uçucu ünlü alabilen kök sonu ünsüzleri
+#: ("скачок", "конец", "угол", "огонь", "ветер").
+_RU_UCUCU_SON_UNSUZLER = "кцлнр"
+
+#: "-ания / -ения" ile biten ama eylem adı OLMAYAN dişil adların kökleri
+#: (yalını "-ия"): kural bunlara uygulanmaz.
+_RU_DISIL_IYA_KOKLERI: Tuple[str, ...] = ("компани", "кампани", "мани")
+
+#: Sıfatın (ortacın) eki: kesin olanlar (ad çekiminde bulunmayan) ve adla
+#: ortak olanlar.
+_RU_SIFAT_KESIN_EKLER: Tuple[str, ...] = (
+    "ыми", "ими", "ого", "его", "ому", "ему", "ый", "ая", "яя", "ое", "ее",
+    "ые", "ую", "юю", "ых",
+)
+_RU_SIFAT_ORTAK_EKLER: Tuple[str, ...] = ("ий", "ой", "ие", "ей", "ом", "ем",
+                                          "ым", "им", "их")
+#: Sıfat ailesinde görülebilen sıfat dışı biçimlerin ekleri: karşılaştırma
+#: ("больше", "длиннее") ve belirteç / kısa biçim ("высоко").
+_RU_SIFAT_YAN_EKLER: Tuple[str, ...] = ("е", "о")
+#: Ortaç kökünün sonu ("окружающ-", "текущ-", "движущ-"): ekiyle birlikte
+#: her zaman sıfat görevindedir.
+_RU_ORTAC_KOK_SONLARI: Tuple[str, ...] = ("ющ", "ущ", "ащ", "ящ", "вш")
+
+#: Sıfatın yalın eki -> uyduğu adın cinsiyeti; cinsiyet -> yalın ekler.
+_RU_SIFAT_YALIN = {"e": ("ый", "ий", "ой"), "d": ("ая", "яя"),
+                   "n": ("ое", "ее")}
+#: Adın cinsiyetine kanıt olan sıfat ekleri -> adın olabileceği cinsiyetler
+#: ("d" dişil, "e" eril, "n" nötr). "-ей" yalnız dişil çekimde görülür
+#: ("окружающей среды"); "-ого/-ому/-ом/-ем" eril ya da nötrdür.
+_RU_CINS_KANITI = {"ая": "d", "яя": "d", "ую": "d", "юю": "d", "ей": "d",
+                   "ый": "e", "ое": "n", "ее": "n", "ого": "en", "его": "en",
+                   "ому": "en", "ему": "en", "ом": "en", "ем": "en"}
+#: Yumuşak çekimin kesin ekleri (kök "н" ile bitiyorsa yalını "-ий/-яя/-ее").
+_RU_YUMUSAK_EKLER: Tuple[str, ...] = ("его", "ему", "яя", "юю", "ими", "их",
+                                      "им", "ие")
+_RU_ISLIKLILER = "жшщч"
+_RU_ARTDAMAKLAR = "кгх"
+
+
+def _ru_duz(sozcuk: str) -> str:
+    return sozcuk.lower().replace("ё", "е")
+
+
+def _ru_yapim_yalini(bicim: str, aile: Iterable[str] = ()
+                     ) -> Optional[Tuple[str, str]]:
+    """Yapım eki kuralıyla ``(yalın, cinsiyet)``; kural yoksa None.
+
+    *aile*: aynı kökün kitaptaki öteki biçimleri. "-ани-/-ени-" kökünde
+    dişil çekimin kesin eki ("-ией") görülüyorsa ad eylem adı değildir
+    ("компанией"): kural uygulanmaz.
+    """
+    duz = _ru_duz(bicim)
+    for son, kes, ek, cins, once in _RU_YAPIM_KURALLARI:
+        if not duz.endswith(son) or len(duz) - len(son) < once:
+            continue
+        kok = duz[: len(duz) - kes]
+        if ek == "е" and cins == "n":
+            if kok.endswith(_RU_DISIL_IYA_KOKLERI):
+                return None
+            if any(_ru_duz(b) == kok + "ей" for b in aile):
+                return None
+        return bicim[: len(bicim) - kes] + ek, cins
+    return None
+
+
+def _ru_ad_yalini(bicimler: Mapping[str, int], cins_kaniti: str = ""
+                  ) -> Tuple[Optional[str], str]:
+    """Bir adın kitapta görülen biçimlerinden yalın tekili: ``(yalın, cins)``.
+
+    *bicimler*: biçim -> geçiş sayısı (aynı kökün biçimleri). *cins_kaniti*:
+    önündeki sıfatlardan gelen, adın OLABİLECEĞİ cinsiyetler ("d", "e", "n",
+    "en"; "" = bilinmiyor). Bulunamazsa ``(None, "")`` — çağıran yüzey biçimi
+    korur ("yalın değil" işaretiyle).
+
+    Sıra: (1) yapım eki kuralı (kesin); (2) iki ve daha çok biçim: çekim
+    sınıfı uydurma — görülen eklerin HEPSİNİ açıklayan sınıflardan yalını
+    kitapta geçen seçilir; yalın geçmiyorsa ve ekleri tek bir sınıf
+    açıklıyorsa yalın üretilir; (3) tek biçim: sonu yalın olabilen biçim
+    ("-о", ünsüz, "-ь", "-й", "-ие") kendisidir, öteki çözülmez.
+    """
+    if not bicimler:
+        return None, ""
+    oylar: Counter = Counter()
+    for b, n in bicimler.items():
+        y = _ru_yapim_yalini(b, bicimler)
+        if y:
+            oylar[y] += n
+    if oylar:
+        (yalin, cins), _n = sorted(oylar.items(),
+                                   key=lambda kv: (-kv[1], kv[0]))[0]
+        return yalin, cins
+    liste = sorted(bicimler)
+    if len(liste) == 1:
+        b = liste[0]
+        duz = _ru_duz(b)
+        if duz.endswith("ие") or duz[-1] == "о":
+            return b, "n"
+        if duz[-1] == "й":
+            return b, "e"
+        if duz[-1] == "ь":
+            return b, (cins_kaniti if len(cins_kaniti) == 1 else "")
+        if duz[-1] not in _RU_UNLULER and not duz.endswith(("ов", "ев")):
+            # "-ов/-ев" yalın da olabilir ("остров") çoğul ilgi hâli de
+            # ("продуктов"): tek biçimle çözülmez.
+            return b, "e"
+        return None, ""
+    # Uçucu ünlülü eksiz biçim ("скачок", "форсунок"): öteki biçimler
+    # ünlüsüz kökten türüyorsa o biçim "eksiz" sayılır.
+    duzler: Dict[str, str] = {}
+    eksiz_bicim: Dict[str, str] = {}
+    for b in liste:
+        d = _ru_duz(b)
+        u = _ru_ucucu_unlusuz(d)
+        if u and any(_ru_duz(o) != d and _ru_duz(o).startswith(u)
+                     for o in liste):
+            eksiz_bicim[u] = b
+            d = u
+        duzler.setdefault(d, b)
+    # Ortak kök: biçimlerin en uzun ortak öneki (ailenin biçimleri aynı kök
+    # adayını paylaştığı için önek köktür; aileye karışmış yabancı biçim —
+    # OCR kırpıntısı, eşsesli sözcük — yalnız açıklanmayan bir ek üretir).
+    toplam = sum(bicimler.values())
+    ortak = os.path.commonprefix(list(duzler))
+    if len(ortak) < _RU_KOK_EN_AZ_HARF:
+        return None, ""
+    ekler: Dict[str, int] = {}
+    for d, b in duzler.items():
+        ekler[d[len(ortak):]] = ekler.get(d[len(ortak):], 0) + bicimler[b]
+    i_kok = ortak.endswith("и")
+    uyanlar: List[Tuple[int, int, str, str]] = []  # (açıklanan, sıra, ad, ek)
+    for sira, (ad, yalin_eki, i_sinifi, sinif_ekleri) in enumerate(
+            _RU_AD_SINIFLARI):
+        if i_sinifi != i_kok:
+            continue
+        if cins_kaniti and _RU_SINIF_CINSI[ad] not in cins_kaniti:
+            continue
+        aciklanan = sum(n for e, n in ekler.items() if e in sinif_ekleri)
+        if aciklanan < _RU_SINIF_EN_AZ_ACIKLAMA * toplam:
+            continue
+        uyanlar.append((aciklanan, sira, ad, yalin_eki))
+    gecenler = [u for u in uyanlar if u[3] in ekler]
+
+    def _bicim(yalin_eki: str) -> str:
+        if not yalin_eki and ortak in eksiz_bicim:
+            return eksiz_bicim[ortak]      # uçucu ünlülü yalın ("скачок")
+        return duzler[ortak + yalin_eki]
+
+    if gecenler:
+        # Sıra: daha çok geçişi açıklayan sınıf; eşitlikte tablo sırası.
+        # Eril (yalın: eksiz) ile dişil-а (yalın: -а) aynı ekleri paylaşır
+        # ("режим, режима, режиме" / "ракета, ракеты, ракет"): eksiz biçim
+        # erilde yalın, dişilde çoğul ilgi hâlidir. Cinsiyet kanıtı yoksa
+        # ayırıcı erilin kendi ekleridir ("-ом", "-ов"): çok hâli görülen
+        # (en az _RU_AYIRICI_EN_AZ_EK ek) ailede bunlar hiç yoksa ad dişildir.
+        disil_once = (len(ekler) >= _RU_AYIRICI_EN_AZ_EK
+                      and not {"ом", "ов"} & set(ekler))
+        _a, _sira, ad, yalin_eki = min(
+            gecenler, key=lambda u: (-u[0], 0 if (u[2] == "dişil-а"
+                                                  and disil_once) else 1, u[1]))
+        if (not yalin_eki and ortak in eksiz_bicim and not cins_kaniti
+                and not {"ом", "ов"} & set(ekler)):
+            # Uçucu ünlülü eksiz biçim eril yalın da olabilir ("скачок"),
+            # dişil adın çoğul ilgi hâli de ("форсунок"). Erilin kendi eki ya
+            # da cinsiyet kanıtı yok: dişil çekim daha çok geçişi açıklıyorsa
+            # (dişilin kendi eki "-ой" var) ad dişildir, yalını üretilir;
+            # yoksa çözülmez.
+            disil = [u for u in uyanlar if u[2] == "dişil-а" and u[0] > _a]
+            if disil:
+                ornek = next(b for d, b in sorted(duzler.items())
+                             if d not in eksiz_bicim)
+                return ornek[: len(ortak)] + "а", "d"
+            return None, ""
+        return _bicim(yalin_eki), _RU_SINIF_CINSI[ad]
+    cinsler = {_RU_SINIF_CINSI[ad] for _a, _s, ad, _e in uyanlar}
+    yalin_ekleri = {e for _a, _s, _ad, e in uyanlar}
+    if len(yalin_ekleri) == 1 and len(cinsler) == 1 and set(ekler) <= set(
+            next(se for ad2, _y, _i, se in _RU_AD_SINIFLARI
+                 if ad2 == uyanlar[0][2])):
+        yalin_eki = next(iter(yalin_ekleri))
+        if (not yalin_eki and len(ortak) >= 2
+                and ortak[-1] in _RU_UCUCU_SON_UNSUZLER
+                and ortak[-2] not in _RU_UNLULER):
+            # Ünsüz kümesiyle biten kökte eril yalın uçucu ünlü alabilir
+            # ("скачк-" -> "скачок"): kitapta geçmiyorsa üretilmez.
+            return None, ""
+        ornek = next(b for d, b in sorted(duzler.items())
+                     if d not in eksiz_bicim)
+        return ornek[: len(ortak)] + yalin_eki, next(iter(cinsler))
+    return None, ""
+
+
+def _ru_sifat_koku(sozcuk: str) -> Tuple[str, str]:
+    """Sıfat ekini ayır: ``(kök, ek)``; sıfat eki yoksa ``("", "")``."""
+    duz = _ru_duz(sozcuk)
+    for ek in sorted(_RU_SIFAT_KESIN_EKLER + _RU_SIFAT_ORTAK_EKLER,
+                     key=lambda e: (-len(e), e)):
+        if duz.endswith(ek) and len(duz) - len(ek) >= _RU_KOK_EN_AZ_HARF:
+            return duz[: -len(ek)], ek
+    return "", ""
+
+
+def _ru_sifat_mi(sozcuk: str, aile: Mapping[str, int]) -> bool:
+    """Sözcük sıfat (ortaç) biçimi mi?
+
+    Eki sıfat eki olmalı ve ya kökü ortaç köküdür ("окружающ-") ya da
+    kitaptaki BÜTÜN biçimleri sıfat çekimidir ve en az biri KESİN sıfat
+    eklidir. Adla ortak ek ("-ом", "-ей", "-им") tek başına kanıt değildir;
+    ad çekimi gösteren aile ("батарея, батареи, батарее") sıfat sayılmaz.
+    """
+    kok, ek = _ru_sifat_koku(sozcuk)
+    if not kok:
+        return False
+    if kok.endswith(_RU_ORTAC_KOK_SONLARI):
+        return True
+    tum_ekler = (_RU_SIFAT_KESIN_EKLER + _RU_SIFAT_ORTAK_EKLER
+                 + _RU_SIFAT_YAN_EKLER)
+    kesin = ek in _RU_SIFAT_KESIN_EKLER
+    toplam = sifat = 0
+    for b, n in aile.items():
+        d = _ru_duz(b)
+        toplam += n
+        if d.startswith(kok) and d[len(kok):] in tum_ekler:
+            sifat += n
+            kesin = kesin or d[len(kok):] in _RU_SIFAT_KESIN_EKLER
+    # Aileye karışmış tek tük yabancı biçim kararı bozmaz (bkz.
+    # _RU_SINIF_EN_AZ_ACIKLAMA).
+    return kesin and sifat >= _RU_SINIF_EN_AZ_ACIKLAMA * max(1, toplam)
+
+
+def _ru_sifat_ailesi_mi(aile: Mapping[str, int]) -> bool:
+    """Aile bir sıfatın çekimi mi? En sık biçim belirteç olsa da
+    ("относительно", "необходимо") kesin sıfat ekli bir biçimden bakılır."""
+    for b in sorted(aile, key=lambda x: (-aile[x], x)):
+        _kok, ek = _ru_sifat_koku(b)
+        if ek in _RU_SIFAT_KESIN_EKLER:
+            return _ru_sifat_mi(b, aile)
+    return False
+
+
+#: Çekimli eylemin (3. kişi geniş zaman, mastar) sonları. Kitap boyunca TEK
+#: biçimde geçen ve böyle biten sözcük eylemdir ("зависит", "следует"); ad
+#: en az iki hâlde görülür.
+_RU_EYLEM_SONLARI: Tuple[str, ...] = (
+    "ет", "ит", "ут", "ют", "ат", "ят", "ать", "ять", "ить", "еть", "уть",
+    "ыть", "уя", "ея",          # ulaç: "используя", "имея"
+)
+
+
+#: Yalın biçimi de yapım ekiyle tanınan adlar ("давление", "скорость",
+#: "двигатель", "функция", "свойство"): sonu sıfat ekine benzese de addır.
+_RU_AD_YALIN_SONLARI: Tuple[str, ...] = ("ение", "ание", "яние", "ость",
+                                         "тель", "ция", "ство")
+
+
+def _ru_ad_kaniti(aile: Mapping[str, int], cins_kaniti: str = "") -> bool:
+    """Aile ad çekimi gösteriyor mu? Yapım eki (yalın ya da çekimli) ya da
+    iki ve daha çok biçimle uyan bir çekim sınıfı."""
+    if any(_ru_duz(b).endswith(_RU_AD_YALIN_SONLARI)
+           or _ru_yapim_yalini(b, aile) for b in aile):
+        return True
+    return len(aile) >= 2 and _ru_ad_yalini(aile, cins_kaniti)[0] is not None
+
+
+def _ru_sifat_yalini(sozcuk: str, aile: Mapping[str, int], cins: str
+                     ) -> Optional[str]:
+    """Sıfatı, *cins* cinsiyetindeki adın yalın tekiline uydur."""
+    kok_duz, _ek = _ru_sifat_koku(sozcuk)
+    if not kok_duz or cins not in _RU_SIFAT_YALIN:
+        return None
+    kok = sozcuk[: len(kok_duz)]
+    # Kitapta geçen yalın biçim önceliklidir (vurgulu "-ой" dahil).
+    for b in sorted(aile, key=lambda x: (-aile[x], x)):
+        d = _ru_duz(b)
+        if any(d == kok_duz + y for y in _RU_SIFAT_YALIN[cins]):
+            return b
+    yumusak = (kok_duz[-1] == "н" and any(
+        _ru_duz(b) == kok_duz + ek for b in aile for ek in _RU_YUMUSAK_EKLER))
+    son = kok_duz[-1]
+    if cins == "e":
+        ek = "ий" if (yumusak or son in _RU_ARTDAMAKLAR
+                      or son in _RU_ISLIKLILER) else "ый"
+    elif cins == "d":
+        ek = "яя" if yumusak else "ая"
+    else:
+        ek = "ее" if (yumusak or son in _RU_ISLIKLILER) else "ое"
+    return kok + ek
+
+
+def _ru_obek_yalini(belirtecler: Sequence[str],
+                    aileler: Sequence[Mapping[str, int]],
+                    cins_kanitlari: Sequence[str]
+                    ) -> Tuple[Optional[str], bool]:
+    """Rusça öbeğin sözlük biçimi: ``(biçim, tekil mi)`` ya da ``(None, False)``.
+
+    Ad öbeğinde baş ad, sıfatlarından sonra ve ilgi hâlindeki bağımlılarından
+    önce gelir: baştaki sıfatlar baş adın cinsiyetinde yalına çekilir, baş ad
+    yalın tekile iner, sonraki sözcükler (ilgi hâli tamlayanı) DEĞİŞMEZ
+    ("срез сопла", "скорость истечения").
+    """
+    bas = 0
+    while (bas < len(belirtecler) - 1
+           and _ru_sifat_mi(belirtecler[bas], aileler[bas])):
+        bas += 1
+    if _ru_sifat_mi(belirtecler[bas], aileler[bas]):
+        return None, False                 # baş ad yok (yalnız sıfatlar)
+    # Cinsiyet kanıtı: öbekteki sıfatların eki, yoksa kitaptaki kanıt.
+    kanit = ""
+    for t in belirtecler[:bas]:
+        _kok, ek = _ru_sifat_koku(t)
+        kanit = _RU_CINS_KANITI.get(ek, kanit)
+    yalin, cins = _ru_ad_yalini(aileler[bas], kanit or cins_kanitlari[bas])
+    if yalin is None:
+        return None, False
+    if bas and not cins:
+        cins = kanit if len(kanit) == 1 else ""
+        if not cins:
+            return None, False             # "-ь" adının cinsiyeti bilinmiyor
+    sifatlar: List[str] = []
+    for t, aile in zip(belirtecler[:bas], aileler[:bas]):
+        s_yalin = _ru_sifat_yalini(t, aile, cins)
+        if s_yalin is None:
+            return None, False
+        sifatlar.append(s_yalin)
+    return " ".join(sifatlar + [yalin] + list(belirtecler[bas + 1:])), True
+
+
+# --- Öteki diller: gözlenen biçimler arasından sözlük biçimi -------------------
+
+#: İtalyanca tekil sonlar çoğul sonlardan önce gelir (-o/-a tekil, -e iki
+#: yönlü, -i çoğul).
+_IT_SON_SIRASI = {"o": 0, "a": 0, "e": 1, "i": 2}
+
+#: Sonu "-s" olduğu hâlde tekil olan İngilizce son ekler ("mass", "radius",
+#: "axis", "dynamics").
+_EN_TEKIL_S_SONLARI = ("ss", "us", "is", "ics")
+
+
+def _tekil_gorunumlu(yuzey: str, dil: str) -> bool:
+    """Yüzey biçim tekil mi? (karşılıktaki çoğul ekini atmak için kanıt;
+    emin olunamayan durumda False — çoğul eki korunur)."""
+    sozcukler = yuzey.lower().split()
+    if not sozcukler:
+        return False
+    if dil == "en":
+        son = sozcukler[-1]
+        return not son.endswith("s") or son.endswith(_EN_TEKIL_S_SONLARI)
+    if dil in ("fr", "es"):
+        return not any(w.endswith(("s", "x")) for w in sozcukler)
+    return False
+
+
+def _gozlenen_sozluk_bicimi(yuzeyler: Mapping[str, int], dil: str) -> str:
+    """Gözlenen yüzey biçimlerden sözlük biçimine en yakın olanı (en / fr /
+    es / it): tamamı büyük harfli olmayan, en KISA (tekil çoğuldan kısadır:
+    "pressure vessel" / "pressure vessels"), eşitlikte sık olan; İtalyancada
+    tekil son (:data:`_IT_SON_SIRASI`) önce."""
+    adaylar = [y for y in yuzeyler if not _tumu_buyuk(y)] or list(yuzeyler)
+    def anahtar(y: str):
+        it_sira = _IT_SON_SIRASI.get(y[-1:].lower(), 1) if dil == "it" else 0
+        return (it_sira, len(y), -yuzeyler[y], y)
+    return sorted(adaylar, key=anahtar)[0]
+
+
+def _de_ad_yalini(bicimler: Mapping[str, int]) -> Tuple[str, bool]:
+    """Almanca adın kitapta görülen biçimlerinden yalın tekili: ``(biçim,
+    tekil olduğu biliniyor mu)``. En kısa biçim (çoğul ve hâl ek alır),
+    eşitlikte ünlü değişimi olmayan, sonra sık olan."""
+    liste = sorted(bicimler, key=lambda b: (
+        len(b), sum(b.count(c) for c in "äöüÄÖÜ"), -bicimler[b], b))
+    return liste[0], len(liste) > 1 and len(liste[0]) < len(liste[-1])
 
 
 # ---------------------------------------------------------------------------
@@ -342,16 +889,162 @@ OBEK_SONU_EN_AZ_ORAN = 0.25
 RAKAM_ONU_EN_COK_ORAN = 0.5
 
 
+#: Öbek kuramayan sözcükler: durak kelime listesinde olmayan karşılaştırma,
+#: nicelik, gösterme, zamir ve belirteç sözcükleri (C2, 2026-11-11; B-18).
+#: Dilbilgisi sabitidir, terim karşılığı taşımaz. Kenarında ya da içinde
+#: bunlardan biri olan dizi cümle parçasıdır ("daha büyük hız", "aşağıdaki
+#: bağıntı"), terim değildir. Rusçada tanımlık olmadığı için ad öbeğini
+#: işlev sözcüğü dizisinden ayıran tek liste budur.
+_OBEK_DISI: Dict[str, frozenset] = {
+    "ru": frozenset("""
+        больше меньше менее выше ниже лучше хуже дальше ближе раньше позже
+        очень весьма слишком достаточно почти примерно приблизительно около
+        тоже ещё еще уже лишь даже именно просто здесь там тут тогда теперь
+        сейчас затем далее сначала вначале всегда иногда часто редко обычно
+        вместе например потому причём причем чтобы хотя пока либо ведь вот
+        эту этим этими этих тот та те той тому тем тех ту
+        такой такая такое такие такого таким таких такую такими такому
+        весь вся всё всего всей всю всем всеми
+        каждый каждая каждое каждого каждой каждому каждую каждым каждом
+        любой любая любое любого другой другая другое другие других другим
+        другого сам сама само сами один одна одно одни одного одной одному
+        одним одном одну два две двух двум три трёх трех четыре пять
+        несколько нескольких много мало немного столько сколько
+        наш наша наше наши нашего свой своя своё свое свои своего своей
+        своим своих свою её ее об обо со во ко изо перед вдоль вокруг против
+        вместо кроме среди ради вследствие благодаря согласно какой какая
+        какое какие чей нет да ни ли бы уж вы мы он она оно они нас нам них
+        ним ней нём нем него нею будут
+    """.split()),
+    "en": frozenset("""
+        greater larger smaller higher lower lesser fewer better best worse
+        worst further following previous above below several various many
+        much few less least every another either neither here now again
+        always often usually already almost quite rather just even still yet
+        too
+    """.split()),
+    "de": frozenset("""
+        größer größere größeren größerer kleiner kleinere kleineren höher
+        höhere höheren niedriger niedrigere weniger wenig wenige viel viele
+        vielen mehrere mehreren einige einigen alle allen aller jede jeder
+        jedes jeden jedem solche solcher solchen folgende folgenden
+        folgender folgendes obige obigen dort jetzt immer oft meist sehr
+        etwa fast bereits wieder zwei drei vier beide beiden andere anderen
+        anderer anderes keine keinen kein keiner
+    """.split()),
+    "fr": frozenset("""
+        moins meilleur meilleure plusieurs certains certaines suivant
+        suivante suivants suivantes précédent précédente autre autres tel
+        telle tels telles toutes deux trois quatre ici là alors toujours
+        souvent déjà trop assez peu beaucoup quelques quelque aucun aucune
+        votre vos
+    """.split()),
+    "es": frozenset("""
+        mayor menor mejor peor varios varias siguiente siguientes anterior
+        anteriores cierto cierta ciertos ciertas otros otras tal tales todo
+        toda todos todas dos tres cuatro aquí allí ahora siempre ya poco
+        poca pocos pocas mucho mucha muchos muchas algún alguna algunos
+        algunas ningún ninguna
+    """.split()),
+    "it": frozenset("""
+        maggiore maggiori maggior minore minori migliore migliori peggiore
+        peggiori seguente seguenti precedente
+        precedenti diversi diverse vari varie alcuni alcune altro altra
+        altri altre tale tali tutto tutta tutti tutte due tre quattro qui
+        qua ora sempre spesso già poco poca pochi poche troppo nessun
+        nessuno nessuna qualche
+    """.split()),
+}
+
+#: Bir öbeğin geçişlerinin bu oranı (ve fazlası) kendisini kapsayan TEK bir
+#: aday terimin içindeyse öbek aday değildir (kesik öbek).
+KAPSANMA_EN_COK_ORAN = 0.9
+
+#: Kısa anahtar terim kuralının uygulandığı diller. Rusçada tanımlık yok;
+#: küçük harfli tek sözcükte tek süzgeç harf sayısıydı ve kitabın temel
+#: terimleri ("тяга", "сопло": 4–5 harf) sözlüğe giremiyordu. Öteki dillerde
+#: kısa sözcükte genel dil gürültüsü ("time", "case") ölçülmeden kural
+#: açılmaz (gerçek modelle ölçüm gerekir).
+KISA_ANAHTAR_DILLER: Tuple[str, ...] = ("ru",)
+#: Kısa anahtar terimin en az harf sayısı.
+KISA_ANAHTAR_EN_AZ_HARF = 4
+#: Kısa anahtar terimin (çekim biçimleri birleşince) en az geçiş sayısı.
+KISA_ANAHTAR_EN_AZ_SIKLIK = 5
+#: Kısa anahtar terim, kitabın en sık bu kadar tek sözcüklü adı arasında
+#: olmalıdır (anahtar terim = kitabın en sık içerik sözcükleri).
+KISA_ANAHTAR_UST_SIRA = 15
+
+#: Genel ya da çok anlamlı adlar: tek karşılığa bağlanması metni bozar
+#: ("работа": iş / çalışma; "вид": tür / görünüm). Tek başlarına sözlüğe
+#: GİRMEZLER (öbek içinde serbesttirler: "работа расширения").
+_GENEL_ADLAR: Dict[str, Tuple[str, ...]] = {
+    "ru": ("время", "времени", "случай", "вид", "образ", "часть", "раз",
+           "год", "место",
+           "дело", "сторона", "конец", "начало", "пример", "глава", "раздел",
+           "пункт", "вопрос", "способ", "цель", "роль", "ход", "путь", "счёт",
+           "смысл", "слово", "человек", "день", "работа", "очередь"),
+}
+
+#: Özel ad adayı çıkarılan diller (C2, 2026-11-11): Kiril yazılı özel adın
+#: Latin harfli yazımı modelden alınıp sözlük girişi yapılır; başlıkta ve
+#: tabloda adın Kiril kalmasını önler. Latin alfabeli dillerde ad zaten
+#: olduğu gibi kalır, girişe gerek yoktur.
+OZEL_AD_DILLERI: Tuple[str, ...] = ("ru",)
+#: Özel ad adayının en az geçiş sayısı (cümle içi + başlık içi). Kaynakçada
+#: bir kez geçen yazar adları aday olmaz.
+OZEL_AD_EN_AZ_SIKLIK = 2
+#: En çok özel ad adayı (her biri bir model çağrısı; terim adaylarının
+#: :data:`ADAY_EN_COK` sınırına dahil DEĞİL, onların ardından gelir).
+OZEL_AD_EN_COK = 20
+#: Özel ad adayının en az harf sayısı (ad baş harfleri "К.", "Э." elenir).
+OZEL_AD_EN_AZ_HARF = 3
+
+#: Sıfat soylu Rusça soyadının çekim sonu -> yalın sonu ("Циолковского" ->
+#: "Циолковский").
+_RU_SOYADI_SONLARI: Tuple[Tuple[str, str], ...] = tuple(
+    (govde + ek, govde + "ий")
+    for govde in ("ск", "цк") for ek in ("ого", "ому", "им", "ом"))
+
+# Cümle başı sayılan yerler (C2, B-12): madde, dipnot ve altyazı metninin
+# başı ile tablo hücresi. Buradaki büyük harf cümle başı büyük harfidir,
+# özel ad kanıtı DEĞİLDİR ("Kerosene & 3,3", "\item Impeller blades ...").
+_CUMLE_BASI_KOMUT_RE = re.compile(
+    r"\\(?:item\b|footnote(?:\[[^\]\n]*\])?\s*\{"
+    r"|caption\*?(?:\[[^\]\n]*\])?\s*\{)")
+_TABLO_AYIRICI_RE = re.compile(r"(?<!\\)&|\\\\(?:\[[^\]\n]*\])?")
+
+
+def _cumle_baslarini_ayir(latex: str) -> str:
+    """Madde, dipnot, altyazı ve tablo hücresi başına paragraf sınırı koy
+    (aday çıkarımının çalışma kopyasında; satır hizası gerekmez)."""
+    latex = _TABLO_AYIRICI_RE.sub("\n\n", latex)
+    return _CUMLE_BASI_KOMUT_RE.sub(lambda m: "\n\n" + m.group(0), latex)
+
+
 @dataclass
 class TerimAdayi:
     """Kitaptan çıkarılan aday terim (kaynak dilde)."""
 
-    terim: str                  # kitapta en sık geçen yüzey biçimi
+    terim: str                  # sözlük biçimi (yalın tekil; bulunamadıysa
+    #                             kitapta en sık geçen yüzey biçimi)
     siklik: int                 # (kök anahtarıyla) geçiş sayısı
     sozcuk_sayisi: int
     ilk_cumle: str              # ilk geçtiği cümle (bağlam)
     buyuk_harfli: bool = False  # cümle içinde büyük harfle geçiyor
     puan: float = 0.0           # sıralama puanı (C-değeri benzeri)
+    # --- C2 (2026-11-11) ---
+    #: Kitapta geçen yüzey biçimleri ve sayıları (sık olan önce).
+    yuzeyler: Tuple[Tuple[str, int], ...] = ()
+    #: ``terim`` yalın (sözlük) biçimde mi? False: yalın biçim kitapta
+    #: geçmiyor ve güvenle üretilemedi (çekimli biçim kaldı).
+    yalin: bool = True
+    #: ``terim`` tekil mi (karşılıktaki çoğul eki için kanıt)?
+    tekil: bool = False
+    #: Terimdeki özel ad sözcükleri (cümle İÇİNDE büyük harfle yazılanlar;
+    #: Almancada kanıt olmadığı için boş).
+    ozel_sozcukler: Tuple[str, ...] = ()
+    #: Tek başına özel ad adayı (Kiril yazılı ad: karşılığı Latin yazımıdır).
+    ozel_ad: bool = False
 
 
 def _buyuk_harf(sozcuk: str) -> bool:
@@ -399,9 +1092,80 @@ def _obek_gecerli(toks: Sequence[str], alt: Sequence[str], i: int, j: int,
     if dil == "de" and j - i > 1 and not _buyuk_harf(toks[j - 1]):
         # Almanca ad öbeğinin başı (son sözcük) addır: büyük harf.
         return False
-    if dil == "ru" and any(t.endswith(_RU_DONUSLU_EKLER) for t in alt[i:j]):
+    if dil == "ru" and any(t.endswith(_RU_DONUSLU_EKLER)
+                           or not _KIRIL_RE.search(t) for t in alt[i:j]):
+        # Dönüşlü eylem cümle parçası kurar; Latin harfli dizi (yabancı ad,
+        # OCR kırpıntısı) Rusça terim değildir ve olduğu gibi kalır.
         return False
     return True
+
+
+def _kucuk_ilk_harf(sozcuk: str) -> str:
+    return sozcuk[:1].lower() + sozcuk[1:]
+
+
+def _de_sifat_sirasi(sozcuk: str) -> int:
+    """Almanca sıfat ekinin yalın hâle uygunluğu (küçük olan önce)."""
+    return 1 if sozcuk.lower().endswith(("en", "em")) else 0
+
+
+def _ru_ozel_ad_yalini(yuzeyler: Mapping[str, int]) -> Tuple[str, bool]:
+    """Kiril özel adın yalın biçimi: ``(biçim, yalın mı)``. Sıfat soylu
+    soyadı kuralla ("-ского" -> "-ский"), öteki adlar kitapta görülen
+    biçimlerden (:func:`_ru_ad_yalini`); çözülemezse en sık biçim kalır."""
+    en_sik = sorted(yuzeyler, key=lambda y: (-yuzeyler[y], y))[0]
+    duz = _ru_duz(en_sik)
+    for son, yalin_son in _RU_SOYADI_SONLARI:
+        if duz.endswith(son):
+            return en_sik[: len(en_sik) - len(son)] + yalin_son, True
+    if len(yuzeyler) >= 2:
+        yalin, _cins = _ru_ad_yalini({y.lower(): n for y, n in yuzeyler.items()})
+        # "-а/-я" ile biten sonuç eril soyadının ilgi hâli de olabilir
+        # ("Лапласа, Лапласу"): en az üç biçimle doğrulanmadıkça çözülmedi.
+        if yalin and (yalin[-1] not in "ая" or len(yuzeyler) >= 3):
+            return yalin[:1].upper() + yalin[1:], True
+    son = duz[-1]
+    return en_sik, (son not in _RU_UNLULER or son == "й") or son == "ь"
+
+
+def _aday_sozluk_bicimi(anahtar: Tuple[str, ...], yuzeyler: Counter,
+                        dil: str, soz_bicimleri: Mapping[str, Counter],
+                        cins_kaniti: Mapping[str, str], buyuk: bool
+                        ) -> Tuple[str, bool, bool]:
+    """Adayın sözlük biçimi: ``(terim, yalın mı, tekil mi)`` (B-18).
+
+    Rusça: :func:`_ru_obek_yalini` (kitapta geçen yalın biçim ya da kesin
+    kuralla üretilen); çözülemezse en sık yüzey biçim, ``yalın=False``.
+    Almanca: baş adın en kısa biçimi (çoğul ve hâl ek alır). Öteki diller:
+    gözlenen biçimlerin en kısası (:func:`_gozlenen_sozluk_bicimi`).
+    """
+    taban = _en_sik_yuzey(yuzeyler)
+    if dil == "ru":
+        if buyuk and len(anahtar) == 1:
+            return taban, True, False      # özel ad: çekimi ayrı ele alınır
+        toks = taban.split(" ")
+        bicim, tekil = _ru_obek_yalini(
+            toks, [soz_bicimleri.get(k, Counter()) for k in anahtar],
+            [cins_kaniti.get(k, "") for k in anahtar])
+        if bicim is None:
+            return taban, False, False
+        return bicim, True, tekil
+    if dil == "de":
+        bas_kok = anahtar[-1]
+        bas, tekil = _de_ad_yalini(soz_bicimleri.get(bas_kok)
+                                   or Counter({taban.split(" ")[-1]: 1}))
+        if len(anahtar) == 1:
+            return bas, True, tekil
+        # Öbek: yalnız GÖZLENEN yüzeyler arasından (sıfat-ad uyumu üretilmez);
+        # baş adı yalın olan, sıfatı yalın hâle uygun olan, sonra sık olan.
+        secilen = sorted(yuzeyler, key=lambda y: (
+            y.split(" ")[-1] != bas,
+            max(_de_sifat_sirasi(w) for w in y.split(" ")[:-1]),
+            -yuzeyler[y], y))[0]
+        yalin = secilen.split(" ")[-1] == bas
+        return secilen, yalin, yalin and tekil
+    secilen = _gozlenen_sozluk_bicimi(yuzeyler, dil)
+    return secilen, True, _tekil_gorunumlu(secilen, dil)
 
 
 def aday_terimler(latex_govde: str, kaynak_dil: str,
@@ -413,11 +1177,14 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
     * Gövde :func:`govdeyi_temizle` ile düzyazıya indirgenir (matematik,
       komut, atıf maskelenir; başlık komutları atlanır — Title Case özel ad
       kanıtı değildir); cümlelere, cümleler noktalamada öbek parçalarına
-      bölünür.
+      bölünür. Madde, dipnot, altyazı ve tablo hücresi başı cümle başıdır.
     * 1–:data:`OBEK_EN_COK_SOZCUK` sözcüklü n-gram'lar; ilk ve son sözcük
-      durak kelime (``core.lang_detect.frequent_words``) olamaz ve en az
-      :data:`KENAR_SOZCUK_EN_AZ_HARF` harflidir; içeride en çok bir
-      bağlayıcı edat olabilir ("speed of light", "armes à feu").
+      durak kelime (``core.lang_detect.frequent_words`` + :data:`_OBEK_DISI`)
+      olamaz ve en az :data:`KENAR_SOZCUK_EN_AZ_HARF` harflidir; içeride en
+      çok bir bağlayıcı edat olabilir ("speed of light", "armes à feu").
+    * Çekim biçimleri tek adayda birleşir (:func:`_kitap_kokleri`) ve
+      sıklıkları toplanır; aday SÖZLÜK BİÇİMİNDE (yalın tekil) verilir
+      (:func:`_aday_sozluk_bicimi`), kitapta geçen biçimler ``yuzeyler``'de.
     * Çok sözcüklü öbek :data:`OBEK_EN_AZ_SIKLIK`, tek sözcük
       :data:`TEK_SOZCUK_EN_AZ_SIKLIK` kez geçmeli.
     * Cümle içinde büyük harfle geçen aday (özel ad, adlandırılmış terim,
@@ -428,7 +1195,9 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
       büyük harfli; Rusçada tek başına sıfat aday olamaz. Küçük harfli tek
       sözcük en az :data:`TEK_SOZCUK_EN_AZ_HARF` harflidir ve (en/fr/es/
       it) geçişlerinin en az :data:`OBEK_SONU_EN_AZ_ORAN` kadarında ad
-      öbeğini bitirir (ad önü sıfat elenir).
+      öbeğini bitirir (ad önü sıfat elenir). Rusçada daha kısa sözcük,
+      kitabın en sık adları arasındaysa adaydır (kısa anahtar terim:
+      :data:`KISA_ANAHTAR_UST_SIRA`).
     * Ardından çoğunlukla sayı gelen tek sözcük atıf etiketidir ("Figure
       3"), aday olamaz.
     * Puan C-değeri benzeridir: ``log2(n+1) * (sıklık - kapsayan uzun
@@ -442,36 +1211,89 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
         logger.warning("Kitap sözlüğü: '%s' desteklenen kaynak dil değil; "
                        "aday çıkarılmadı.", dil)
         return []
-    durak = _durak_kelimeler(dil)
+    durak = _durak_kelimeler(dil) | _OBEK_DISI.get(dil, frozenset())
     belirleyici = _BELIRLEYICILER.get(dil, frozenset())
     baglayici = _IC_BAGLAYICILAR.get(dil, frozenset())
-    temiz = govdeyi_temizle(_BASLIK_RE.sub(" ", latex_govde or ""))
+    temiz = govdeyi_temizle(_cumle_baslarini_ayir(
+        _BASLIK_RE.sub(" ", latex_govde or "")))
     if not temiz.strip():
         return []
+
+    # --- 1. geçiş: belirteçle, kitabın sözcük dağarcığını çıkar ---
+    parca_re = re.compile(r"[^" + _OBEK_SINIRI_RE.pattern[1:-1] + r"]+")
+    belge: List[Tuple[str, List[Tuple[int, List[Tuple[str, int]]]]]] = []
+    dagarcik: Counter = Counter()                     # sözcük -> geçiş
+    for cumle in _cumleler(temiz):
+        parcalar = []
+        for pm in parca_re.finditer(cumle):
+            araliklar = _belirtec_araliklari(pm.group(0))
+            if araliklar:
+                parcalar.append((pm.start(), araliklar))
+                for t, _son in araliklar:
+                    dagarcik[t] += 1
+        if parcalar:
+            belge.append((cumle, parcalar))
+    # Başlıklar (yalnız özel ad dillerinde): Rusça başlık cümle düzeninde
+    # yazılır, başlığın İÇİNDEKİ büyük harf özel ad kanıtıdır.
+    basliklar: List[List[str]] = []
+    if dil in OZEL_AD_DILLERI:
+        for bm in _BASLIK_RE.finditer(latex_govde or ""):
+            icerik = bm.group(0)[bm.group(0).rindex("{") + 1:-1]
+            toks = [t for pm in parca_re.finditer(govdeyi_temizle(icerik))
+                    for t, _son in _belirtec_araliklari(pm.group(0))]
+            if toks:
+                basliklar.append(toks)
+                for t in toks:
+                    dagarcik[t] += 0       # dağarcığa girer, sayılmaz
+
+    def _bicim(tok: str) -> str:
+        """Sayım biçimi: öteki dillerde küçük harf. Almancada büyük harf adı
+        gösterir: sözcüğün iki yazımından (büyük / küçük harfle başlayan)
+        kitapta SIK olanı geçerlidir — cümle başındaki sıfat küçük harfli
+        biçimine, bir kez küçük yazılmış ad (satır sonu bölünmesi, OCR)
+        büyük harfli biçimine iner."""
+        if dil != "de":
+            return tok.lower()
+        oteki = (tok.lower() if tok[:1].isupper()
+                 else tok[:1].upper() + tok[1:])
+        return oteki if dagarcik.get(oteki, 0) > dagarcik.get(tok, 0) else tok
+
+    kok_haritasi = _kitap_kokleri((_bicim(t) for t in dagarcik), dil)
 
     siklik: Counter = Counter()                       # anahtar -> geçiş
     yuzeyler: Dict[Tuple[str, ...], Counter] = defaultdict(Counter)
     ilk_cumle: Dict[Tuple[str, ...], str] = {}
+    yuzey_cumlesi: Dict[Tuple[str, ...], Dict[str, str]] = defaultdict(dict)
     ici_buyuk: Counter = Counter()                    # cümle içi büyük harf
     ici_toplam: Counter = Counter()                   # cümle içi geçiş
     belirleyicili: Counter = Counter()                # önünde belirleyici
     rakam_onu: Counter = Counter()                    # ardından sayı
     obek_sonu: Counter = Counter()                    # ardından içerik yok
+    soz_bicimleri: Dict[str, Counter] = defaultdict(Counter)   # kök -> biçimler
+    soz_ici_buyuk: Counter = Counter()                # sözcük: cümle içi büyük
+    soz_ici_toplam: Counter = Counter()
+    cins_sayaci: Dict[str, Counter] = defaultdict(Counter)
+    ozel_yuzeyler: Dict[str, Counter] = defaultdict(Counter)   # büyük harfli
+    ozel_cumlesi: Dict[str, str] = {}
 
-    for cumle in _cumleler(temiz):
+    # --- 2. geçiş: say ---
+    for cumle, parcalar in belge:
         cumle_basi = True
-        for pm in re.finditer(r"[^" + _OBEK_SINIRI_RE.pattern[1:-1] + r"]+",
-                              cumle):
-            parca = pm.group(0)
-            araliklar = _belirtec_araliklari(parca)
-            if not araliklar:
-                continue
+        for bas, araliklar in parcalar:
             toks = [t for t, _son in araliklar]
-            kokler = [_sayim_koku(t, dil) for t in toks]
+            kokler = [kok_haritasi[_bicim(t)] for t in toks]
             alt = [t.lower() for t in toks]
+            for i, (t, k) in enumerate(zip(toks, kokler)):
+                soz_bicimleri[k][_bicim(t)] += 1
+                if not (cumle_basi and i == 0):
+                    soz_ici_toplam[k] += 1
+                    if _buyuk_harf(t):
+                        soz_ici_buyuk[k] += 1
+                        ozel_yuzeyler[k][t] += 1
+                        ozel_cumlesi.setdefault(k, cumle)
             # Sözcüğün hemen ardından sayı mı geliyor? ("Figure 3", "Abb. 2")
             rakam_sonra = [
-                bool(cumle[pm.start() + son:pm.start() + son + 4]
+                bool(cumle[bas + son:bas + son + 4]
                      .lstrip(" .~\u00a0")[:1].isdigit())
                 for _t, son in araliklar
             ]
@@ -489,6 +1311,7 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
                     yuzeyler[anahtar][yuzey] += 1
                     if anahtar not in ilk_cumle:
                         ilk_cumle[anahtar] = cumle
+                    yuzey_cumlesi[anahtar].setdefault(yuzey.lower(), cumle)
                     if i > 0 and alt[i - 1] in belirleyici:
                         belirleyicili[anahtar] += 1
                     if (j == len(toks) or alt[j] in durak
@@ -502,6 +1325,53 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
                                if t.lower() not in durak):
                             ici_buyuk[anahtar] += 1
             cumle_basi = False
+
+    for toks in basliklar:
+        for t in toks[1:]:                 # başlığın ilk sözcüğü cümle başıdır
+            k = kok_haritasi[_bicim(t)]
+            soz_ici_toplam[k] += 1
+            if _buyuk_harf(t):
+                soz_ici_buyuk[k] += 1
+                ozel_yuzeyler[k][t] += 1
+                ozel_cumlesi.setdefault(k, " ".join(toks))
+
+    # Rusça: adın cinsiyetine kitaptaki sıfatlardan kanıt (hemen önündeki
+    # sıfatın eki: "d", "e", "n" ya da "en"; en sık görülen kanıt geçerli).
+    cins_kaniti: Dict[str, str] = {}
+    if dil == "ru":
+        for _cumle, parcalar in belge:
+            for _bas, araliklar in parcalar:
+                toks = [t for t, _son in araliklar]
+                for onceki, sonraki in zip(toks, toks[1:]):
+                    _kok, ek = _ru_sifat_koku(onceki)
+                    cins = _RU_CINS_KANITI.get(ek, "")
+                    if not cins:
+                        continue
+                    ok = kok_haritasi[_bicim(onceki)]
+                    if _ru_sifat_mi(onceki, soz_bicimleri[ok]):
+                        cins_sayaci[kok_haritasi[_bicim(sonraki)]][cins] += 1
+        for k, sayac in cins_sayaci.items():
+            cins_kaniti[k] = sorted(sayac.items(),
+                                    key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+    def _ozel(kok: str) -> bool:
+        """Sözcük cümle İÇİNDE çoğunlukla büyük harfle mi yazılıyor?
+        (Almancada her ad büyük harflidir: kanıt değil.)"""
+        return (dil != "de" and soz_ici_toplam[kok] > 0
+                and soz_ici_buyuk[kok] * 2 >= soz_ici_toplam[kok])
+
+    # Kısa anahtar terim eşiği: kitabın en sık tek sözcüklü adlarının
+    # KISA_ANAHTAR_UST_SIRA'ncısının sıklığı.
+    kisa_esik = None
+    genel_kokler = {k for g in _GENEL_ADLAR.get(dil, ())
+                    for k in _kok_adaylari(g, dil)}
+    if dil in KISA_ANAHTAR_DILLER:
+        tekler = sorted((f for a, f in siklik.items()
+                         if len(a) == 1 and f >= TEK_SOZCUK_EN_AZ_SIKLIK),
+                        reverse=True)
+        sirali_esik = (tekler[KISA_ANAHTAR_UST_SIRA - 1]
+                       if len(tekler) >= KISA_ANAHTAR_UST_SIRA else 0)
+        kisa_esik = max(KISA_ANAHTAR_EN_AZ_SIKLIK, sirali_esik)
 
     # --- Aday süzgeci ---
     adaylar: Dict[Tuple[str, ...], TerimAdayi] = {}
@@ -517,6 +1387,11 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
         if n == 1 and dil == "en" and yuzey.lower().endswith(("'s", "’s")):
             continue  # iyelik tek başına terim değil ("Kepler's"); öbek kalır
         oran = belirleyicili[anahtar] / f
+        terim = yalin = tekil = None
+        if (dil in OZEL_AD_DILLERI and n == 1
+                and soz_ici_toplam[anahtar[0]] > 0
+                and soz_ici_buyuk[anahtar[0]] == soz_ici_toplam[anahtar[0]]):
+            continue        # özel ad: aşağıda, Latin yazımı için ayrı aday
         if dil == "de":
             if n == 1:
                 if not buyuk or len(yuzey) < ALMANCA_TEK_AD_EN_AZ_HARF:
@@ -525,10 +1400,33 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
                 continue
         elif dil == "ru":
             if n == 1 and not buyuk:
+                aile = soz_bicimleri[anahtar[0]]
+                # Tek başına sıfat (ya da onun belirteci) terim değildir.
+                # Sonu sıfat ekine benzeyen ad ("давление", "критерий") ad
+                # çekimi gösteriyorsa kalır.
+                if (_ru_sifat_mi(yuzey, aile) or _ru_sifat_ailesi_mi(aile)
+                        or (yuzey.lower().endswith(_RU_SIFAT_EKLERI)
+                            and not _ru_ad_kaniti(
+                                aile, cins_kaniti.get(anahtar[0], "")))):
+                    continue
+                # Tek biçimde geçen çekimli eylem ("зависит") terim değildir.
+                if len(aile) == 1 and _ru_duz(yuzey).endswith(_RU_EYLEM_SONLARI):
+                    continue
+                # Genel ya da çok anlamlı ad tek başına sözlüğe girmez.
+                if any(_kok_adaylari(b, dil) & genel_kokler for b in aile):
+                    continue
                 if len(yuzey) < TEK_SOZCUK_EN_AZ_HARF:
-                    continue
-                if yuzey.lower().endswith(_RU_SIFAT_EKLERI):
-                    continue
+                    # Kısa anahtar terim: sık, ad çekimi gösteren (yalını
+                    # çözülen), genel ad olmayan sözcük.
+                    if (kisa_esik is None or f < kisa_esik
+                            or len(yuzey) < KISA_ANAHTAR_EN_AZ_HARF
+                            or len(aile) < 2):
+                        continue
+                    terim, yalin, tekil = _aday_sozluk_bicimi(
+                        anahtar, yuzeyler[anahtar], dil, soz_bicimleri,
+                        cins_kaniti, buyuk)
+                    if not yalin:
+                        continue
         elif not buyuk:
             if n == 1 and len(yuzey) < TEK_SOZCUK_EN_AZ_HARF:
                 continue
@@ -536,10 +1434,31 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
                 continue
             if n == 1 and obek_sonu[anahtar] < OBEK_SONU_EN_AZ_ORAN * f:
                 continue
+        if terim is None:
+            terim, yalin, tekil = _aday_sozluk_bicimi(
+                anahtar, yuzeyler[anahtar], dil, soz_bicimleri, cins_kaniti,
+                buyuk)
+        sozcukler = terim.split(" ")
+        ozel: Tuple[str, ...] = ()
+        if dil != "de" and len(sozcukler) == n:
+            # Sözlük anahtarının yazımı: cümle başı büyük harfi atılır, özel
+            # ad sözcüğünün (ve kısaltmanın) büyük harfi kalır.
+            ozel = tuple(w for w, k in zip(sozcukler, anahtar)
+                         if _buyuk_harf(w) and _ozel(k))
+            if not buyuk:
+                sozcukler = [w if (not _buyuk_harf(w) or _ozel(k)
+                                   or _tumu_buyuk(w))
+                             else _kucuk_ilk_harf(w)
+                             for w, k in zip(sozcukler, anahtar)]
+                terim = " ".join(sozcukler)
+        cumle = yuzey_cumlesi[anahtar].get(terim.lower(), ilk_cumle[anahtar])
         adaylar[anahtar] = TerimAdayi(
-            terim=yuzey, siklik=f, sozcuk_sayisi=n,
-            ilk_cumle=_baglam_penceresi(ilk_cumle[anahtar], yuzey),
+            terim=terim, siklik=f, sozcuk_sayisi=n,
+            ilk_cumle=_baglam_penceresi(cumle, terim),
             buyuk_harfli=buyuk,
+            yuzeyler=tuple(sorted(yuzeyler[anahtar].items(),
+                                  key=lambda kv: (-kv[1], kv[0]))),
+            yalin=bool(yalin), tekil=bool(tekil), ozel_sozcukler=ozel,
         )
 
     # --- C-değeri benzeri puan (iç içe öbek düzeltmesi) ---
@@ -555,7 +1474,12 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
     for anahtar, aday in adaylar.items():
         agirlik = math.log2(len(anahtar) + 1)
         ic = kapsayanlar.get(anahtar)
-        if ic:
+        if ic and max(ic) >= KAPSANMA_EN_COK_ORAN * aday.siklik:
+            # Geçişlerinin neredeyse hepsi TEK bir uzun terimin içinde:
+            # kesik öbek ("давление окружающей" / "… среды"). Ortalama,
+            # seyrek ikinci bir kapsayan yüzünden bunu gizleyebilir.
+            aday.puan = 0.0
+        elif ic:
             aday.puan = agirlik * (aday.siklik - sum(ic) / len(ic))
         else:
             aday.puan = agirlik * aday.siklik
@@ -565,12 +1489,42 @@ def aday_terimler(latex_govde: str, kaynak_dil: str,
         key=lambda kv: (-kv[1].puan, -kv[1].siklik, kv[0]),
     )
     out: List[TerimAdayi] = []
+    gorulen: Set[str] = set()
     for _anahtar, aday in sirali:
         if aday.puan <= 0:
             continue
+        if aday.terim.lower() in gorulen:
+            continue   # iki kök aynı sözlük biçimine indi: yüksek puanlı kalır
+        gorulen.add(aday.terim.lower())
         out.append(aday)
         if len(out) >= max(0, int(en_cok)):
             break
+
+    # --- Özel ad adayları (Kiril -> Latin yazım; terimlerin ardından) ---
+    if dil in OZEL_AD_DILLERI and int(en_cok) > 0:
+        ozeller: List[TerimAdayi] = []
+        for kok, yuz in ozel_yuzeyler.items():
+            f = soz_ici_toplam[kok]
+            if soz_ici_buyuk[kok] != f or f < OZEL_AD_EN_AZ_SIKLIK:
+                continue                   # küçük harfle de geçiyor / seyrek
+            en_sik = sorted(yuz, key=lambda y: (-yuz[y], y))[0]
+            if (en_sik.lower() in durak or len(en_sik) < OZEL_AD_EN_AZ_HARF
+                    or _tumu_buyuk(en_sik) or not _KIRIL_RE.search(en_sik)
+                    or en_sik.lower() in _ARTIK_BELIRTECLER):
+                continue
+            terim, yalin = _ru_ozel_ad_yalini(yuz)
+            if terim.lower() in gorulen:
+                continue
+            ozeller.append(TerimAdayi(
+                terim=terim, siklik=f, sozcuk_sayisi=1,
+                ilk_cumle=_baglam_penceresi(ozel_cumlesi[kok], en_sik),
+                buyuk_harfli=True, puan=float(f),
+                yuzeyler=tuple(sorted(yuz.items(),
+                                      key=lambda kv: (-kv[1], kv[0]))),
+                yalin=yalin, tekil=True, ozel_sozcukler=(terim,),
+                ozel_ad=True))
+        ozeller.sort(key=lambda a: (-a.siklik, a.terim))
+        out.extend(ozeller[:OZEL_AD_EN_COK])
     return out
 
 
@@ -664,12 +1618,18 @@ def tsv_oku(yol) -> List[SozlukGirdisi]:
     return out
 
 
-def tsv_yaz(yol, girdiler: Iterable[SozlukGirdisi]) -> None:
+def tsv_yaz(yol, girdiler: Iterable[SozlukGirdisi], *,
+            uzerine_yazma: bool = True) -> bool:
     """``glossary_shared.tsv`` yaz (TeX yolu biçimiyle birebir).
 
     UTF-8 (BOM'suz), LF, başlık satırı yok; satır ``kaynak<TAB>Türkçe``
     (not varsa üçüncü sütun). Yazım geçici dosya + ``replace`` ile atomiktir
     (yarıda kalan yazım eski dosyayı bozmaz).
+
+    A5 (2026-10-17): ``uzerine_yazma=False`` iken dosya zaten varsa (ya da
+    yazım sırasında oluştuysa) dokunulmaz ve False döner; dosya tam içerikle
+    tek adımda belirir (geçici dosyanın bağlantısı; bağlantı desteklenmeyen
+    dosya sisteminde özel oluşturma). Yazıldıysa True.
     """
     p = Path(yol)
     satirlar = []
@@ -680,10 +1640,32 @@ def tsv_yaz(yol, girdiler: Iterable[SozlukGirdisi]) -> None:
         if _tsv_alani(g.not_):
             alanlar.append(_tsv_alani(g.not_))
         satirlar.append("\t".join(alanlar))
+    icerik = "".join(s + "\n" for s in satirlar)
     p.parent.mkdir(parents=True, exist_ok=True)
+    if not uzerine_yazma and p.exists():
+        return False
     gecici = p.with_name(p.name + ".yaziliyor")
-    gecici.write_text("".join(s + "\n" for s in satirlar), encoding="utf-8")
-    gecici.replace(p)
+    gecici.write_text(icerik, encoding="utf-8")
+    if uzerine_yazma:
+        gecici.replace(p)
+        return True
+    try:
+        os.link(gecici, p)               # var olan dosyada FileExistsError
+    except FileExistsError:
+        return False
+    except OSError:
+        # Sabit bağlantı desteklenmiyor: özel oluşturma ("x" kipi).
+        try:
+            with open(p, "x", encoding="utf-8") as f:
+                f.write(icerik)
+        except FileExistsError:
+            return False
+    finally:
+        try:
+            gecici.unlink()
+        except OSError:
+            pass
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -705,6 +1687,14 @@ def _tr_bas_buyuk(metin: str) -> str:
         return metin
     ilk = {"i": "İ", "ı": "I"}.get(metin[0], metin[0].upper())
     return ilk + metin[1:]
+
+
+def _tr_bas_kucuk(metin: str) -> str:
+    """Türkçe ilk harf küçük: İ -> i, I -> ı (``"İ".lower()`` "i" + birleşen
+    nokta, ``"I".lower()`` "i" verir)."""
+    if not metin:
+        return metin
+    return _tr_kucuk(metin[0]) + metin[1:]
 
 
 # ---------------------------------------------------------------------------
@@ -733,18 +1723,108 @@ GENEL_TERIM_BASLIGI = "Use these term translations:"
 #: Sohbet biçimli motorlar için terim satırı kalıbı.
 GENEL_TERIM_KALIBI = "{kaynak} = {hedef}"
 
+# A5 (2026-10-17): Hy-MT2 model kartının terim kalıbı (tencent/Hy-MT2-7B,
+# revizyon 9b0eb4e8f001def3e5ff6469a0ac96fdb39ec223, README "Hy-MT2
+# Translation Task Instruction Examples", Terminology satırı). Kart dilin
+# talimatla uyumlu olmasını ister ("Chinese names should be used in Chinese
+# prompts, and English names should be used in English prompts"): İngilizce
+# talimatlı istemde İngilizce kalıp, terim satırlarından sonra BOŞ satır,
+# sonra talimat; Çince talimatta Çince kalıp (HY-MT 1.5'inkiyle aynı aile),
+# terim satırlarından hemen sonra talimat (boş satır yok):
+#
+#     Reference the following translations:
+#     {source_term} translates to {target_term}
+#
+#     Translate the following text into {target_lang}. Note that you must
+#     ONLY output the translated result without any additional explanation:
+#
+#     {source_text}
+
+#: Hy-MT2 kartının İngilizce terim bloğu başlığı.
+HYMT2_TERIM_BASLIGI = "Reference the following translations:"
+#: Hy-MT2 kartının İngilizce terim satırı kalıbı.
+HYMT2_TERIM_KALIBI = "{kaynak} translates to {hedef}"
+# Kartın varsayılan istemi ("Default Translation") ile terim istemi aynı
+# cümleyle biter, tek fark kip sözcüğü: "should only" / "must ONLY".
+_HYMT2_KART_VARSAYILAN_KUYRUK = ("Note that you should only output the "
+                                 "translated result without any additional "
+                                 "explanation:")
+_HYMT2_KART_TERIM_KUYRUK = ("Note that you must ONLY output the translated "
+                            "result without any additional explanation:")
+
+
+def hymt2_kart_terim_talimati(talimat: str) -> str:
+    """Kartın varsayılan istem cümlesini (Hy-MT2 ``prompt_mode="card"``) kartın
+    TERİM istemindeki biçimine çevir ("should only" -> "must ONLY"); başka
+    talimat (boru hattının kendi talimatı dahil) AYNEN döner. Terim bloğu
+    eklenen istemde çekirdek çağırır (A5 oneri.patch)."""
+    if not talimat or _HYMT2_KART_VARSAYILAN_KUYRUK not in talimat:
+        return talimat
+    return talimat.replace(_HYMT2_KART_VARSAYILAN_KUYRUK,
+                           _HYMT2_KART_TERIM_KUYRUK)
+
+
+#: Terim bloğu biçimleri (:func:`terim_istem_bicimi`): HY-MT 1.5 resmî Çince
+#: biçim (bugünkü, BİREBİR); Hy-MT2 kartı İngilizce; Hy-MT2 kartı Çince;
+#: sohbet modelleri (bugünkü İngilizce blok).
+TERIM_BICIMI_HYMT = "hymt"
+TERIM_BICIMI_HYMT2 = "hymt2"
+TERIM_BICIMI_HYMT2_ZH = "hymt2-zh"
+TERIM_BICIMI_GENEL = "genel"
+
+#: Hy-MT2 ailesinin motor / model kimliği ("hymt2-7b", "tencent/Hy-MT2-7B",
+#: "ollama:hy-mt2:7b"); "hymt-7b" (HY-MT 1.5) EŞLEŞMEZ.
+_HYMT2_KIMLIK_RE = re.compile(r"hy[-_ ]?mt[-_ ]?2(?![0-9])", re.IGNORECASE)
+#: Talimatta Çince karakter (kartın Çince istemi).
+_CINCE_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def terim_istem_bicimi(bicim: str = "hymt", *, profil: str = "",
+                       motor: str = "", talimat: str = "") -> str:
+    """Terim bloğunun biçimi (:data:`TERIM_BICIMI_HYMT` …).
+
+    *bicim*: motorun istem biçimi (``EngineSpec.format``: "hymt", "chat");
+    *profil*: HY-MT ailesi istem profili (``EngineSpec.prompt_profile``:
+    "" / "hymt1.5" / "hymt2"); *motor*: motor ya da model kimliği (Hy-MT2
+    profili verilmemişse kimlikten tanınır); *talimat*: bloğun önüne
+    ekleneceği talimat (Çince ise kartın Çince kalıbı).
+
+    Hy-MT2 (profil, biçim ya da kimlik) -> kartın kalıbı (sohbet ucundan
+    çağrılsa da); "hymt" -> HY-MT 1.5 bugünkü biçim; öteki -> sohbet biçimi.
+    """
+    b = (bicim or "").strip().lower()
+    p = (profil or "").strip().lower()
+    if (p == TERIM_BICIMI_HYMT2 or b == TERIM_BICIMI_HYMT2
+            or _HYMT2_KIMLIK_RE.search(motor or "")):
+        if _CINCE_RE.search(talimat or ""):
+            return TERIM_BICIMI_HYMT2_ZH
+        return TERIM_BICIMI_HYMT2
+    if b == TERIM_BICIMI_HYMT:
+        return TERIM_BICIMI_HYMT
+    return TERIM_BICIMI_GENEL
+
+
+#: Biçim -> (başlık, satır kalıbı, bloğun sonu). HY-MT 1.5 ve Hy-MT2
+#: İngilizce: blok, BOŞ satır, talimat (resmî sıra). Hy-MT2 Çince: blok,
+#: tek satır sonu, talimat (kartın Çince istemi). Sohbet: talimat ile metin
+#: tek user iletisinde "talimat\n\nmetin" diye birleşir — blok tek satır
+#: sonuyla biter ki talimat + metin ayrımı (ilk boş satır) bozulmasın.
+_TERIM_BLOK_BICIMLERI: Dict[str, Tuple[str, str, str]] = {
+    TERIM_BICIMI_HYMT: (HYMT_TERIM_BASLIGI, HYMT_TERIM_KALIBI, "\n\n"),
+    TERIM_BICIMI_HYMT2: (HYMT2_TERIM_BASLIGI, HYMT2_TERIM_KALIBI, "\n\n"),
+    TERIM_BICIMI_HYMT2_ZH: (HYMT_TERIM_BASLIGI, HYMT_TERIM_KALIBI, "\n"),
+    TERIM_BICIMI_GENEL: (GENEL_TERIM_BASLIGI, GENEL_TERIM_KALIBI, "\n"),
+}
+
 #: Bir segmentin talimatına eklenecek en çok terim çifti (uzun istem =
 #: sızıntı riski; core/translator.py kısa istem ilkesi).
 ISTEM_EN_COK_TERIM = 6
 
-#: İstem düzeyi terim desteği (3a) VARSAYILAN KAPALI. Gerekçe: (1) gerçek
-#: modelle (HY-MT / sohbet modelleri) etkisi ölçülmedi — model yükleme bu
-#: kulvarda yasak (kural 4; "model testleri Berke başlatır"); (2) İngilizce
-#: kilit dosyası tests/test_kaynak_dil_20260928.py (TestIstemler) Almanca/
-#: Rusça istemin talimat başını BİREBİR denetler, blok onu değiştirir (kural
-#: 6). Açmak için ortam değişkeni ``KITAPCEVIR_SOZLUK_ISTEMI=1`` ya da bu
-#: sabit; ölçümden sonra varsayılan açılırsa kilit bilinçli güncellenmeli.
-ISTEM_TERIMLERI_VARSAYILAN = False
+#: İstem düzeyi terim desteği (3a, "sözlük-önce") VARSAYILAN AÇIK (Berke
+#: kararı, 26 Ekim 2026). Gerekçe: 19 Ekim gerçek model ölçümü (Hy-MT2-7B,
+#: 105 terimlik sözlük): tutarsız terim 32 → 10, süre +%17. Kapatmak için
+#: ortam değişkeni ``KITAPCEVIR_SOZLUK_ISTEMI=0``.
+ISTEM_TERIMLERI_VARSAYILAN = True
 
 #: İstem desteğini koşu başına açan/kapatan ortam değişkeni ("1" / "0").
 ISTEM_ORTAM_DEGISKENI = "KITAPCEVIR_SOZLUK_ISTEMI"
@@ -759,37 +1839,70 @@ def istem_terimleri_acik() -> bool:
         return False
     return ISTEM_TERIMLERI_VARSAYILAN
 
+
+def istem_kipi_aciklamasi() -> str:
+    """Koşunun sözlük kipi, günlük için (A5, 2026-10-17): istem AÇIK =
+    sözlük-önce (sözlük çeviriden ÖNCE kurulur, segmentte geçen terimler
+    isteme eklenir), KAPALI = varsayılan (sözlük çeviriden SONRA; yalnız QC
+    tutarlılık denetimi ve Phase 5.75). Kararın kaynağı da yazılır."""
+    deger = os.environ.get(ISTEM_ORTAM_DEGISKENI)
+    kaynak = (f"ortam değişkeni {ISTEM_ORTAM_DEGISKENI}={deger.strip()}"
+              if deger is not None and deger.strip()
+              else f"varsayılan (ISTEM_TERIMLERI_VARSAYILAN="
+                   f"{ISTEM_TERIMLERI_VARSAYILAN})")
+    if istem_terimleri_acik():
+        return ("istem AÇIK — sözlük-önce: sözlük çeviriden önce kurulur, "
+                "segmentte geçen terimler isteme eklenir; " + kaynak)
+    return ("istem KAPALI — sözlük çeviriden sonra kurulur, yalnız QC terim "
+            "tutarlılığı ve Phase 5.75 için; " + kaynak)
+
+
 # Modelin terim bloğunu çıktıya yansıtması (sızıntı) — yalnız TAM satır.
 _SIZINTI_SATIR_RE = re.compile(
     r"^(?:" + re.escape(HYMT_TERIM_BASLIGI.rstrip("：")) + r"[:：]?"
     r"|" + re.escape(GENEL_TERIM_BASLIGI) +
+    r"|" + re.escape(HYMT2_TERIM_BASLIGI) +
     r"|[^\n]{1,160}? 翻译成 [^\n]{1,160})$"
 )
 
 
-# Sohbet biçimi terim satırı ("X = Y"); yalnız blok başlığının ARDINDA silinir.
+# Başlığın ARDINDA silinen terim satırları: sohbet biçimi ("X = Y") ve
+# Hy-MT2 kartı ("X translates to Y"). Başlıksız "X translates to Y" bir kitap
+# cümlesi olabilir (çevrilmemiş kaynak satırı) — silinmez (kayıpsızlık).
 _GENEL_CIFT_RE = re.compile(r"^[^\n=]{1,160} = [^\n]{1,160}$")
+_HYMT2_CIFT_RE = re.compile(r"^[^\n]{1,160}? translates to [^\n]{1,160}$")
 
 
-def istem_sizintisini_temizle(cikti: str) -> str:
+def istem_sizintisini_temizle(cikti: str, kaynak: Optional[str] = None) -> str:
     """Model çıktısına yansımış terim bloğu satırlarını sil.
 
-    Yalnız bloğun kendi satırları (başlık ya da ``X 翻译成 Y``) silinir;
-    Türkçe çeviri satırlarına dokunulmaz. Blok izi yoksa metin AYNEN döner.
+    Yalnız bloğun kendi satırları (başlık ya da ``X 翻译成 Y``; başlığın
+    ardındaki ``X = Y`` / ``X translates to Y``) silinir; Türkçe çeviri
+    satırlarına dokunulmaz. Blok izi yoksa metin AYNEN döner.
+
+    A5 (2026-10-17): *kaynak* verilirse KAYNAKTA geçen satır meşru içeriktir,
+    silinmez (FX3 ilkesi: kaynakta olmayan = sızıntı).
     """
     if not cikti or ("翻译成" not in cikti and "参考下面" not in cikti
-                     and GENEL_TERIM_BASLIGI not in cikti):
+                     and GENEL_TERIM_BASLIGI not in cikti
+                     and HYMT2_TERIM_BASLIGI not in cikti):
         return cikti
+    kaynak_satirlari = ({s.strip() for s in kaynak.split("\n") if s.strip()}
+                        if kaynak else set())
     satirlar = cikti.split("\n")
     kalan: List[str] = []
     blokta = False
     for s in satirlar:
         t = s.strip()
+        if t and t in kaynak_satirlari:
+            blokta = False
+            kalan.append(s)
+            continue
         if _SIZINTI_SATIR_RE.match(t):
             blokta = True                    # başlık ya da "X 翻译成 Y"
             continue
-        if blokta and _GENEL_CIFT_RE.match(t):
-            continue                         # başlığın ardındaki "X = Y"
+        if blokta and (_GENEL_CIFT_RE.match(t) or _HYMT2_CIFT_RE.match(t)):
+            continue                         # başlığın ardındaki terim satırı
         blokta = False
         kalan.append(s)
     if len(kalan) == len(satirlar):
@@ -815,6 +1928,88 @@ _TURKCE_EK_RE = re.compile(r"['’][^\W\d_]")
 # Yalnız Türkçede bulunan harfler (ş ğ ı İ; ö/ü/ç Almanca/Fransızcada da
 # var) — dil kararı için güçlü işaret (core.lang_detect.TURKISH_ONLY_LETTERS).
 _TURKCE_HARF_RE = re.compile(r"[şğıŞĞİ]")
+
+#: Büyük harf onarımına ("Iyon" -> "İyon") giren en kısa karşılık sözcüğü
+#: (harf). Daha kısa sözcükler başka dildeki kısa sözcüklerle ("Il", "In")
+#: rastlantısal eşleşmeye açık.
+BUYUK_I_EN_AZ_HARF = 3
+
+# İçinde büyük "I" geçen sözcük (harf dizisi). Ters bölüden sonra gelen dizi
+# LaTeX komut adıdır, sözcük değildir.
+_BUYUK_I_SOZCUK_RE = re.compile(
+    r"(?<![\w\\'’\-])[^\W\d_]*I[^\W\d_]*(?![\w\-])")
+
+# Öbek parçası: öbek sınırı olmayan en uzun dizi (konumlu eşleme için;
+# :data:`_OBEK_SINIRI_RE` ile bölmenin konum taşıyan eşdeğeri).
+_OBEK_PARCASI_RE = re.compile(r"[^" + _OBEK_SINIRI_RE.pattern[1:-1] + r"]+")
+
+# Terimin hemen ardından gelen simge (ek gösterge): yer tutucu, satır içi
+# matematik ya da tek harf ("points $P$", "points <<LATEX_3>>", sade
+# biçimde "points P"). Tek harfin simge olup olmadığına çağıran karar verir
+# (kaynak dilin tek harfli işlev sözcükleri simge değildir).
+_EK_SIMGE_RE = re.compile(
+    r"\s{1,2}(?:<<[A-Z]+_\d+>>|\$[^$\n]{1,40}\$|\\\([^\n]{1,40}?\\\)"
+    r"|([^\W\d_])(?![\w'’\-]))")
+
+#: Kaynak dillerin tek harfli sözcükleri (tanımlık, edat, bağlaç, zamir,
+#: ilgeç): terimin ardından gelen tek harf bunlardan biriyse simge değildir.
+#: Dilbilgisi tablosudur (kapalı küme); durak kelime listeleri bunların
+#: hepsini taşımaz. Küçük harfle yazılır: cümle ortasındaki BÜYÜK tek harf
+#: simgedir ("points A and B"); tek istisna İngilizce "I" zamiridir.
+_TEK_HARFLI_SOZCUKLER: Dict[str, frozenset] = {
+    "en": frozenset("aioI"),
+    "de": frozenset(),
+    "fr": frozenset("aàyô"),
+    "es": frozenset("aeouy"),
+    "it": frozenset("aeèio"),
+    "ru": frozenset("абвжикосуя"),
+}
+
+#: Günlüğe yazılan en çok yineleme / bozacak geçiş örneği.
+GECIS_EN_COK_ORNEK = 5
+
+
+# Çoğul tamlayan eki: "noktaların", "düğümlerin" (iyelikten sonra:
+# "noktalarının").
+_TR_COGUL_TAMLAYAN_RE = re.compile(r"l[ae]r[ıi](?:n[ıi])?n$")
+
+
+def _tamlayanla_baslar(hedef: str, yalniz_cogul: bool = False) -> bool:
+    """Karşılık, tamlayan ekli sözcükle başlayan bir tamlama mı? ("düğümlerin
+    kümesi", "diskin yarıçapı": "Y'nin X'i"). Biçime bakılır: ilk sözcük
+    tamlayan eki gibi, son sözcük iyelik eki gibi bitmeli.
+
+    *yalniz_cogul*: ilk sözcük ÇOĞUL tamlayansa ("düğümlerin"). Kaynakta
+    çoğul adın hemen ardından gelen simge o adın üyelerini adlandırır
+    ("points $P$", "bodies $A$ and $B$") ve Türkçede tamlamanın içine girer
+    ("$P$ noktalarının konumu"): kalıp karşılık o cümlede bölünmeden
+    kullanılamaz. Tekil tamlayandan sonra gelen simge ise çoğunlukla
+    tamlananın (büyüklüğün) simgesidir ("roketin kütlesi $m$"); karşılık
+    aynen kullanılır.
+    """
+    sozcukler = [_tr_kucuk(w) for w in re.findall(r"[^\W\d_]+", hedef or "")]
+    if len(sozcukler) < 2 or sozcukler[-1][-1:] not in "ıiuü":
+        return False
+    ilk = sozcukler[0]
+    if yalniz_cogul:
+        return bool(_TR_COGUL_TAMLAYAN_RE.search(ilk))
+    return bool(_TR_TAMLAYAN_RE.search(ilk)
+                or _tr_olasi_tamlayan_kokleri(ilk))
+
+
+def _ek_simge_var(metin: str, son: int, kaynak_durak: frozenset) -> bool:
+    """*son* konumunda biten terimin hemen ardından simge geliyor mu?"""
+    m = _EK_SIMGE_RE.match(metin, son)
+    if not m:
+        return False
+    harf = m.group(1)
+    return harf is None or harf not in kaynak_durak
+
+
+# Başlık / altyazı içinde büyük harf onarımının DIŞINDA kalan parçalar:
+# satır içi matematik ve LaTeX komut adları (etiket, atıf gibi komutların
+# argümanı ayrıca korunur; bkz. verify_terms).
+_BASLIK_KORUNAN_RE = r"\$[^$]*\$|\\\(.*?\\\)|\\[a-zA-Z]+\*?"
 
 
 # ---------------------------------------------------------------------------
@@ -860,13 +2055,31 @@ class KitapSozlugu:
             gorulen.add(kaynak.lower())
             self._girdiler.append(SozlukGirdisi(
                 kaynak, hedef, _tsv_alani(g.not_), g.kaynak_turu))
-        self._kok_dizini: Optional[Dict[str, List[Tuple[Tuple[str, ...],
-                                                        SozlukGirdisi]]]] = None
+        self._kok_dizini: Optional[Dict[str, List[Tuple[
+            Tuple[FrozenSet[str], ...], SozlukGirdisi]]]] = None
         self._verify: Optional[Tuple[Optional["re.Pattern[str]"],
                                      Dict[str, SozlukGirdisi]]] = None
+        self._buyuk_i: Optional[Tuple[Dict[str, FrozenSet[str]],
+                                      FrozenSet[str], bool]] = None
+        self._yineleme: Optional[Tuple[Optional["re.Pattern[str]"]]] = None
         #: Son verify_terms çağrısında değiştirilen / atlanan geçiş sayısı.
         self.son_verify_sayisi = 0
         self.son_verify_atlanan = 0
+        #: Son verify_terms çağrısında Türkçe yazıma getirilen büyük harf
+        #: sayısı ("Iyon" -> "İyon"; başlık, altyazı ve cümle başı).
+        self.son_verify_buyuk_harf = 0
+        #: Son verify_terms çağrısında cümleyi bozacağı için DEĞİŞTİRİLMEYEN
+        #: geçiş sayısı (yanındaki sözcüğü yineleyecek ya da tamlamayı
+        #: bölecek karşılık) ve metinde bulunan yinelenmiş karşılık sayısı.
+        self.son_verify_bozardi = 0
+        self.son_verify_yineleme = 0
+        #: Çeviri boyunca isteme eklenmeyen (segment, terim) çifti sayısı ve
+        #: terim başına dağılımı (karşılık o cümlede bölünmeden kullanılamaz).
+        self.istem_atlanan = 0
+        self.istem_atlanan_terimler: Counter = Counter()
+        self._istem_atlanan_gorulen: Set[Tuple[int, str]] = set()
+        #: istem_bloku kipi/biçimi günlüğe yazdı mı (A5: örnek başına bir kez).
+        self._kip_yazildi = False
 
     # -- temel -------------------------------------------------------------
     def __len__(self) -> int:
@@ -901,37 +2114,78 @@ class KitapSozlugu:
                 if q in _tr_kucuk(g.kaynak) or q in _tr_kucuk(g.hedef)]
 
     # -- segmentte geçen terimler (istem için; kök toleranslı) ---------------
-    def _dizin(self) -> Dict[str, List[Tuple[Tuple[str, ...], SozlukGirdisi]]]:
+    def _dizin(self) -> Dict[str, List[Tuple[Tuple[FrozenSet[str], ...],
+                                             SozlukGirdisi]]]:
+        """İlk sözcüğün her kök adayı -> (sözcüklerin kök adayları, girdi)."""
         if self._kok_dizini is None:
-            dizin: Dict[str, List[Tuple[Tuple[str, ...], SozlukGirdisi]]] = \
-                defaultdict(list)
+            dizin: Dict[str, List[Tuple[Tuple[FrozenSet[str], ...],
+                                        SozlukGirdisi]]] = defaultdict(list)
             for g in self._girdiler:
-                kokler = tuple(_sayim_koku(t, self.kaynak_dil)
-                               for t in _belirtecler(g.kaynak))
-                if kokler:
-                    dizin[kokler[0]].append((kokler, g))
+                adaylar = tuple(_kok_adaylari(t, self.kaynak_dil)
+                                for t in _belirtecler(g.kaynak))
+                if adaylar:
+                    for k in adaylar[0]:
+                        dizin[k].append((adaylar, g))
             for liste in dizin.values():
                 liste.sort(key=lambda kv: (-len(kv[0]), kv[1].kaynak))
             self._kok_dizini = dict(dizin)
         return self._kok_dizini
 
-    def _gecen_girdiler(self, metin: str) -> List[SozlukGirdisi]:
-        """Metinde geçen girdiler (geçiş sırasıyla, tekrarsız; en uzun eşleşme)."""
+    def _metin_kok_adaylari(self, sozcuk: str) -> FrozenSet[str]:
+        """Metindeki sözcüğün kök adayları. Almancada büyük harfli sözcük ad
+        da olabilir, cümle başındaki sıfat da: iki okuma birlikte."""
+        adaylar = _kok_adaylari(sozcuk, self.kaynak_dil)
+        if self.kaynak_dil == "de" and sozcuk[:1].isupper():
+            adaylar = adaylar | _kok_adaylari(sozcuk.lower(), self.kaynak_dil)
+        return adaylar
+
+    def _tek_harfli_sozcukler(self) -> frozenset:
+        """Kaynak dilde sözcük olan tek harfler (simge sayılmaz)."""
+        return (_TEK_HARFLI_SOZCUKLER.get(self.kaynak_dil, frozenset())
+                | frozenset(w for w in _durak_kelimeler(self.kaynak_dil)
+                            if len(w) == 1))
+
+    def _gecen_girdiler(self, metin: str,
+                        bolunenler: Optional[Set[int]] = None
+                        ) -> List[SozlukGirdisi]:
+        """Metinde geçen girdiler (geçiş sırasıyla, tekrarsız; en uzun eşleşme).
+
+        İki sözcük ortak kök adayı taşıyorsa eşleşir (:func:`_kok_adaylari`):
+        sözlük biçimindeki anahtar ("тяга", "Kühlkanal") metindeki çekimli
+        biçimi ("тяги", "Kühlkanäle") bulur.
+
+        *bolunenler* verilirse, herhangi bir geçişinin hemen ardından simge
+        gelen ve karşılığı çoğul tamlayanla başlayan girdilerin ``id``'si eklenir
+        (kalıp karşılık o cümlede bölünmeden kullanılamaz; bkz.
+        :meth:`segment_terimleri`).
+        """
         if not metin or not self._girdiler:
             return []
         dizin = self._dizin()
         out: List[SozlukGirdisi] = []
         gorulen: Set[int] = set()
-        for parca in _OBEK_SINIRI_RE.split(metin):
-            toks = _belirtecler(parca)
+        kaynak_durak = (self._tek_harfli_sozcukler()
+                        if bolunenler is not None else frozenset())
+        for pm in _OBEK_PARCASI_RE.finditer(metin):
+            araliklar = _belirtec_araliklari(pm.group(0))
+            toks = [t for t, _son in araliklar]
             if not toks:
                 continue
-            kokler = [_sayim_koku(t, self.kaynak_dil) for t in toks]
+            adaylar = [self._metin_kok_adaylari(t) for t in toks]
             i = 0
-            while i < len(kokler):
+            while i < len(toks):
+                olasi: Dict[int, Tuple[Tuple[FrozenSet[str], ...],
+                                       SozlukGirdisi]] = {}
+                for k in adaylar[i]:
+                    for anahtar, g in dizin.get(k, ()):
+                        olasi.setdefault(id(g), (anahtar, g))
                 eslesen = None
-                for anahtar, g in dizin.get(kokler[i], ()):
-                    if tuple(kokler[i:i + len(anahtar)]) == anahtar:
+                for anahtar, g in sorted(
+                        olasi.values(),
+                        key=lambda kv: (-len(kv[0]), kv[1].kaynak)):
+                    if (i + len(anahtar) <= len(toks)
+                            and all(a & b for a, b in
+                                    zip(anahtar, adaylar[i:i + len(anahtar)]))):
                         eslesen = (anahtar, g)
                         break
                 if eslesen is None:
@@ -941,42 +2195,93 @@ class KitapSozlugu:
                 if id(g) not in gorulen:
                     gorulen.add(id(g))
                     out.append(g)
+                if (bolunenler is not None and id(g) not in bolunenler
+                        and _tamlayanla_baslar(g.hedef, yalniz_cogul=True)
+                        and _ek_simge_var(
+                            metin,
+                            pm.start() + araliklar[i + len(anahtar) - 1][1],
+                            kaynak_durak)):
+                    bolunenler.add(id(g))
                 i += len(anahtar)
         return out
 
     def segment_terimleri(self, metin: str,
                           en_cok: int = ISTEM_EN_COK_TERIM
                           ) -> List[Tuple[str, str]]:
-        """Segmentte geçen terimlerin ``(kaynak, hedef)`` çiftleri.
+        """Segmentte geçen terimlerin ``(kaynak, hedef)`` çiftleri (istem
+        için).
 
         Eşleşme sayım köküyle yapılır (çekimli biçim de bulunur: Rusça
         "двигателя" -> "двигатель"); en uzun terim önce, örtüşme yok.
+
+        Karşılığı cümleye bölünmeden sığmayacak terim bu segmentte VERİLMEZ:
+        karşılık çoğul tamlayanla başlıyor ("düğümlerin kümesi") ve kaynakta
+        terimin hemen ardından bir simge geliyor ("set of nodes $P$"). Simge
+        Türkçede tamlamanın içine girer ("$P$ düğümlerinin kümesi"); kalıp
+        karşılığı gören model onu aynen yapıştırıp tamlayanı yineler. Atlanan
+        (segment, terim) çifti :attr:`istem_atlanan`'da sayılır.
         """
-        return [(g.kaynak, g.hedef)
-                for g in self._gecen_girdiler(metin)[:max(0, int(en_cok))]]
+        bolunenler: Set[int] = set()
+        gecen = self._gecen_girdiler(metin, bolunenler)
+        if bolunenler:
+            for g in gecen:
+                if id(g) in bolunenler:
+                    self._istem_atlamayi_say(metin, g)
+            gecen = [g for g in gecen if id(g) not in bolunenler]
+        return [(g.kaynak, g.hedef) for g in gecen[:max(0, int(en_cok))]]
+
+    def _istem_atlamayi_say(self, metin: str, g: SozlukGirdisi) -> None:
+        """İsteme eklenmeyen (segment, terim) çiftini bir kez say; terimi
+        günlüğe ilk atlandığında yaz (aynı segmentin istemi yeniden deneme
+        ve kurtarmada yeniden kurulur)."""
+        anahtar = (hash(metin), g.kaynak)
+        if anahtar in self._istem_atlanan_gorulen:
+            return
+        self._istem_atlanan_gorulen.add(anahtar)
+        self.istem_atlanan += 1
+        self.istem_atlanan_terimler[g.kaynak] += 1
+        if self.istem_atlanan_terimler[g.kaynak] == 1:
+            logger.info("Kitap sözlüğü: '%s' -> '%s' bu segmentte isteme "
+                        "eklenmedi (ardından simge geliyor; karşılık çoğul "
+                        "tamlayanla başladığı için bölünmeden kullanılamaz). "
+                        "Sonraki geçişler sayılır, yeniden yazılmaz.",
+                        g.kaynak, g.hedef)
 
     def istem_bloku(self, metin: str, bicim: str = "hymt",
-                    en_cok: int = ISTEM_EN_COK_TERIM) -> str:
+                    en_cok: int = ISTEM_EN_COK_TERIM, *, profil: str = "",
+                    motor: str = "", talimat: str = "") -> str:
         """Segment için terim bloğu (talimatın ÖNÜNE eklenir); terim yoksa ya
         da istem desteği kapalıysa (:data:`ISTEM_TERIMLERI_VARSAYILAN`) "".
 
-        ``bicim="hymt"``: HY-MT resmî "terminology intervention" biçimi.
-        Başka biçim (sohbet modelleri): aynı anlamda İngilizce blok.
-        HY-MT bloğu boş satırla, sohbet bloğu tek satır sonuyla biter.
+        ``bicim="hymt"``: HY-MT 1.5 resmî "terminology intervention" biçimi
+        (bugünkü, BİREBİR). Hy-MT2 (*profil* "hymt2" ya da *motor* kimliği
+        Hy-MT2): model kartının terim kalıbı — *talimat* İngilizceyse
+        İngilizce, Çinceyse Çince (A5, 2026-10-17). Başka biçim (sohbet
+        modelleri): aynı anlamda İngilizce blok. Seçim
+        :func:`terim_istem_bicimi`; başlık/kalıp/son :data:`_TERIM_BLOK_BICIMLERI`.
+
+        Bu örnekte ilk çağrıda kip ve seçilen biçim günlüğe BİR kez yazılır
+        (pipeline.log: hangi kipte koşulduğu).
         """
+        tur = (terim_istem_bicimi(bicim, profil=profil, motor=motor,
+                                  talimat=talimat)
+               if self.istem_acik else "")
+        if not getattr(self, "_kip_yazildi", False):
+            self._kip_yazildi = True
+            if self.istem_acik:
+                logger.info("Kitap sözlüğü istemi AÇIK: terim bloğu biçimi %s "
+                            "(motor biçimi=%r, profil=%r).", tur, bicim or "",
+                            profil or "")
+            else:
+                logger.info("Kitap sözlüğü istemi KAPALI: terimler isteme "
+                            "eklenmiyor (açmak için %s=1).",
+                            ISTEM_ORTAM_DEGISKENI)
         if not self.istem_acik:
             return ""
         ciftler = self.segment_terimleri(metin, en_cok=en_cok)
         if not ciftler:
             return ""
-        # HY-MT: resmî sıra (blok, BOŞ satır, talimat); talimat metinden
-        # <|extra_4|> ile ayrılır. Sohbet biçimi: talimat ile metin tek user
-        # iletisinde "talimat\n\nmetin" diye birleşir — blok tek satır sonuyla
-        # biter ki talimat+metin ayrımı (ilk boş satır) bozulmasın.
-        if (bicim or "").lower() == "hymt":
-            baslik, kalip, son = HYMT_TERIM_BASLIGI, HYMT_TERIM_KALIBI, "\n\n"
-        else:
-            baslik, kalip, son = GENEL_TERIM_BASLIGI, GENEL_TERIM_KALIBI, "\n"
+        baslik, kalip, son = _TERIM_BLOK_BICIMLERI[tur]
         satirlar = [kalip.format(kaynak=k, hedef=h) for k, h in ciftler]
         return baslik + "\n" + "\n".join(satirlar) + son
 
@@ -1025,14 +2330,30 @@ class KitapSozlugu:
           sözcüklerinden KESİN fazla olmalı; tek terimi değiştirmek karışık
           dilli cümle üretir, o cümle QC'nin "çevrilmemiş" denetimine kalır.
         * Tablo/dizin satırında (kaçışsız ``&``) dokunulmaz.
+        * Karşılık cümleyi bozacaksa dokunulmaz: yanındaki sözcüğü
+          yineleyecekse ("düğümlerinin" + "düğümlerin kümesi") ya da çoğul
+          tamlayanla başlayan karşılığın ardından simge geliyorsa (tamlama
+          bölünür). Sayılır (:attr:`son_verify_bozardi`).
         * Genel alan sözlükleri YÜKLENMEZ; yalnız bu kitabın sözlüğü.
+
+        Ayrıca (terim değiştirmeden): sözlük karşılığının büyük harf yazımı
+        onarılır ("Iyon Akımı" -> "İyon Akımı"; başlık, altyazı, cümle başı;
+        :attr:`son_verify_buyuk_harf`), metinde yinelenmiş karşılık sayılır
+        (:attr:`son_verify_yineleme`; dokunulmaz) ve çeviri boyunca isteme
+        eklenmeyen terimlerin toplamı günlüğe yazılır.
         """
         self.son_verify_sayisi = 0
         self.son_verify_atlanan = 0
+        self.son_verify_buyuk_harf = 0
+        self.son_verify_bozardi = 0
+        self.son_verify_yineleme = 0
         if not metin or not self._girdiler:
             return metin
+        self._istem_atlananlari_bildir()
         desen, harita = self._verify_deseni()
-        if desen is None:
+        buyuk_i_var = self._buyuk_i_dagarcigi()[2]
+        yineleme_deseni = self._yineleme_deseni()
+        if desen is None and not buyuk_i_var and yineleme_deseni is None:
             return metin
         from latex_pipeline.glossary import (
             _protect_math_zones, _restore_math_zones,
@@ -1041,6 +2362,8 @@ class KitapSozlugu:
         # İki dilde ortak işlev sözcüğü (en "an" ~ tr "an") karara katılmaz.
         tr_tum, kaynak_tum = _durak_kelimeler("tr"), _durak_kelimeler(self.kaynak_dil)
         tr_durak, kaynak_durak = tr_tum - kaynak_tum, kaynak_tum - tr_tum
+        tek_harfliler = self._tek_harfli_sozcukler()
+        bozacaklar: List[str] = []
 
         def _degistir(m: "re.Match[str]") -> str:
             bulunan = m.group(0)
@@ -1076,18 +2399,217 @@ class KitapSozlugu:
             if not _turkce_cevre(cevre, tr_durak, kaynak_durak):
                 self.son_verify_atlanan += 1
                 return bulunan
+            if (_komsu_sozcugu_yineler(korunmus, bas, son, g.hedef)
+                    or (_tamlayanla_baslar(g.hedef, yalniz_cogul=True)
+                        and _gecis_ek_simgesi(korunmus, son, stash,
+                                              tek_harfliler))):
+                # Karşılık yanındaki sözcüğü yineler ("düğümlerinin
+                # düğümlerin kümesi") ya da ardından gelen simge tamlamayı
+                # böler: Türkçe cümle bozulur. Yanlış ama akıcı bir terim,
+                # bozuk bir cümleden iyidir: dokunulmaz, sayılır.
+                self.son_verify_atlanan += 1
+                self.son_verify_bozardi += 1
+                bozacaklar.append(f"'{g.kaynak}' -> '{g.hedef}'")
+                return bulunan
             self.son_verify_sayisi += 1
             hedef = g.hedef
-            if bulunan[:1].isupper() and not g.kaynak[:1].isupper():
+            if bulunan[:1].isupper() and (
+                    not g.kaynak[:1].isupper()
+                    or _kesin_cumle_basi_mi(korunmus, bas)):
+                # Sözlük karşılığı sözlük yazımındadır (cins ad küçük harf):
+                # cümle başında baş harfi büyütülür. Anahtarı büyük harfli
+                # terim (Almanca ad) cümle ORTASINDA karşılığın yazımıyla
+                # girer ("Druckverlust" -> "basınç kaybı").
                 hedef = _tr_bas_buyuk(hedef)
             return hedef
 
-        sonuc = desen.sub(_degistir, korunmus)
+        sonuc = desen.sub(_degistir, korunmus) if desen is not None else korunmus
         if self.son_verify_sayisi:
             logger.info("Kitap sözlüğü: özgün dilde kalmış %d terim geçişi "
                         "karşılığına çevrildi (%d geçişe dokunulmadı).",
                         self.son_verify_sayisi, self.son_verify_atlanan)
+        if self.son_verify_bozardi:
+            logger.info("Kitap sözlüğü: %d geçiş, karşılığı cümleyi bozacağı "
+                        "için değiştirilmedi (özgün terim kaldı): %s",
+                        self.son_verify_bozardi,
+                        "; ".join(bozacaklar[:GECIS_EN_COK_ORNEK]))
+        if buyuk_i_var:
+            sonuc = self._buyuk_i_gecisi(sonuc, stash)
+        if yineleme_deseni is not None:
+            self._yinelemeleri_say(yineleme_deseni, sonuc, stash)
+        if not (self.son_verify_sayisi or self.son_verify_buyuk_harf):
+            return metin
         return _restore_math_zones(sonuc, stash)
+
+    def _istem_atlananlari_bildir(self) -> None:
+        """Çeviri boyunca isteme eklenmeyen terimlerin toplamını günlüğe yaz
+        (çeviri sonrası geçişin başında: çeviri bitmiştir)."""
+        if not self.istem_atlanan:
+            return
+        dagilim = sorted(self.istem_atlanan_terimler.items(),
+                         key=lambda kv: (-kv[1], kv[0]))
+        logger.info("Kitap sözlüğü: çeviri boyunca %d segmentte terim isteme "
+                    "eklenmedi (karşılık bölünmeden kullanılamazdı): %s",
+                    self.istem_atlanan,
+                    ", ".join(f"{t} ×{n}" for t, n in
+                              dagilim[:GUNLUK_EN_COK_TERIM]))
+
+    # -- yinelenmiş karşılık: sayılır, dokunulmaz (3b) ------------------------
+    def _yineleme_deseni(self) -> Optional["re.Pattern[str]"]:
+        """Tamlayanla başlayan karşılıkların, önlerindeki sözcükle birlikte
+        arandığı desen (Türkçe küçük harfli metinde); böyle karşılık yoksa
+        None. Grup 1: önceki sözcük, grup 2: karşılığın ilk sözcüğü."""
+        if self._yineleme is None:
+            govdeler: List[str] = []
+            for g in self._girdiler:
+                if not _tamlayanla_baslar(g.hedef):
+                    continue
+                sozcukler = [re.escape(_tr_kucuk(w))
+                             for w in re.findall(r"[^\W\d_]+", g.hedef)]
+                govdeler.append("(" + sozcukler[0] + r")\s+"
+                                + r"\s+".join(sozcukler[1:]))
+            self._yineleme = (re.compile(
+                r"(?<![\w'’\-])([^\W\d_]+)\s+(?:"
+                + "|".join(sorted(set(govdeler), key=lambda d: (-len(d), d)))
+                + r")") if govdeler else None,)
+        return self._yineleme[0]
+
+    def _yinelemeleri_say(self, desen: "re.Pattern[str]", govde: str,
+                          stash: List[str]) -> None:
+        """Metinde, tamlayanla başlayan sözlük karşılığının önündeki sözcükle
+        aynı tamlayanı yinelediği yerleri say ("$P$ düğümlerinin düğümlerin
+        kümesidir"). İstemdeki kalıp karşılığı cümleye sığdıramayan modelin
+        izidir; cümleyi düzeltmek sözlük geçişinin işi değildir (sözcük
+        silinmez): yalnız sayılır ve günlüğe yazılır."""
+        from latex_pipeline.glossary import _GLOSS_HEADING_CMD_RE
+
+        ornekler: List[str] = []
+        for metin in [govde] + [o for o in stash
+                                if _GLOSS_HEADING_CMD_RE.match(o)]:
+            kucuk = _tr_kucuk(metin)
+            for m in desen.finditer(kucuk):
+                onceki = m.group(1)
+                ilk = next(x for x in m.groups()[1:] if x)
+                if not (_tr_yineleme_mi(onceki, ilk)
+                        and (_TR_TAMLAYAN_RE.search(onceki)
+                             or _tr_olasi_tamlayan_kokleri(onceki))):
+                    continue
+                self.son_verify_yineleme += 1
+                ornekler.append(metin[m.start():m.end()])
+        if self.son_verify_yineleme:
+            logger.info("Kitap sözlüğü: %d yerde sözlük karşılığı önündeki "
+                        "sözcüğü yineliyor (dokunulmadı; modelin yazdığı "
+                        "cümle): %s", self.son_verify_yineleme,
+                        "; ".join(f"«{o}»" for o in
+                                  ornekler[:GECIS_EN_COK_ORNEK]))
+
+    # -- büyük harf yazımı: "Iyon" -> "İyon" (3b) ---------------------------
+    def _buyuk_i_dagarcigi(self) -> Tuple[Dict[str, FrozenSet[str]],
+                                          FrozenSet[str], bool]:
+        """``(katlanmış biçim -> karşılık sözcükleri, kaynak sözcükleri,
+        onarılacak sözcük var mı)``.
+
+        Karşılıklardaki "i" / "ı" içeren sözcükler sözlüğün Türkçe
+        dağarcığıdır (Türkçe küçük harfle); katlanmış biçim iki harfi
+        birleştirir (eşleşme anahtarı). Kaynak terimlerin sözcükleri onarımın
+        DIŞINDA tutulur: karşılığıyla aynı yazılan kaynak sözcüğe (Almanca
+        "Impuls") Türkçe kural uygulanmaz.
+        """
+        if self._buyuk_i is None:
+            dagarcik: Dict[str, Set[str]] = defaultdict(set)
+            kaynak: Set[str] = set()
+            for g in self._girdiler:
+                for w in re.findall(r"[^\W\d_]+", g.kaynak):
+                    kaynak.add(w.lower())
+                for w in re.findall(r"[^\W\d_]+", g.hedef):
+                    k = _tr_kucuk(w)
+                    if len(k) >= BUYUK_I_EN_AZ_HARF and ("i" in k or "ı" in k):
+                        dagarcik[k.replace("ı", "i")].add(k)
+            self._buyuk_i = (
+                {k: frozenset(v) for k, v in dagarcik.items()},
+                frozenset(kaynak),
+                any("i" in w for v in dagarcik.values() for w in v))
+        return self._buyuk_i
+
+    def _buyuk_i_duzelt(self, sozcuk: str) -> Optional[str]:
+        """*sozcuk*, sözlükteki bir karşılık sözcüğünün "İ" yerine "I" ile
+        büyütülmüş hâliyse Türkçe yazımı; değilse None.
+
+        Sözlükte "ı" ile yazılan sözcük ("ısı" -> "Isı") doğru yazımdır,
+        dokunulmaz; iki okuma da sözlükte varsa karar verilmez.
+        """
+        dagarcik, kaynak, _var = self._buyuk_i_dagarcigi()
+        if "I" not in sozcuk or sozcuk.lower() in kaynak:
+            return None
+        adaylar = dagarcik.get(_tr_kucuk(sozcuk).replace("ı", "i"))
+        if not adaylar:
+            return None
+        duzeltilmis: Set[str] = set()
+        for karsilik in adaylar:
+            if len(karsilik) != len(sozcuk):
+                continue
+            harfler: Optional[List[str]] = []
+            for x, c in zip(sozcuk, karsilik):
+                if _tr_kucuk(x) == c:
+                    harfler.append(x)
+                elif x == "I" and c == "i":
+                    harfler.append("İ")
+                else:
+                    harfler = None
+                    break
+            if harfler is None:
+                continue
+            yeni = "".join(harfler)
+            if yeni == sozcuk:
+                return None
+            duzeltilmis.add(yeni)
+        return duzeltilmis.pop() if len(duzeltilmis) == 1 else None
+
+    def _buyuk_i_gecisi(self, korunmus: str, stash: List[str]) -> str:
+        """Sözlük karşılığının büyük harfini Türkçe yazıma getir.
+
+        Model, sözlükte "i" ile başlayan karşılığı ("iyon akımı") başlıkta ya
+        da cümle başında büyütürken "I" yazabilir ("Iyon Akımı"). Kanıt
+        sözlüğün kendi dağarcığıdır; yalnız büyük harfin beklendiği yerde
+        onarılır: başlık / altyazı içinde (her sözcük) ve gövdede cümle
+        başında. Cümle ortasındaki büyük harfli sözcük özel ad ya da yabancı
+        sözcük olabilir, dokunulmaz. *stash* içindeki başlık öğeleri yerinde
+        güncellenir; gövde (*korunmus*) döndürülür.
+        """
+        from latex_pipeline.glossary import (
+            _GLOSS_HEADING_CMD_RE, _GLOSS_PROTECTED_CMD_RE,
+        )
+
+        def _degistir(m: "re.Match[str]") -> str:
+            yeni = self._buyuk_i_duzelt(m.group(0))
+            if yeni is None:
+                return m.group(0)
+            self.son_verify_buyuk_harf += 1
+            return yeni
+
+        korunan = re.compile("(" + _GLOSS_PROTECTED_CMD_RE.pattern + "|"
+                             + _BASLIK_KORUNAN_RE + ")", re.DOTALL)
+        for i, oge in enumerate(stash):
+            if "I" not in oge or not _GLOSS_HEADING_CMD_RE.match(oge):
+                continue
+            parcalar = korunan.split(oge)
+            # Yakalama gruplu bölme: çift sıralar metin, tek sıralar korunan.
+            parcalar[::2] = [_BUYUK_I_SOZCUK_RE.sub(_degistir, p)
+                             for p in parcalar[::2]]
+            stash[i] = "".join(parcalar)
+
+        def _govdede(m: "re.Match[str]") -> str:
+            if (not _cumle_basi_mi(korunmus, m.start())
+                    or _tablo_satiri_mi(korunmus, m.start())):
+                return m.group(0)
+            return _degistir(m)
+
+        sonuc = _BUYUK_I_SOZCUK_RE.sub(_govdede, korunmus)
+        if self.son_verify_buyuk_harf:
+            logger.info("Kitap sözlüğü: %d yerde sözlük karşılığının büyük "
+                        "harfi Türkçe yazıma getirildi (I -> İ; başlık, "
+                        "altyazı, cümle başı).", self.son_verify_buyuk_harf)
+        return sonuc
 
     # Geriye uyum / okunurluk: GlossaryEngine ile ortak ad.
     @property
@@ -1113,6 +2635,17 @@ def _cumle_basi_mi(metin: str, bas: int) -> bool:
             j -= 1
         return j < 0 or metin[j] == "\n"  # boş satır: paragraf başı
     return metin[i] in _CUMLE_SONU_ISARETLERI
+
+
+def _kesin_cumle_basi_mi(metin: str, bas: int) -> bool:
+    """Kesin cümle başı: metin / paragraf başı ya da nokta, ünlem, soru
+    işaretinden sonra (iki nokta sayılmaz: ardından küçük harf gelir)."""
+    if not _cumle_basi_mi(metin, bas):
+        return False
+    i = bas - 1
+    while i >= 0 and metin[i] in " \t\"“«‘'(":
+        i -= 1
+    return i < 0 or metin[i] != ":"
 
 
 _CIPLAK_VE_RE = re.compile(r"(?<!\\)&")
@@ -1173,6 +2706,57 @@ def _turkce_cevre(cevre: str, tr_durak: frozenset,
     return tr >= 1 and tr > kaynak
 
 
+_ONCEKI_SOZCUK_RE = re.compile(r"([^\W\d_]+)(?:['’][^\W\d_]+)?\s+$")
+_SONRAKI_SOZCUK_RE = re.compile(r"\s+([^\W\d_]+)")
+
+#: Komşu sözcük aranırken eşleşmenin iki yanından bakılan en çok karakter.
+KOMSU_SOZCUK_PENCERESI = 60
+
+_KORUMA_YER_TUTUCU_RE = re.compile(r"\s{1,2}__GLOSSSTASH_(\d+)__")
+
+
+#: Yineleme sayılması için ek almış biçimde ortak kökün en az harfi. Kısa
+#: sözcükte önek eşleşmesi başka sözcüğü de tutar ("bir" / "birim").
+YINELEME_KOK_EN_AZ_HARF = 5
+
+
+def _tr_yineleme_mi(a: str, b: str) -> bool:
+    """İki bitişik Türkçe sözcük aynı sözcüğün yinelemesi mi? Aynı yazım ya
+    da biri ötekinin ek almış biçimi ("düğümlerin" / "düğümlerinin"); ek
+    almış biçimde ortak kök en az :data:`YINELEME_KOK_EN_AZ_HARF` harfli."""
+    if a == b:
+        return bool(a)
+    kisa, uzun = sorted((a, b), key=len)
+    return len(kisa) >= YINELEME_KOK_EN_AZ_HARF and uzun.startswith(kisa)
+
+
+def _komsu_sozcugu_yineler(metin: str, bas: int, son: int, hedef: str) -> bool:
+    """Karşılık yerine konursa yanındaki sözcüğü yineler mi? Hemen önceki
+    sözcük karşılığın ilk sözcüğünün, hemen sonraki sözcük son sözcüğünün
+    yinelemesiyse ("düğümlerinin" + "düğümlerin kümesi"; "akış hızı" +
+    "hızı"; bkz. :func:`_tr_yineleme_mi`)."""
+    sozcukler = [_tr_kucuk(w) for w in re.findall(r"[^\W\d_]+", hedef or "")]
+    if not sozcukler:
+        return False
+    om = _ONCEKI_SOZCUK_RE.search(metin, max(0, bas - KOMSU_SOZCUK_PENCERESI),
+                                  bas)
+    if om and _tr_yineleme_mi(_tr_kucuk(om.group(1)), sozcukler[0]):
+        return True
+    sm = _SONRAKI_SOZCUK_RE.match(metin, son)
+    return bool(sm and _tr_yineleme_mi(_tr_kucuk(sm.group(1)), sozcukler[-1]))
+
+
+def _gecis_ek_simgesi(korunmus: str, son: int, stash: Sequence[str],
+                      tek_harfliler: frozenset) -> bool:
+    """Korunmuş metinde terimin hemen ardından simge geliyor mu? (satır içi
+    matematiğin yer tutucusu ya da tek harf; bkz. :func:`_ek_simge_var`)"""
+    m = _KORUMA_YER_TUTUCU_RE.match(korunmus, son)
+    if m:
+        i = int(m.group(1))
+        return i < len(stash) and stash[i].lstrip().startswith(("$", "\\("))
+    return _ek_simge_var(korunmus, son, tek_harfliler)
+
+
 # ---------------------------------------------------------------------------
 # Terim çevirisi (2)
 # ---------------------------------------------------------------------------
@@ -1186,8 +2770,22 @@ KARSILIK_SOZCUK_KATSAYISI = 3
 KARSILIK_SOZCUK_PAYI = 2
 
 # Çıktıda kalmamalı: kaynak alfabesi (Kiril), yer tutucu, istem kalıntısı.
+# A5 (2026-10-17): ayrıca köşeli yer tutucu ("[[FORMÜLA_0]]"), model özel
+# belirteci ("<|extra_0|>", "<think>"), özel kullanım alanı karakteri (iç
+# stash belirteci), istem kalıpları (Hy-MT2 kartı ve sohbet bloğu) ve LaTeX
+# komutu — terim karşılığında hiçbiri meşru değildir.
 _KIRIL_RE = re.compile(r"[Ѐ-ӿ]")
-_KALINTI_RE = re.compile(r"<<|>>|@@|\[MT_FAIL\]|翻译|参考")
+_KALINTI_RE = re.compile(
+    r"<<|>>|@@|\[\[|\]\]|\[MT_FAIL\]|翻译|参考|<\|[^|\n]{0,40}\|>|</?think>"
+    r"|[\ue000-\uf8ff]|\\[A-Za-z]+"
+    r"|\btranslates to\b|Reference the following|Use these term translations"
+    r"|Translate the following|Translate from\b", re.IGNORECASE)
+
+#: Türkçede de içerik sözcüğü olan kısa kaynak dil işlev sözcükleri (sayı
+#: "on", "el", "un", "at", "al"): karşılıkta görülmeleri red sebebi DEĞİL
+#: ("on yıl", "el kitabı"). Kaynak dilin öteki işlev sözcükleri (the, of,
+#: der, die, la, il…) karşılıkta kalmışsa model terimi yarım çevirmiştir.
+TURKCE_ORTAK_SOZCUKLER = frozenset({"on", "el", "un", "at", "al"})
 
 
 def curated_yolu() -> Path:
@@ -1264,40 +2862,1175 @@ def _latin_mi(metin: str) -> bool:
     return not _KIRIL_RE.search(metin or "")
 
 
-def karsilik_ayikla(cikti, aday: TerimAdayi, baglamli: bool) -> Optional[str]:
-    """Model çıktısından terimin Türkçe karşılığını çıkar; geçersizse None.
+def _yanki_anahtari(metin: str) -> str:
+    """Yankı karşılaştırması: küçük harf, aksansız, yalnız harfler
+    ("Heat-Pump" = "heat pump", "Warmepumpe" = "Wärmepumpe")."""
+    s = (metin or "").replace("ı", "i").replace("İ", "i").casefold()
+    s = unicodedata.normalize("NFKD", s)
+    return "".join(c for c in s
+                   if c.isalpha() and not unicodedata.combining(c))
 
-    Geçersiz: boş / ``[MT_FAIL]`` / bağlamlı istekte ikinci paragraf yok /
-    çok satırlı / terim değil cümle (sözcük sınırı) / yer tutucu ya da
-    istem kalıntısı / Kiril harfi kalmış / yankı (kaynakla aynı; yalnız
-    cümle içinde büyük harfle geçen Latin alfabeli özel adda kabul).
+
+def _kaynak_islev_sozcukleri(kaynak_dil: Optional[str]) -> frozenset:
+    """Karşılıkta görülmemesi gereken kaynak dil işlev sözcükleri: kaynak
+    dilin sık sözcükleri, Türkçede de sık olanlar ve
+    :data:`TURKCE_ORTAK_SOZCUKLER` çıkarılarak (dil verilmezse boş)."""
+    if not kaynak_dil:
+        return frozenset()
+    dil = kaynak_dil.lower()
+    return (_durak_kelimeler(dil) - _durak_kelimeler("tr")
+            - TURKCE_ORTAK_SOZCUKLER)
+
+
+#: Karşılığın (ya da terimin) elenme nedenleri (C2, 2026-11-11; B-11).
+#: Elenen terim "sözlükte yok" sayılır; neden sözlük raporuna ve günlüğe
+#: yazılır.
+NEDEN_BOS = "bos"
+NEDEN_UZUN = "uzun"
+NEDEN_KALINTI = "kalinti"
+NEDEN_KAYNAK_ALFABESI = "kaynak_alfabesi"
+NEDEN_YANKI = "yanki"
+NEDEN_KAYNAK_DILI = "kaynak_dili"
+NEDEN_BASKA_DIL = "baska_dil"
+NEDEN_CUMLE = "cumle"
+NEDEN_TAMLAMA = "tamlama"
+NEDEN_ES_TERIM = "es_terim"
+NEDEN_CELISKI = "celiski"
+NEDEN_BAGLAM = "baglam"
+NEDEN_OZEL_AD = "ozel_ad"
+
+#: Nedenlerin Türkçe açıklaması (rapor ve günlük).
+NEDEN_ACIKLAMALARI: Dict[str, str] = {
+    NEDEN_BOS: "karşılık boş ya da cevap ayıklanamadı",
+    NEDEN_UZUN: "karşılık terim için aşırı uzun (cümle)",
+    NEDEN_KALINTI: "karşılıkta yer tutucu ya da istem kalıntısı",
+    NEDEN_KAYNAK_ALFABESI: "karşılıkta kaynak alfabesi kaldı",
+    NEDEN_YANKI: "karşılık kaynakla aynı (çevrilmemiş) ve özel ad değil",
+    NEDEN_KAYNAK_DILI: "karşılıkta kaynak dilin işlev sözcüğü kaldı",
+    NEDEN_BASKA_DIL: "karşılıkta başka dilde sözcük",
+    NEDEN_CUMLE: "karşılık terim değil (cümle, karşılaştırma ya da iki "
+                 "karşılık)",
+    NEDEN_TAMLAMA: "karşılık bozuk biçimde (tamlayan eki var, iyelik eki yok)",
+    NEDEN_ES_TERIM: "aynı terimin iki yazımına iki farklı karşılık",
+    NEDEN_CELISKI: "sözlükteki öteki girişlerle çelişen karşılık",
+    NEDEN_BAGLAM: "karşılık modelin aynı cevaptaki cümle çevirisinde geçmiyor",
+    NEDEN_OZEL_AD: "özel adın Latin harfli yazımı alınamadı",
+}
+
+
+def _karsilik_coz(cikti, aday: TerimAdayi, baglamli: bool,
+                  kaynak_dil: Optional[str] = None
+                  ) -> Tuple[Optional[str], str, str]:
+    """Model çıktısını çöz: ``(karşılık, neden, ham)``.
+
+    Geçerliyse ``(karşılık, "", ham)``; değilse ``(None, neden, ham)`` —
+    *neden* :data:`NEDEN_ACIKLAMALARI` anahtarıdır, *ham* çıktının terim
+    satırıdır (rapor için). Kurallar :func:`karsilik_ayikla` belgesinde.
     """
     if not isinstance(cikti, str):
-        return None
+        return None, NEDEN_BOS, ""
     c = cikti.strip()
     if not c or c.startswith("[MT_FAIL]"):
-        return None
+        return None, NEDEN_BOS, c
     if baglamli:
         paragraflar = [p.strip() for p in re.split(r"\n[ \t]*\n", c)
                        if p.strip()]
         if len(paragraflar) < 2:
-            return None
+            return None, NEDEN_BOS, c
         c = paragraflar[-1]
+    ham = c
     if "\n" in c:
-        return None
-    c = c.strip(" \t\"'“”„«»‹›`").rstrip(".;:,!?").strip()
+        return None, NEDEN_UZUN, ham
+    # Tırnak ve cümle sonu noktalaması, sırası ne olursa olsun, atılır
+    # (sohbet modeli: '"ısı akısı".' — C2, 2026-11-11).
+    while True:
+        yalin = c.strip(" \t\"'“”„«»‹›`").rstrip(".;:,!?").strip()
+        if yalin == c:
+            break
+        c = yalin
     if not c:
-        return None
+        return None, NEDEN_BOS, ham
+    ham = c
     sinir = aday.sozcuk_sayisi * KARSILIK_SOZCUK_KATSAYISI + KARSILIK_SOZCUK_PAYI
     if len(c.split()) > sinir:
+        return None, NEDEN_UZUN, ham
+    if _KALINTI_RE.search(c):
+        return None, NEDEN_KALINTI, ham
+    if _KIRIL_RE.search(c):
+        return None, NEDEN_KAYNAK_ALFABESI, ham
+    if _yanki_anahtari(c) == _yanki_anahtari(aday.terim):
+        # Almancada her ad büyük harflidir: büyük harf özel ad kanıtı
+        # değildir, yankı çevrilmemiş addır ("Kupfer" -> "Kupfer"). Özel adın
+        # girişi zaten bilgi taşımaz (model adı değiştirmez).
+        if (not (aday.buyuk_harfli and _latin_mi(aday.terim))
+                or (kaynak_dil or "").lower() == "de"):
+            return None, NEDEN_YANKI, ham
+        return aday.terim, "", ham
+    islev = _kaynak_islev_sozcukleri(kaynak_dil)
+    if islev and any(t.lower() in islev for t in _belirtecler(c)):
+        return None, NEDEN_KAYNAK_DILI, ham
+    return c, "", ham
+
+
+def karsilik_ayikla(cikti, aday: TerimAdayi, baglamli: bool, *,
+                    kaynak_dil: Optional[str] = None) -> Optional[str]:
+    """Model çıktısından terimin Türkçe karşılığını çıkar; geçersizse None.
+
+    Geçersiz: boş / ``[MT_FAIL]`` / bağlamlı istekte ikinci paragraf yok /
+    çok satırlı / terim değil cümle (sözcük sınırı,
+    :data:`KARSILIK_SOZCUK_KATSAYISI`) / yer tutucu, model özel belirteci,
+    istem kalıbı ya da LaTeX komutu (:data:`_KALINTI_RE`) / Kiril harfi
+    kalmış / yankı (kaynakla aynı; harf büyüklüğü, tire ve aksan farkı yok
+    sayılır; yalnız cümle içinde büyük harfle geçen Latin alfabeli özel adda
+    kabul — özel adın karşılığı kendisidir; Almancada kabul edilmez) /
+    *kaynak_dil* verildiyse kaynak dilin işlev sözcüğü kalmış ("the ısı
+    pompası", "die Wärme…": model terimi yarım çevirmiş; A5, 2026-10-17).
+
+    Nedeniyle birlikte: :func:`_karsilik_coz`. Sözlük yazımı ve öteki
+    denetimler: :func:`karsiligi_duzelt`, :func:`karsiligi_denetle`.
+    """
+    return _karsilik_coz(cikti, aday, baglamli, kaynak_dil)[0]
+
+
+# ---------------------------------------------------------------------------
+# Karşılığın sözlük yazımı ve sözlük biçimi (C2, 2026-11-11; B-12, B-18)
+# ---------------------------------------------------------------------------
+# Model terimi satır başında görür: karşılığı büyük harfle başlatır
+# ("Sıcaklık"), bağlamdaki hâl ekini taşır ("formülde") ya da çoğul yazar
+# ("özgül impulslar"). Sözlük-önce bu biçimi her cümleye taşır. Sözlüğe
+# yazılan karşılık Türkçenin SÖZLÜK YAZIMINDA ve SÖZLÜK BİÇİMİNDE olur:
+# cins ad küçük harfle, özel ad büyük harfle; yalın, tekil.
+# Kurallar yazım ve ses bilgisi kurallarıdır (model ya da motor bilgisi yok).
+
+#: :func:`karsiligi_duzelt` düzeltme adları (sözlük raporuna yazılır).
+DUZELTME_KUCUK_HARF = "küçük harf"
+DUZELTME_BULUNMA_EKI = "bulunma eki"
+DUZELTME_COGUL_EKI = "çoğul eki"
+DUZELTME_OZEL_AD_EKI = "özel ad eki"
+
+#: Özel ada kesme işaretiyle eklenen Türkçe ek ("Laval'in", "Mach’ın").
+_OZEL_AD_EKI_RE = re.compile(r"['’][^\W\d_]+$")
+
+_TR_UNLULER = "aeıioöuüâîû"
+_TR_KALIN_UNLULER = "aıouâû"
+#: Sert ünsüzler: ardından bulunma eki "-ta/-te" gelir (ünsüz benzeşmesi).
+_TR_SERT_UNSUZLER = "fstkçşhp"
+
+#: Yalın biçimi bulunma ekli gibi görünen sözcükler (iki heceli kök + ünlü
+#: uyumuna ve ünsüz benzeşmesine uyan "-da/-de/-ta/-te"): ek ATILMAZ.
+_TR_BULUNMA_GORUNUMLULER = frozenset({
+    "ajanda", "veranda", "propaganda", "pagoda", "anakonda", "kaide",
+    "kaside",
+})
+
+#: Yalın biçimi çoğul ekli gibi görünen sözcükler ("-lar/-ler" kökün
+#: parçası): ek ATILMAZ.
+_TR_COGUL_GORUNUMLULER = frozenset({
+    "dolar", "polar", "bipolar", "unipolar", "molar", "solar", "kiler",
+    "modüler", "moleküler", "seküler", "popüler", "regüler", "tübüler",
+    "sirküler", "partiküler", "spektaküler", "kapiler", "binoküler",
+    "vasküler", "anüler", "granüler", "selüler", "retiküler", "oküler",
+    "nodüler", "globüler", "angüler", "glandüler", "müsküler", "valvüler",
+})
+
+#: Sonu "-ın/-in/-un/-ün" olan adlar: "türbinde" = "türbin" + "-de"dir,
+#: iyelikli "türbi" + "-nde" değil. Bileşik karşılığın son sözcüğünde
+#: "-Vnda/-Vnde" iyelik + bulunma sayılır ("hesaplama modunda" -> "hesaplama
+#: modu"); kökü bu listedeyse yalnız "-da/-de" atılır.
+_TR_N_SONLU_ADLAR = frozenset({
+    "türbin", "bobin", "kabin", "benzin", "zemin", "protein", "vitamin",
+    "platin", "disiplin", "ürün", "dizin", "sorun", "yayın", "basın",
+    "yığın", "yangın", "salgın", "baskın", "taşkın", "oyun", "boyun",
+    "burun", "kanun", "tütün", "düğün", "altın", "kadın", "karın", "gelin",
+    "akın", "ekin",
+})
+
+#: Bulunma eki atılacak kökte en az ünlü (hece) sayısı: tek heceli kökte
+#: yalın sözcükler ek sanılır ("nok-ta", "lis-te", "pos-ta").
+_TR_BULUNMA_KOK_EN_AZ_UNLU = 2
+#: Çoğul eki atılacak kökün en az harfi.
+_TR_COGUL_KOK_EN_AZ_HARF = 2
+
+#: Karşılıkta özel ad saymak için kaynak sözcükle en az ortak harf.
+OZEL_AD_ORTAK_EN_AZ_HARF = 3
+
+#: Almanca kişi adından türeyen sıfatın eki ("Newtonsche", "Fourier'sche"):
+#: kaynak sözcük, karşılıktaki adın bu ekle uzamış biçimi olabilir.
+_DE_KISI_SIFATI_EKI = "sch"
+
+
+def _tr_son_unlu(metin: str) -> str:
+    for c in reversed(metin):
+        if c in _TR_UNLULER:
+            return c
+    return ""
+
+
+def _tr_unlu_sayisi(metin: str) -> int:
+    return sum(1 for c in metin if c in _TR_UNLULER)
+
+
+def _tr_uyumlu(kok: str, ek_unlusu: str) -> bool:
+    """Büyük ünlü uyumu: kalın kökten sonra "a", ince kökten sonra "e"."""
+    son = _tr_son_unlu(kok)
+    return bool(son) and ((son in _TR_KALIN_UNLULER) == (ek_unlusu == "a"))
+
+
+def _tr_bulunma_ekini_at(sozcuk: str, bilesik: bool) -> Optional[str]:
+    """Son sözcükteki bulunma ekini ("-da/-de/-ta/-te", "-daki/-deki") at;
+    ek yoksa ya da güvenle atılamıyorsa None.
+
+    Koşullar: ünlü uyumu ve ünsüz benzeşmesi tutmalı, kök en az iki ünlü
+    taşımalı (tek heceli kökte "nokta", "liste", "posta" gibi yalın sözcükler
+    ek sanılır), sözcük :data:`_TR_BULUNMA_GORUNUMLULER`'de olmamalı.
+    *bilesik*: karşılık birden çok sözcüklü mü (iyelik + bulunma okuması).
+    """
+    w = _tr_kucuk(sozcuk)
+    govde = sozcuk
+    if w.endswith("ki") and w[-4:-2] in ("da", "de", "ta", "te"):
+        govde, w = sozcuk[:-2], w[:-2]             # "çıkışındaki" -> "çıkışında"
+    if w in _TR_BULUNMA_GORUNUMLULER or w[-2:] not in ("da", "de", "ta", "te"):
         return None
-    if _KALINTI_RE.search(c) or _KIRIL_RE.search(c):
+    kok, kok_k = govde[:-2], w[:-2]
+    if not _tr_uyumlu(kok_k, w[-1]):
         return None
-    if c.lower() == aday.terim.lower():
-        if not (aday.buyuk_harfli and _latin_mi(aday.terim)):
+    if _tr_unlu_sayisi(kok_k) < _TR_BULUNMA_KOK_EN_AZ_UNLU:
+        return None
+    if (bilesik and w[-2] == "d" and kok_k[-1] == "n"
+            and kok_k[-2] in "ıiuü" and kok_k not in _TR_N_SONLU_ADLAR):
+        return kok[:-1]                # iyelik + "-nda": "modunda" -> "modu"
+    if (w[-2] == "t") != (kok_k[-1:] in _TR_SERT_UNSUZLER):
+        return None                    # ünsüz benzeşmesi tutmuyor: ek değil
+    return kok
+
+
+def _tr_cogul_ekini_at(sozcuk: str) -> Optional[str]:
+    """Son sözcükteki çoğul ekini ("-lar/-ler") at; ek yoksa None."""
+    w = _tr_kucuk(sozcuk)
+    if w in _TR_COGUL_GORUNUMLULER or w[-3:] not in ("lar", "ler"):
+        return None
+    kok_k = w[:-3]
+    if (len(kok_k) < _TR_COGUL_KOK_EN_AZ_HARF
+            or not _tr_uyumlu(kok_k, w[-2])):
+        return None
+    return sozcuk[:-3]
+
+
+def _yazim_katla(metin: str) -> str:
+    """Özel ad karşılaştırması: küçük harf, aksansız ("Nußelt" ~ "Nusselt")."""
+    s = (metin or "").replace("ı", "i").replace("İ", "i").replace("ß", "ss")
+    s = unicodedata.normalize("NFKD", s.casefold())
+    return "".join(c for c in s if c.isalpha() and not unicodedata.combining(c))
+
+
+def _kaynak_parcalari(terim: str) -> List[str]:
+    """Kaynak terimin sözcük parçaları (kısa çizgi ve kesme işareti ayırır:
+    "Biot-Zahl" -> "Biot", "Zahl")."""
+    return [p for p in re.split(r"[\s\-‐'’]+", terim or "") if p]
+
+
+def _tasinan_sozcuk(cekirdek: str, parcalar: Sequence[str], dil: str) -> bool:
+    """Karşılıktaki sözcük kaynaktan AYNEN taşınmış mı (çevrilmemiş ad)?
+
+    Kaynak parçasıyla aynı ya da onun Türkçe ek almış biçimi; Almancada
+    ayrıca kişi adından türeyen sıfat ("Newtonsche" ~ "Newton").
+    """
+    c = _yazim_katla(cekirdek)
+    if len(c) < OZEL_AD_ORTAK_EN_AZ_HARF:
+        return False
+    for p in parcalar:
+        k = _yazim_katla(p)
+        if len(k) < OZEL_AD_ORTAK_EN_AZ_HARF:
+            continue
+        if c == k or c.startswith(k):
+            return True
+        if (dil == "de" and k.startswith(c)
+                and k[len(c):].startswith(_DE_KISI_SIFATI_EKI)):
+            return True
+    return False
+
+
+_KARSILIK_SOZCUGU_RE = re.compile(r"^([^\W\d_]+)(.*)$", re.S)
+
+
+def _tr_sozcuk_bas_kucuk(sozcuk: str) -> str:
+    """Sözcüğün baş harfini Türkçe kuralla küçült (I -> ı, İ -> i).
+
+    "I" ile başlayan sözcükte baş harften sonraki ilk ünlü inceyse (e, i,
+    ö, ü) baş harf "i" olur: Türkçede "ı" ile başlayan sözcüğün sonraki
+    ünlüsü kalındır ("ısı", "ışık", "ırmak"). "Iletim", "Itki" modelin "İ"
+    yerine "I" yazdığı biçimdir; "ıletim" diye sözlüğe girmemelidir.
+    """
+    if sozcuk[:1] == "I":
+        for c in sozcuk[1:]:
+            k = _tr_kucuk(c)
+            if k in _TR_UNLULER:
+                if k not in _TR_KALIN_UNLULER:
+                    return "i" + sozcuk[1:]
+                break
+    return _tr_bas_kucuk(sozcuk)
+
+
+def turkce_sozluk_yazimi(hedef: str, aday: "TerimAdayi", kaynak_dil: str) -> str:
+    """Karşılığı Türkçenin sözlük yazımına getir (B-12).
+
+    Cins adın baş harfi küçülür (satır başı büyük harfi, başlık yazımı);
+    büyük harfi KALAN sözcükler: kısaltma ("GPS"), kaynaktan aynen taşınan
+    özel ad ("Biot sayısı") ve — Almanca dışında — kaynak terimdeki özel ad
+    sözcüğü sayısı kadar büyük harfli sözcük (çevrilmiş ya da başka
+    alfabeden yazılmış özel ad: "Moon" -> "Ay", "сопло Лаваля" -> "Laval
+    lülesi"). Almancada her ad büyük harfli olduğu için kaynağın büyük harfi
+    kanıt sayılmaz; yalnız taşınan sözcük özel addır.
+    """
+    dil = (kaynak_dil or "").lower()
+    parcalar = _kaynak_parcalari(aday.terim)
+    if dil == "de":
+        ozel_parcalar = [p for p in parcalar if p[:1].isupper()]
+        kalan = 0
+    else:
+        ozel_parcalar = [p for o in aday.ozel_sozcukler
+                         for p in _kaynak_parcalari(o)]
+        if not ozel_parcalar and aday.buyuk_harfli:
+            # Aday özel sözcük listesi taşımıyor ama cümle içinde büyük
+            # harfle geçiyor (elle kurulmuş aday, eski kayıt).
+            ozel_parcalar = [p for p in parcalar if p[:1].isupper()]
+        kalan = len(ozel_parcalar) + (1 if aday.ozel_ad
+                                      and not ozel_parcalar else 0)
+    out: List[str] = []
+    for w in hedef.split(" "):
+        m = _KARSILIK_SOZCUGU_RE.match(w)
+        if not m or not m.group(1)[0].isupper():
+            out.append(w)
+            continue
+        cekirdek = m.group(1)
+        if any(c.isupper() for c in cekirdek[1:]):
+            out.append(w)                 # kısaltma ("GPS") ya da karma yazım
+            continue
+        if _tasinan_sozcuk(cekirdek, ozel_parcalar, dil):
+            kalan -= 1
+            out.append(w)
+            continue
+        if kalan > 0:
+            kalan -= 1
+            out.append(w)
+            continue
+        out.append(_tr_sozcuk_bas_kucuk(w))
+    return " ".join(out)
+
+
+def turkce_sozluk_bicimi(hedef: str, tekil_kaynak: bool
+                         ) -> Tuple[str, List[str]]:
+    """Karşılığın son sözcüğünü sözlük biçimine indir (B-18): bulunma eki
+    ("formülde" -> "formül", "hesaplama modunda" -> "hesaplama modu") ve —
+    kaynak terim tekilse — çoğul eki ("özgül impulslar" -> "özgül impuls").
+    Dönüş: ``(karşılık, uygulanan düzeltmeler)``."""
+    sozcukler = hedef.split(" ")
+    son = sozcukler[-1]
+    duzeltmeler: List[str] = []
+    if not son or not son[-1].isalpha() or son[0].isupper():
+        # Büyük harfli son sözcük özel ad ya da kısaltmadır ("Kepler"): ek
+        # aranmaz.
+        return hedef, duzeltmeler
+    yeni = _tr_bulunma_ekini_at(son, bilesik=len(sozcukler) > 1)
+    if yeni:
+        son = yeni
+        duzeltmeler.append(DUZELTME_BULUNMA_EKI)
+    if tekil_kaynak:
+        yeni = _tr_cogul_ekini_at(son)
+        if yeni:
+            son = yeni
+            duzeltmeler.append(DUZELTME_COGUL_EKI)
+    return " ".join(sozcukler[:-1] + [son]), duzeltmeler
+
+
+def karsiligi_duzelt(hedef: str, aday: "TerimAdayi", kaynak_dil: str
+                     ) -> Tuple[str, List[str]]:
+    """Model karşılığını sözlük yazımına ve biçimine getir:
+    :func:`turkce_sozluk_yazimi` + :func:`turkce_sozluk_bicimi`.
+    Dönüş: ``(karşılık, uygulanan düzeltmeler)`` — sözlük raporuna yazılır."""
+    duzeltmeler: List[str] = []
+    if aday.ozel_ad:
+        # Özel adın sözlük biçimi adın kendisidir: kesme işaretli Türkçe ek
+        # atılır ("Laval'in" -> "Laval"); harf büyüklüğüne dokunulmaz
+        # (denetim büyük harf arar).
+        yalin = " ".join(_OZEL_AD_EKI_RE.sub("", w) for w in hedef.split(" "))
+        return yalin, ([DUZELTME_OZEL_AD_EKI] if yalin != hedef else [])
+    yazim = turkce_sozluk_yazimi(hedef, aday, kaynak_dil)
+    if yazim != hedef:
+        duzeltmeler.append(DUZELTME_KUCUK_HARF)
+    bicim, ekler = turkce_sozluk_bicimi(yazim, aday.tekil)
+    return bicim, duzeltmeler + ekler
+
+
+# ---------------------------------------------------------------------------
+# Karşılık denetimi, sözlük içi tutarlılık ve sözlük raporu (C2, 2026-11-11;
+# bulgu B-11)
+# ---------------------------------------------------------------------------
+# Sözlük-önce, sözlükteki her karşılığı kitabın her cümlesine taşır: bozuk ya
+# da olanaksız karşılık hiç girişten kötüdür. Burada yalnız MEKANİK olarak
+# görülebilen bozukluk elenir (biçim, dil, sözlüğün kendi içindeki çelişki);
+# karşılığın anlamca doğruluğu modelin işidir. Elenen terim "sözlükte yok"
+# sayılır ve nedeniyle sözlük raporuna (:data:`SOZLUK_RAPOR_ADI`) ve günlüğe
+# yazılır.
+
+#: Türk alfabesinin küçük harfleri (düzeltme işaretliler dahil). Karşılıktaki
+#: cins ad sözcüğünde bunların dışında harf (q, w, x, ä, é, ß …) varsa sözcük
+#: çevrilmemiştir ya da başka dildedir.
+_TR_HARFLER = frozenset("abcçdefgğhıijklmnoöprsştuüvyzâîû")
+
+#: Türk alfabesi dışında harf taşıdığı hâlde Türkçe metinde aynen yazılan
+#: uluslararası birim ve element adları.
+_ULUSLARARASI_BIRIMLER = frozenset({
+    "watt", "kilowatt", "megawatt", "gigawatt", "miliwatt", "newton",
+    "kilonewton", "weber", "maxwell", "lux", "wolfram",
+})
+
+#: Başka bir kaynak dilin işlev sözcüğü olup Türkçede de sözcük olanlar
+#: ("hat integrali", "ses hızı", "pas önleyici", "il sınırı"): başka dil
+#: denetiminde red sebebi DEĞİL. (Kaynak dilin kendi işlev sözcükleri için
+#: daha dar liste: :data:`TURKCE_ORTAK_SOZCUKLER`.)
+_TR_ESSESLI_SOZCUKLER = frozenset({
+    "as", "bis", "can", "dal", "dans", "dem", "der", "do", "er", "es", "et",
+    "ha", "has", "hat", "hay", "he", "il", "im", "in", "is", "it", "la",
+    "ma", "mit", "not", "nur", "pas", "ser", "ses", "si", "sin", "sur", "sus",
+})
+
+#: Karşılıkta denetlenen sözcüğün en az harfi: tek harf simgedir ("x
+#: ekseni", "λ sayısı"), dil denetimine girmez.
+DENETIM_SOZCUK_EN_AZ_HARF = 2
+
+#: Karşılığı yüklem yapan son sözcükler (yardımcı eylemin geniş zamanı ve
+#: ek eylem): karşılık terim değil cümledir ("uydu hareket eder").
+_TR_YUKLEM_SONLARI = frozenset({
+    "eder", "olur", "edilir", "olunur", "ederler", "olurlar", "vardır",
+    "yoktur", "değildir",
+})
+
+#: Karşılaştırma sözcüğü: karşılık terim değil yargıdır ("daha yüksek").
+_TR_KARSILASTIRMA = "daha"
+
+#: Karşılıkta iki seçenek ya da cümle noktalaması.
+_IKI_KARSILIK_RE = re.compile(r"[,;:/]|\s(?:veya|ya da|yahut)\s")
+
+#: Kesin tamlayan (ilgi) eki: çoğul ("noktaların"), iyelikten sonra
+#: ("aracının") ve kesme işaretli özel ad ("Dünya'nın"). Sonu "-ın/-in" olan
+#: yalın sözcükler ("yakın", "etkin", "türbin") bu kalıba girmez.
+_TR_TAMLAYAN_RE = re.compile(r"(?:l[ae]r[ıi]n|[ıiuü]n[ıiuü]n|['’]n?[ıiuü]n)$")
+
+#: Sözlük içi tutarlılık: aynı kaynak sözcüğü paylaşan girişlerde çoğunluk
+#: aranması için en az giriş (daha küçük grupta bir aykırı giriş kanıt
+#: değildir: "heat exchanger" -> "eşanjör").
+BILESEN_GRUP_EN_AZ = 4
+#: Karşılaştırmaya giren Türkçe sözcüğün en az harfi.
+BILESEN_SOZCUK_EN_AZ_HARF = 3
+
+
+@functools.lru_cache(maxsize=1)
+def _baska_dil_sozcukleri() -> FrozenSet[str]:
+    """Kaynak dillerin (Latin alfabeli) işlev sözcükleri; Türkçede de sözcük
+    olanlar (:data:`_TR_ESSESLI_SOZCUKLER`, :data:`TURKCE_ORTAK_SOZCUKLER`)
+    ve Türkçe işlev sözcükleri çıkarılarak."""
+    tum: Set[str] = set()
+    for dil in KAYNAK_DILLER:
+        tum |= {w for w in _durak_kelimeler(dil)
+                if len(w) >= DENETIM_SOZCUK_EN_AZ_HARF
+                and not _KIRIL_RE.search(w)}
+    return frozenset(tum - _durak_kelimeler("tr") - _TR_ESSESLI_SOZCUKLER
+                     - TURKCE_ORTAK_SOZCUKLER)
+
+
+def karsiligi_denetle(hedef: str, aday: "TerimAdayi",
+                      kaynak_dil: Optional[str] = None) -> Optional[str]:
+    """Sözlük yazımına getirilmiş karşılığı denetle; geçerliyse None, değilse
+    elenme nedeni (:data:`NEDEN_ACIKLAMALARI` anahtarı).
+
+    * :data:`NEDEN_CUMLE` — terim değil: iki karşılık ya da cümle
+      noktalaması ("hız, sürat"; "a / b"; "a veya b"), karşılaştırma
+      ("daha yüksek"), yüklem ("hareket eder").
+    * :data:`NEDEN_TAMLAMA` — bozuk biçim: tamlayan eki taşıyan sözcükten
+      sonra son sözcük iyelik eki almamış ("noktaların yeriy").
+    * :data:`NEDEN_BASKA_DIL` — cins ad sözcüğünde Türk alfabesi dışında harf
+      ("waarbij", "wärme") ya da bir kaynak dilin işlev sözcüğü ("of", "du").
+      Büyük harfli sözcük (özel ad, kısaltma), tek harfli simge ve
+      uluslararası birim adı denetlenmez.
+    """
+    sozcukler = hedef.split()
+    kucuk = [_tr_kucuk(w) for w in sozcukler]
+    if not kucuk:
+        return NEDEN_BOS
+    if (_IKI_KARSILIK_RE.search(hedef) or _TR_KARSILASTIRMA in kucuk
+            or kucuk[-1] in _TR_YUKLEM_SONLARI):
+        return NEDEN_CUMLE
+    if aday.ozel_ad:
+        # Özel adın karşılığı Latin harfli, her sözcüğü büyük harfle başlayan
+        # addır; küçük harfli cevap ad değil açıklamadır.
+        if not all(w[:1].isupper() for w in sozcukler):
+            return NEDEN_OZEL_AD
+        return None
+    if (len(kucuk) > 1 and kucuk[-1][-1:] not in "ıiuü"
+            and any(_TR_TAMLAYAN_RE.search(w) for w in kucuk[:-1])):
+        return NEDEN_TAMLAMA
+    yabanci = _baska_dil_sozcukleri()
+    for w in sozcukler:
+        for parca in re.split(r"[-‐'’]", w):
+            harfler = "".join(c for c in parca if c.isalpha())
+            if (len(harfler) < DENETIM_SOZCUK_EN_AZ_HARF
+                    or harfler[0].isupper()):
+                continue
+            k = _tr_kucuk(harfler)
+            if k in _ULUSLARARASI_BIRIMLER:
+                continue
+            if k in yabanci or any(c not in _TR_HARFLER for c in k):
+                return NEDEN_BASKA_DIL
+    return None
+
+
+#: Bağlam denetimi (isteğe bağlı): karşılık, modelin AYNI cevapta verdiği
+#: cümle çevirisinde (son sözcüğü ek alabilir) geçmiyorsa elenir; ardından
+#: yalnız terim sorulur ve o cevap da cümleyle uyuşmalıdır. Modelin terimi
+#: bağlamda başka, tek başına başka çevirdiği durumu yakalar ("locus of
+#: points": cümlede "geometrik yer", tek başına bozuk biçim). VARSAYILAN
+#: KAPALI: ek model çağrısı gerektirmez ama kaç doğru girişi de eleyeceği
+#: gerçek modelle ölçülmeden açılmaz (ölçüm komutu C2 raporunda).
+BAGLAM_DENETIMI_VARSAYILAN = False
+#: Bağlam denetimini koşu başına açan / kapatan ortam değişkeni ("1" / "0").
+BAGLAM_DENETIMI_ORTAM_DEGISKENI = "KITAPCEVIR_SOZLUK_BAGLAM_DENETIMI"
+
+
+def baglam_denetimi_acik() -> bool:
+    """Bağlam denetimi açık mı? (ortam değişkeni > sabit)"""
+    deger = os.environ.get(BAGLAM_DENETIMI_ORTAM_DEGISKENI, "").strip().lower()
+    if deger in ("1", "true", "evet", "açık", "acik", "on"):
+        return True
+    if deger in ("0", "false", "hayır", "hayir", "kapalı", "kapali", "off"):
+        return False
+    return BAGLAM_DENETIMI_VARSAYILAN
+
+
+def _baglam_cevirisi(cikti) -> str:
+    """Bağlamlı cevabın cümle çevirisi (son paragraf dışındaki paragraflar);
+    cevap tek paragrafsa ""."""
+    if not isinstance(cikti, str):
+        return ""
+    paragraflar = [p.strip() for p in re.split(r"\n[ \t]*\n", cikti.strip())
+                   if p.strip()]
+    return " ".join(paragraflar[:-1]) if len(paragraflar) >= 2 else ""
+
+
+def _alt_dizi_mi(kisa: Sequence[str], uzun: Sequence[str]) -> bool:
+    n = len(kisa)
+    return any(tuple(uzun[i:i + n]) == tuple(kisa)
+               for i in range(len(uzun) - n + 1))
+
+
+def _tr_ayni_sozcuk(a: str, b: str) -> bool:
+    """İki Türkçe sözcük aynı sözcüğün biçimi mi? (biri ötekinin ek almış
+    hâli; ünsüz yumuşaması dahil: "sıcaklık" / "sıcaklığı")"""
+    kisa, uzun = sorted((a, b), key=len)
+    if len(kisa) < BILESEN_SOZCUK_EN_AZ_HARF:
+        return kisa == uzun
+    kokler = [kisa]
+    if kisa[-1] in _YUMUSAMA:
+        kokler.append(kisa[:-1] + _YUMUSAMA[kisa[-1]])
+    return uzun.startswith(tuple(kokler))
+
+
+#: Türetme etiketleri (rapordaki ``duzeltmeler`` alanı): tek sözcüklü terimin
+#: karşılığı onu içeren bileşikten alındı / bileşiğin karşılığı alt terimin
+#: karşılığıyla yeniden kuruldu.
+DUZELTME_BILESIKTEN = "bileşik terimden türetildi"
+DUZELTME_ALT_TERIMDEN = "alt terimden türetildi"
+
+#: Anahtar terim: kitabın en sık kaç tek sözcüklü adayı (başlıkta geçenlere
+#: ek olarak) anahtar sayılır. Kısa anahtar terim adaylığıyla aynı sıra
+#: (:data:`KISA_ANAHTAR_UST_SIRA`): iki yerde "kitabın en sık adları" aynı
+#: kümedir.
+ANAHTAR_TERIM_UST_SIRA = KISA_ANAHTAR_UST_SIRA
+
+#: Anahtar terim, onu içeren bileşikle çelişiyor ve karşılığı bileşikten
+#: çıkarılamıyorsa KENDİ karşılığıyla sözlükte kalsın mı? VARSAYILAN KAPALI:
+#: sözlüğün kendi içinde çelişen bir cevabı kitabın her yerine taşımak
+#: (terim uydurma ya da başka anlamdaysa) tutarsız çeviriden kötüdür; terim
+#: elenir ve "sözlüğe giremeyen anahtar terim" olarak raporlanır. Açılırsa
+#: terim kalır, uymayan bileşik türetilir ya da elenir.
+ANAHTAR_TERIM_CELISKIDE_KALIR = False
+
+#: Tamlayan (ilgi) eki olabilecek sözcük sonları: ünsüzden sonra "-ın",
+#: ünlüden sonra "-nın". Yalın sözcükler de böyle bitebilir ("türbin",
+#: "yığın"): tek başına kanıt değildir, yalnız kuşku işaretidir.
+_TR_OLASI_TAMLAYAN_SONLARI = ("ın", "in", "un", "ün")
+
+
+def anahtar_terimler(adaylar: Iterable["TerimAdayi"], latex_govde: str,
+                     kaynak_dil: str) -> FrozenSet[str]:
+    """Kitabın anahtar terimleri (küçük harfle): başlıkta geçen ya da kitabın
+    en sık :data:`ANAHTAR_TERIM_UST_SIRA` tek sözcüklü adayı arasında olan
+    tek sözcüklü adaylar. Özel ad adayları (Latin yazımı sorulanlar) girmez.
+
+    Anahtar terim sözlükte kalır (:func:`sozluk_ici_tutarlilik`): kitap
+    boyunca tek karşılıkla çevrilmesi, tek başına verilen cevabın bileşikteki
+    okumadan zayıf olmasından önemlidir.
+    """
+    dil = (kaynak_dil or "en").lower()
+    tekler = [a for a in adaylar if a.sozcuk_sayisi == 1 and not a.ozel_ad]
+    if not tekler:
+        return frozenset()
+    baslik_kokleri: Set[str] = set()
+    for bm in _BASLIK_RE.finditer(latex_govde or ""):
+        icerik = bm.group(0)[bm.group(0).rindex("{") + 1:-1]
+        for parca in _OBEK_SINIRI_RE.split(govdeyi_temizle(icerik)):
+            for tok in _belirtecler(parca):
+                baslik_kokleri |= _kok_adaylari(tok, dil)
+                if dil != "de":
+                    baslik_kokleri |= _kok_adaylari(tok.lower(), dil)
+    sik = sorted(tekler, key=lambda a: -a.siklik)[:ANAHTAR_TERIM_UST_SIRA]
+    secilen = {a.terim.lower() for a in sik}
+    for a in tekler:
+        if _kok_adaylari(a.terim, dil) & baslik_kokleri:
+            secilen.add(a.terim.lower())
+    return frozenset(secilen)
+
+
+def _tr_iyeliksiz(sozcuk: str) -> List[str]:
+    """Sözcüğün üçüncü kişi iyelik eki atılmış olası biçimleri ("motoru" ->
+    "motor", "pompası" -> "pompa"); ek yoksa boş liste. Biçimbilim yok:
+    yalnız son harflere bakılır, çağıran sonucu başka kanıtla sınar."""
+    out: List[str] = []
+    if len(sozcuk) > BILESEN_SOZCUK_EN_AZ_HARF and sozcuk[-1] in "ıiuü":
+        if (sozcuk[-2] == "s" and len(sozcuk) > BILESEN_SOZCUK_EN_AZ_HARF + 1
+                and sozcuk[-3] in _TR_UNLULER):
+            out.append(sozcuk[:-2])
+        if sozcuk[-2] not in _TR_UNLULER:
+            out.append(sozcuk[:-1])
+    return out
+
+
+def _tr_olasi_tamlayan_kokleri(sozcuk: str) -> List[str]:
+    """Sözcük tamlayan (ilgi) eki taşıyor OLABİLİRSE ekin atılmış biçimleri
+    ("tankın" -> "tank", "pompanın" -> "pompa"); son harfler uymuyorsa boş
+    liste. Yalın sözcük de böyle bitebilir: çağıran kökü kanıtla sınar."""
+    if (len(sozcuk) <= BILESEN_SOZCUK_EN_AZ_HARF + 1
+            or sozcuk[-2:] not in _TR_OLASI_TAMLAYAN_SONLARI):
+        return []
+    out = [sozcuk[:-2]]
+    if sozcuk[-3] == "n" and sozcuk[-4] in _TR_UNLULER:
+        out.append(sozcuk[:-3])
+    return [k for k in out if len(k) >= BILESEN_SOZCUK_EN_AZ_HARF]
+
+
+def _alt_karsilik_gecer_mi(tr_tokens: Sequence[str],
+                           hedef_tokens: Sequence[str]) -> bool:
+    """Bileşiğin karşılığı alt terimin karşılığını taşıyor mu?
+
+    :func:`_hedef_gecer_mi` hoşgörüsüne ek: çok sözcüklü karşılığın son
+    sözcüğündeki iyelik eki, bileşikte yerini başka eke bırakabilir ("roket
+    motoru" -> "roket motorlarının nozulu").
+    """
+    if _hedef_gecer_mi(tr_tokens, hedef_tokens):
+        return True
+    if len(hedef_tokens) < 2:
+        return False
+    if any(_hedef_gecer_mi(tr_tokens, list(hedef_tokens[:-1]) + [kok])
+           for kok in _tr_iyeliksiz(hedef_tokens[-1])):
+        return True
+    # Bileşiğin öteki sözcüğü araya girebilir ("indirgenmiş hız" ->
+    # "indirgenmiş çıkış hızı"): karşılığın sözcükleri sırayla geçiyorsa
+    # (son sözcük ek alabilir) çelişki yoktur.
+    son_bicimleri = [hedef_tokens[-1]] + _tr_iyeliksiz(hedef_tokens[-1])
+    i = 0
+    for w in hedef_tokens[:-1]:
+        while i < len(tr_tokens) and tr_tokens[i] != w:
+            i += 1
+        if i == len(tr_tokens):
+            return False
+        i += 1
+    return any(_hedef_gecer_mi([t], [kok])
+               for t in tr_tokens[i:] for kok in son_bicimleri)
+
+
+def sozluk_ici_tutarlilik(girdiler: Iterable[SozlukGirdisi], kaynak_dil: str,
+                          *, anahtar_terimler: Optional[Iterable[str]] = None,
+                          turetilenler: Optional[list] = None,
+                          ) -> Tuple[List[SozlukGirdisi],
+                                     List[Tuple[SozlukGirdisi, str, str]]]:
+    """Sözlüğün kendi içindeki çelişkileri çöz: ``(kalan, elenenler)``;
+    elenen: ``(girdi, neden, açıklama)``. Sıra korunur, deterministiktir.
+
+    1. Eş terim (:data:`NEDEN_ES_TERIM`): aynı terimin iki yazımı
+       ("semi-major axis" / "semimajor axis") farklı karşılık taşıyorsa ikisi
+       de elenir (hangisinin doğru olduğu bilinemez).
+    2. Alt terim (:data:`NEDEN_CELISKI`): bir terim başka girişlerin içinde
+       geçiyor ("relative" / "relative motion") ve bileşiğin karşılığı
+       terimin karşılığını (ek almış biçimiyle de) taşımıyor.
+
+       * Bileşiklerin çoğu terimin karşılığını taşıyorsa ya da terim elle
+         doğrulanmışsa terim kalır; uymayan bileşik terimden TÜRETİLİR
+         (yalnız ek gerektirmeyen dizilişte: bileşiğin öteki sözcüğünün
+         karşılığı sözlükte biliniyor ve terimin yeri eksiz) ya da elenir.
+       * Değilse bileşik, bağlamıyla daha güvenilirdir. TEK SÖZCÜKLÜ terimin
+         karşılığı bileşikten alınır: bileşiğin öteki sözcüğünün karşılığı
+         sözlükte biliniyorsa geriye kalan sözcük terimin karşılığıdır
+         ("force" -> "kuvvet", "thrust force" -> "itiş kuvveti": "thrust" ->
+         "itiş"). Terim sözlükte KALIR.
+       * Bu yapılamıyorsa: anahtar terim (*anahtar_terimler*; tek sözcüklü)
+         kendi karşılığıyla kalır, uymayan bileşik türetilir ya da elenir.
+         Öteki terim elenir; onunla aynı sözcüğü paylaşıp yine de uyuşmayan
+         bileşik de elenir (bağımsız bir okuma değil, tutarsız bir kısaltma),
+         ortak sözcüğü olmayan bileşik kalır.
+    3. Ortak sözcük çoğunluğu (:data:`NEDEN_CELISKI`): aynı kaynak sözcüğü
+       paylaşan en az :data:`BILESEN_GRUP_EN_AZ` girişten biri dışında hepsi
+       aynı Türkçe sözcüğü taşıyorsa o bir giriş elenir ("… body": dört
+       girişte "cisim", birinde "gövde").
+
+    Model dışı girişler (elle doğrulanmış, dosyadan) ELENMEZ ve DEĞİŞMEZ;
+    çelişkide model girişi elenir ya da türetilir.
+
+    *turetilenler* verilirse karşılığı değişen her giriş için
+    ``(yeni girdi, eski karşılık, türetme etiketi, açıklama)`` eklenir
+    (:data:`DUZELTME_BILESIKTEN`, :data:`DUZELTME_ALT_TERIMDEN`). Hiçbir
+    karşılık uydurulmaz: türetilen karşılık, modelin verdiği karşılıkların
+    sözcüklerinden kurulur.
+    """
+    dil = (kaynak_dil or "en").lower()
+    girdiler = list(girdiler)
+    n = len(girdiler)
+    elenen: Dict[int, Tuple[str, str]] = {}
+    anahtar = frozenset(t.lower() for t in (anahtar_terimler or ()))
+    turetilen: Dict[int, Tuple[str, str, str]] = {}   # i -> (eski, etiket, açıklama)
+
+    def _korunan(i: int) -> bool:
+        return girdiler[i].kaynak_turu != KAYNAK_MODEL
+
+    def _canli(i: int) -> bool:
+        return i not in elenen
+
+    def _yazim(i: int) -> str:
+        return _tr_kucuk(" ".join(girdiler[i].hedef.split()))
+
+    # --- 1) eş terim ---
+    gruplar: Dict[str, List[int]] = defaultdict(list)
+    for i, g in enumerate(girdiler):
+        gruplar[_yanki_anahtari(g.kaynak)].append(i)
+    for idx in gruplar.values():
+        if len(idx) < 2 or len({_yazim(i) for i in idx}) == 1:
+            continue
+        korunanlar = [i for i in idx if _korunan(i)]
+        for i in idx:
+            if i in korunanlar or (korunanlar
+                                   and _yazim(i) == _yazim(korunanlar[0])):
+                continue
+            oteki = girdiler[next(j for j in idx if j != i)]
+            elenen[i] = (NEDEN_ES_TERIM,
+                         f"öteki yazım: '{oteki.kaynak}' -> '{oteki.hedef}'")
+
+    # --- kaynak sözcüklerinin kökleri (sözlüğün kendi dağarcığında) ---
+    def _bicim(tok: str) -> str:
+        return tok if dil == "de" else tok.lower()
+
+    belirtecler = [[_bicim(t) for t in _belirtecler(g.kaynak)]
+                   for g in girdiler]
+    kok_haritasi = _kitap_kokleri((t for ts in belirtecler for t in ts), dil)
+    kokler = [tuple(kok_haritasi[t] for t in ts) for ts in belirtecler]
+    durak = _durak_kelimeler(dil) | _OBEK_DISI.get(dil, frozenset())
+    hedef_tok = [_tr_belirtecler(g.hedef) for g in girdiler]
+
+    def _tr_sozcukler(i: int) -> List[str]:
+        return [t.split("'")[0].split("’")[0] for t in hedef_tok[i]]
+
+    # --- 2) alt terim ---
+    def _hedef_ata(i: int, yeni: str, etiket: str, aciklama: str) -> None:
+        g = girdiler[i]
+        eski = turetilen[i][0] if i in turetilen else g.hedef
+        turetilen[i] = (eski, etiket, aciklama)
+        girdiler[i] = SozlukGirdisi(g.kaynak, yeni, g.not_, g.kaynak_turu)
+        hedef_tok[i] = _tr_belirtecler(yeni)
+
+    def _gorulen_sozcukler(haric: Sequence[int]) -> Set[str]:
+        """Öteki canlı girişlerin karşılıklarında geçen sözcükler: bir
+        sözcüğün yalın biçiminin sözlükte ayrıca geçtiğinin kanıtı."""
+        return {t for i in range(n) if _canli(i) and i not in haric
+                for t in _tr_sozcukler(i)}
+
+    def _ayir(a: int, b: int) -> Optional[Tuple[List[str], List[str], str]]:
+        """Bileşik *b*'nin karşılığını, alt terim *a*'ya ve bileşiğin öteki
+        sözcüklerine düşen parçalara ayır: ``(a'nın parçası, öteki parça,
+        a'nın yeri)``; yer "bas" (karşılığın başında) ya da "son". Parçalar
+        karşılığın özgün yazımıyladır. Öteki sözcüklerin karşılığı sözlükte
+        bilinmiyorsa (ayrı giriş ya da ortak sözcük çoğunluğu) None.
+        """
+        ka, kb = kokler[a], kokler[b]
+        if kb[:len(ka)] == ka:
+            kalan_tok, kalan_kok = belirtecler[b][len(ka):], kb[len(ka):]
+        elif kb[-len(ka):] == ka:
+            kalan_tok, kalan_kok = belirtecler[b][:-len(ka)], kb[:-len(ka)]
+        else:
+            return None     # terim bileşiğin ortasında: öteki sözcükler dağınık
+        r_kok = tuple(k for t, k in zip(kalan_tok, kalan_kok)
+                      if t.lower() not in durak)
+        cb = hedef_tok[b]
+        ozgun = _SOZCUK_RE.findall(girdiler[b].hedef)
+        if not r_kok or len(cb) < 2 or len(ozgun) != len(cb):
             return None
-        return aday.terim
-    return c
+        # (1) öteki sözcükler sözlükte ayrı giriş
+        for e in range(n):
+            if e in (a, b) or not _canli(e) or kokler[e] != r_kok:
+                continue
+            r = hedef_tok[e]
+            m = len(r)
+            if not m or m >= len(cb):
+                continue
+            sonda = _hedef_gecer_mi(cb[-m:], r)
+            basta = _hedef_gecer_mi(cb[:m], r)
+            if sonda and not basta:
+                return ozgun[:-m], ozgun[-m:], "bas"
+            if basta and not sonda:
+                return ozgun[m:], ozgun[:m], "son"
+        # (2) tek sözcük: aynı kaynak sözcüğü paylaşan girişlerin çoğunluğu
+        if len(r_kok) == 1:
+            for u, a_parca, r_parca, yer in (
+                    (cb[-1], ozgun[:-1], ozgun[-1:], "bas"),
+                    (cb[0], ozgun[1:], ozgun[:1], "son")):
+                u = u.split("'")[0].split("’")[0]
+                if len(u) < BILESEN_SOZCUK_EN_AZ_HARF:
+                    continue
+                tasiyan = sum(
+                    1 for i in range(n)
+                    if i != a and _canli(i) and r_kok[0] in kokler[i]
+                    and any(_tr_ayni_sozcuk(u, w) for w in _tr_sozcukler(i)))
+                if tasiyan >= BILESEN_GRUP_EN_AZ:
+                    return a_parca, r_parca, yer
+        return None
+
+    def _terim_parcasi_yalin(a_parca: Sequence[str], yer: str,
+                             haric: Sequence[int]) -> Optional[str]:
+        """Bileşikten ayrılan parça tek sözcüklü terimin sözlük biçimi mi?
+        Tek sözcük olmalı. Ek taşıyor olabilecek sözcük ("tankın",
+        "kuvveti") yalnız yalını sözlükte başka yerde geçiyorsa yalına iner;
+        kanıt yoksa None (biçim uydurulmaz)."""
+        if len(a_parca) != 1:
+            return None
+        w = a_parca[0]
+        k = _tr_kucuk(w)
+        if len(k) < BILESEN_SOZCUK_EN_AZ_HARF or not k.isalpha():
+            return None
+        gorulen = _gorulen_sozcukler(haric)
+        if k in gorulen:
+            return w
+        if yer == "bas":
+            if _TR_TAMLAYAN_RE.search(k):
+                return None
+            ekli_kokler = _tr_olasi_tamlayan_kokleri(k)
+        else:
+            ekli_kokler = _tr_iyeliksiz(k)
+        if not ekli_kokler:
+            return w
+        for kok in ekli_kokler:
+            if kok in gorulen:
+                return w[:len(kok)]
+        return None
+
+    def _bilesikten_coz(a: int, bilesikler: Sequence[int]
+                        ) -> Optional[Tuple[str, int]]:
+        """Tek sözcüklü *a*'nın karşılığını onu içeren bileşiklerden çıkar:
+        ``(karşılık, kanıt bileşiği)``. Hiçbir bileşik ayrılamıyorsa ya da
+        ayrılanlar aynı sözcükte anlaşmıyorsa None."""
+        bulunan: Dict[str, Tuple[str, int]] = {}
+        for b in bilesikler:
+            ayrim = _ayir(a, b)
+            if ayrim is None:
+                continue
+            yalin = _terim_parcasi_yalin(ayrim[0], ayrim[2], (a, b))
+            if yalin is not None:
+                bulunan.setdefault(_tr_kucuk(yalin), (yalin, b))
+        if len(bulunan) != 1:
+            return None
+        return next(iter(bulunan.values()))
+
+    def _bilesigi_turet(a: int, b: int) -> Optional[str]:
+        """Bileşik *b*'nin karşılığını alt terim *a*'nın karşılığıyla
+        yeniden kur. Terimin bileşikteki yeri ek taşıyor olabilirse (tamlayan
+        ya da iyelik eki: alt terimin karşılığına ek ÜRETMEK gerekirdi) ya da
+        öteki sözcüklerin karşılığı bilinmiyorsa None."""
+        ayrim = _ayir(a, b)
+        if ayrim is None:
+            return None
+        a_parca, r_parca, yer = ayrim
+        son = _tr_kucuk(a_parca[-1])
+        if son not in _gorulen_sozcukler((a, b)):
+            if yer == "bas" and (_TR_TAMLAYAN_RE.search(son)
+                                 or _tr_olasi_tamlayan_kokleri(son)):
+                return None
+            if yer == "son" and _tr_iyeliksiz(son):
+                return None
+        alt = girdiler[a].hedef
+        yeni = (alt + " " + " ".join(r_parca) if yer == "bas"
+                else " ".join(r_parca) + " " + alt)
+        return yeni if _tr_kucuk(yeni) != _yazim(b) else None
+
+    def _ortak_sozcuk_var(a: int, b: int) -> bool:
+        return any(len(t) >= BILESEN_SOZCUK_EN_AZ_HARF and _tr_ayni_sozcuk(t, u)
+                   for t in _tr_sozcukler(a) for u in _tr_sozcukler(b)
+                   if len(u) >= BILESEN_SOZCUK_EN_AZ_HARF)
+
+    for a in range(n):
+        if not _canli(a) or not kokler[a]:
+            continue
+        uyan: List[int] = []
+        uymayan: List[int] = []
+        for b in range(n):
+            if (b == a or not _canli(b) or len(kokler[b]) <= len(kokler[a])
+                    or not _alt_dizi_mi(kokler[a], kokler[b])):
+                continue
+            (uyan if _alt_karsilik_gecer_mi(hedef_tok[b], hedef_tok[a])
+             else uymayan).append(b)
+        if not uymayan:
+            continue
+        tek_sozcuk = len(kokler[a]) == 1
+        if not (_korunan(a) or len(uyan) > len(uymayan)):
+            # Terimin kendi karşılığını bileşikler desteklemiyor.
+            if tek_sozcuk and not uyan:
+                cozum = _bilesikten_coz(a, uymayan)
+                if cozum is not None:
+                    yeni, kanit = cozum
+                    _hedef_ata(a, yeni, DUZELTME_BILESIKTEN,
+                               f"'{girdiler[kanit].kaynak}' -> "
+                               f"'{girdiler[kanit].hedef}'")
+                    for b in uymayan:
+                        if (not _korunan(b) and not _alt_karsilik_gecer_mi(
+                                hedef_tok[b], hedef_tok[a])):
+                            elenen[b] = (NEDEN_CELISKI,
+                                         f"'{girdiler[a].kaynak}' sözlükte "
+                                         f"'{girdiler[a].hedef}'; bu terimde "
+                                         f"başka karşılık")
+                    continue
+            if not (tek_sozcuk and girdiler[a].kaynak.lower() in anahtar):
+                b = uymayan[0]
+                elenen[a] = (NEDEN_CELISKI,
+                             f"bileşik terimde başka karşılık: "
+                             f"'{girdiler[b].kaynak}' -> '{girdiler[b].hedef}'")
+                if not tek_sozcuk:
+                    for b in uymayan:
+                        if not _korunan(b) and _ortak_sozcuk_var(a, b):
+                            elenen[b] = (
+                                NEDEN_CELISKI,
+                                f"alt terim '{girdiler[a].kaynak}' -> "
+                                f"'{girdiler[a].hedef}' ile aynı sözcüğü "
+                                f"paylaşıyor ama karşılığını taşımıyor")
+                continue
+        # Terim sözlükte kalıyor: uymayan bileşik türetilir ya da elenir.
+        for b in uymayan:
+            if _korunan(b):
+                continue
+            yeni_bilesik = _bilesigi_turet(a, b)
+            if yeni_bilesik is not None:
+                _hedef_ata(b, yeni_bilesik, DUZELTME_ALT_TERIMDEN,
+                           f"'{girdiler[a].kaynak}' sözlükte "
+                           f"'{girdiler[a].hedef}'")
+            else:
+                elenen[b] = (NEDEN_CELISKI,
+                             f"'{girdiler[a].kaynak}' sözlükte "
+                             f"'{girdiler[a].hedef}'; bu terimde başka "
+                             f"karşılık")
+
+    # --- 3) ortak sözcük çoğunluğu ---
+    kok_gruplari: Dict[str, List[int]] = defaultdict(list)
+    kok_ornegi: Dict[str, str] = {}
+    for i in range(n):
+        if not _canli(i):
+            continue
+        for tok, k in dict(zip(belirtecler[i], kokler[i])).items():
+            if tok.lower() in durak or len(tok) < BILESEN_SOZCUK_EN_AZ_HARF:
+                continue
+            if i not in kok_gruplari[k]:
+                kok_gruplari[k].append(i)
+            kok_ornegi.setdefault(k, tok)
+    for k in sorted(kok_gruplari):
+        idx = [i for i in kok_gruplari[k] if _canli(i)]
+        if len(idx) < BILESEN_GRUP_EN_AZ:
+            continue
+        adaylar = sorted({t for i in idx for t in _tr_sozcukler(i)
+                          if len(t) >= BILESEN_SOZCUK_EN_AZ_HARF},
+                         key=lambda t: (len(t), t))
+        en_iyi: Tuple[int, str, List[int]] = (0, "", [])
+        for t in adaylar:
+            kapsanan = [i for i in idx
+                        if any(_tr_ayni_sozcuk(t, u) for u in _tr_sozcukler(i))]
+            if len(kapsanan) > en_iyi[0]:
+                en_iyi = (len(kapsanan), t, kapsanan)
+        if en_iyi[0] != len(idx) - 1:
+            continue
+        aykiri = next(i for i in idx if i not in en_iyi[2])
+        if not _korunan(aykiri):
+            elenen[aykiri] = (NEDEN_CELISKI,
+                              f"'{kok_ornegi[k]}' öteki {len(idx) - 1} girişte "
+                              f"'{en_iyi[1]}', burada başka karşılık")
+
+    kalan = [g for i, g in enumerate(girdiler) if i not in elenen]
+    if turetilenler is not None:
+        turetilenler.extend((girdiler[i], *turetilen[i])
+                            for i in sorted(turetilen) if i not in elenen)
+    return kalan, [(girdiler[i], *elenen[i]) for i in sorted(elenen)]
+
+
+#: Sözlük raporunun dosya adı (kitap klasöründe, sözlük dosyasının yanında).
+#: Sözlük dosyasının biçimine dokunulmaz; rapor ayrı bir JSON dosyasıdır.
+SOZLUK_RAPOR_ADI = "glossary_shared.rapor.json"
+#: Raporda bir terimin yazılan en çok yüzey biçimi.
+RAPOR_EN_COK_YUZEY = 8
+#: Günlükte bir neden için adı yazılan en çok terim (tamamı raporda).
+GUNLUK_EN_COK_TERIM = 12
+
+
+class SozlukRaporu:
+    """Sözlük kurulumunun kaydı: girişler (ham model cevabı, uygulanan
+    düzeltmeler) ve elenen terimler (neden). Günlüğe özet, kitap klasörüne
+    :data:`SOZLUK_RAPOR_ADI` olarak tam liste yazılır. Gerçek kurulum
+    verisidir; ham cevaplar sonradan çevrimdışı yeniden oynatılabilir."""
+
+    def __init__(self, kaynak_dil: str = "en") -> None:
+        self.kaynak_dil = (kaynak_dil or "en").lower()
+        self.girisler: List[dict] = []
+        self.elenenler: List[dict] = []
+        self.aday_sayisi = 0
+        #: Kitabın anahtar terimleri ve sözlüğe giremeyenleri (küçük harf).
+        self.anahtar_terimler: List[str] = []
+        self.anahtar_eksik: List[str] = []
+
+    @staticmethod
+    def _aday_alanlari(aday: Optional[TerimAdayi]) -> dict:
+        if aday is None:
+            return {}
+        return {"siklik": aday.siklik, "yalin": aday.yalin,
+                "yuzeyler": dict(aday.yuzeyler[:RAPOR_EN_COK_YUZEY])}
+
+    def giris(self, kaynak: str, hedef: str, *, ham: str = "",
+              duzeltmeler: Sequence[str] = (), kaynak_turu: str = KAYNAK_MODEL,
+              aday: Optional[TerimAdayi] = None) -> None:
+        self.girisler.append({"kaynak": kaynak, "hedef": hedef, "ham": ham,
+                              "duzeltmeler": list(duzeltmeler),
+                              "kaynak_turu": kaynak_turu,
+                              **self._aday_alanlari(aday)})
+
+    def elenen(self, kaynak: str, neden: str, *, ham: str = "",
+               aciklama: str = "", aday: Optional[TerimAdayi] = None) -> None:
+        self.elenenler.append({
+            "kaynak": kaynak, "ham": ham, "neden": neden,
+            "aciklama": aciklama or NEDEN_ACIKLAMALARI.get(neden, neden),
+            **self._aday_alanlari(aday)})
+
+    def girisi_ele(self, kaynak: str, neden: str, aciklama: str = "") -> None:
+        """Yazılmış bir girişi elenenlere taşı (sözlük içi tutarlılık)."""
+        for i, g in enumerate(self.girisler):
+            if g["kaynak"] == kaynak:
+                del self.girisler[i]
+                self.elenenler.append({
+                    "kaynak": kaynak, "ham": g.get("ham") or g["hedef"],
+                    "neden": neden,
+                    "aciklama": (NEDEN_ACIKLAMALARI.get(neden, neden)
+                                 + (f" ({aciklama})" if aciklama else "")),
+                    **{k: g[k] for k in ("siklik", "yalin", "yuzeyler")
+                       if k in g}})
+                return
+        self.elenen(kaynak, neden, aciklama=aciklama)
+
+    def girisi_turet(self, kaynak: str, hedef: str, eski: str, etiket: str,
+                     aciklama: str = "") -> None:
+        """Yazılmış bir girişin karşılığını sözlüğün kendi girişlerinden
+        türetilen karşılıkla değiştir (sözlük içi tutarlılık). Modelin ham
+        cevabı ``ham`` alanında kalır; ``turetme`` kanıtı taşır."""
+        for g in self.girisler:
+            if g["kaynak"] == kaynak:
+                g["ham"] = g.get("ham") or eski
+                g["hedef"] = hedef
+                g["duzeltmeler"] = list(g.get("duzeltmeler", ())) + [etiket]
+                g["turetme"] = f"'{eski}' yerine; {aciklama}" if aciklama \
+                    else f"'{eski}' yerine"
+                return
+
+    def anahtar_terimleri_isle(self, anahtar: Iterable[str]) -> None:
+        """Anahtar terimleri kaydet; sözlüğe giremeyenleri (karşılığı
+        alınamayan ya da elenen) ayır. Bunlar kitapta tek karşılıkla
+        çevrilmeyebilir: raporda ve günlükte ayrıca görünür."""
+        girenler = {g["kaynak"].lower() for g in self.girisler}
+        self.anahtar_terimler = sorted(t.lower() for t in anahtar)
+        self.anahtar_eksik = [t for t in self.anahtar_terimler
+                              if t not in girenler]
+        for kayit in self.girisler + self.elenenler:
+            if kayit["kaynak"].lower() in self.anahtar_terimler:
+                kayit["anahtar"] = True
+
+    def sozluk(self) -> dict:
+        from datetime import datetime
+        return {"surum": 1, "tarih": datetime.now().isoformat(timespec="seconds"),
+                "kaynak_dil": self.kaynak_dil, "aday": self.aday_sayisi,
+                "giris": len(self.girisler), "elenen": len(self.elenenler),
+                "anahtar_terim": len(self.anahtar_terimler),
+                "anahtar_eksik": list(self.anahtar_eksik),
+                "girisler": self.girisler, "elenenler": self.elenenler}
+
+    def gunluge_yaz(self) -> None:
+        """Düzeltme ve eleme özetini günlüğe yaz (pipeline.log)."""
+        duzeltmeler: Counter = Counter(d for g in self.girisler
+                                       for d in g["duzeltmeler"])
+        duzeltilen = sum(1 for g in self.girisler if g["duzeltmeler"])
+        if duzeltilen:
+            logger.info("Kitap sözlüğü: %d karşılık sözlük yazımına ve "
+                        "biçimine getirildi (%s).", duzeltilen,
+                        ", ".join(f"{ad} {n}" for ad, n in
+                                  sorted(duzeltmeler.items())))
+        turetilen = [g for g in self.girisler if g.get("turetme")]
+        if turetilen:
+            ornekler = "; ".join(
+                f"{g['kaynak']} -> {g['hedef']} ({g['turetme']})"
+                for g in turetilen[:GUNLUK_EN_COK_TERIM])
+            if len(turetilen) > GUNLUK_EN_COK_TERIM:
+                ornekler += f"; … (+{len(turetilen) - GUNLUK_EN_COK_TERIM})"
+            logger.info("Kitap sözlüğü: %d karşılık sözlüğün kendi "
+                        "girişlerinden türetildi: %s", len(turetilen), ornekler)
+        if self.anahtar_eksik:
+            logger.info("Kitap sözlüğü: sözlüğe giremeyen anahtar terim %d "
+                        "(toplam %d anahtar terim; kitapta tek karşılıkla "
+                        "çevrilmeyebilir, elle eklenebilir): %s",
+                        len(self.anahtar_eksik), len(self.anahtar_terimler),
+                        ", ".join(self.anahtar_eksik[:GUNLUK_EN_COK_TERIM]))
+        if not self.elenenler:
+            return
+        logger.info("Kitap sözlüğü: %d terim elendi, sözlüğe girmedi "
+                    "(tam liste: %s).", len(self.elenenler), SOZLUK_RAPOR_ADI)
+        nedenler: Dict[str, List[dict]] = defaultdict(list)
+        for e in self.elenenler:
+            nedenler[e["neden"]].append(e)
+        for neden in sorted(nedenler):
+            liste = nedenler[neden]
+            ornekler = "; ".join(
+                f"{e['kaynak']} -> {e['ham']}" if e["ham"] else e["kaynak"]
+                for e in liste[:GUNLUK_EN_COK_TERIM])
+            if len(liste) > GUNLUK_EN_COK_TERIM:
+                ornekler += f"; … (+{len(liste) - GUNLUK_EN_COK_TERIM})"
+            logger.info("Kitap sözlüğü: elenen %d terim — %s: %s", len(liste),
+                        NEDEN_ACIKLAMALARI.get(neden, neden), ornekler)
+
+    def yaz(self, kitap_klasoru) -> None:
+        """Raporu kitap klasörüne yaz (atomik; yazılamazsa sessiz — rapor
+        yardımcıdır, sözlüğü ve çeviriyi durdurmaz)."""
+        hedef = Path(kitap_klasoru) / SOZLUK_RAPOR_ADI
+        gecici = hedef.with_name(hedef.name + ".yaziliyor")
+        try:
+            gecici.write_text(json.dumps(self.sozluk(), ensure_ascii=False,
+                                         indent=2) + "\n", encoding="utf-8")
+            gecici.replace(hedef)
+        except OSError as exc:
+            logger.debug("Sözlük raporu yazılamadı: %s", exc)
+
+
+def sozluk_raporu_oku(kitap_klasoru) -> Optional[dict]:
+    """Kitap klasöründeki sözlük raporu; yoksa / bozuksa None."""
+    try:
+        veri = json.loads((Path(kitap_klasoru) / SOZLUK_RAPOR_ADI)
+                          .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return veri if isinstance(veri, dict) else None
 
 
 def _parcalar(liste: Sequence, boyut: int):
@@ -1310,6 +4043,9 @@ def terimleri_cevir(adaylar: Sequence[TerimAdayi], cevirmen,
                     kaynak_dil: str = "en", *,
                     curated: Optional[Dict[str, str]] = None,
                     toplu_boyut: int = TERIM_TOPLU_BOYUT,
+                    onceki: Optional[Dict[str, str]] = None,
+                    parti_bitti: Optional[Callable[[Dict[str, str]], None]] = None,
+                    rapor: Optional["SozlukRaporu"] = None,
                     ) -> List[SozlukGirdisi]:
     """Adayları BİR kez, bağlamlı çevir (seçili yerel motorla).
 
@@ -1324,20 +4060,50 @@ def terimleri_cevir(adaylar: Sequence[TerimAdayi], cevirmen,
     *curated* (İngilizce kitap): eşleşen aday modele GİTMEZ, curated
     karşılık kullanılır (modelin önüne geçer).
 
+    *onceki* (B3, K8): kesilen önceki kurulumun karşılıkları (terim ->
+    Türkçe); eşleşen aday modele GİTMEZ. *parti_bitti*: her parti bitince
+    o ana kadarki karşılıklarla çağrılır (çağıran ara kaydı yazar).
+
+    C2 (2026-11-11): model cevabı sözlük yazımına ve biçimine getirilir
+    (:func:`karsiligi_duzelt`: cins ad küçük harf, yalın tekil) ve denetlenir
+    (:func:`karsiligi_denetle`); geçemeyen karşılık yazılmaz. *rapor*
+    verilirse her adayın ham cevabı, düzeltmeleri ya da elenme nedeni oraya
+    yazılır.
+
     ``BackendUnavailable`` (model kullanılamıyor) yukarı çıkar; çağıran
     sözlüğü yazmaz.
     """
     curated_k = {k.lower(): v for k, v in (curated or {}).items()}
+    onceki_k = {k.lower(): v for k, v in (onceki or {}).items() if v}
     girdiler: List[SozlukGirdisi] = []
     model_adaylari: List[TerimAdayi] = []
     for a in adaylar:
         c = curated_k.get(a.terim.lower())
         if c:
             girdiler.append(SozlukGirdisi(a.terim, c, kaynak_turu=KAYNAK_CURATED))
+            if rapor is not None:
+                rapor.giris(a.terim, c, kaynak_turu=KAYNAK_CURATED, aday=a)
         else:
             model_adaylari.append(a)
     if not model_adaylari or cevirmen is None:
         return girdiler
+    sonuc: Dict[int, str] = {}
+    hazir = [a for a in model_adaylari if a.terim.lower() in onceki_k]
+    for a in hazir:
+        sonuc[id(a)] = onceki_k[a.terim.lower()]
+    if hazir:
+        logger.info("Kitap sözlüğü: %d terimin karşılığı yarım kalan önceki "
+                    "kurulumdan alındı (modele gitmedi).", len(hazir))
+    sorulacak = [a for a in model_adaylari if id(a) not in sonuc]
+
+    def _bildir() -> None:
+        if parti_bitti is None:
+            return
+        try:
+            parti_bitti({a.terim: sonuc[id(a)] for a in model_adaylari
+                         if id(a) in sonuc})
+        except Exception as exc:   # ara kayıt yardımcıdır; çeviriyi durdurmaz
+            logger.debug("Kitap sözlüğü ara kaydı yazılamadı: %s", exc)
 
     def _cagir(metinler: List[str]) -> List[Optional[str]]:
         try:
@@ -1352,39 +4118,313 @@ def terimleri_cevir(adaylar: Sequence[TerimAdayi], cevirmen,
             return [None] * len(metinler)
         return out
 
-    sonuc: Dict[int, str] = {}
+    kayit: Dict[int, dict] = {}      # aday -> son cevabın kaydı (rapor)
+    baglam_acik = baglam_denetimi_acik()
+    cumle_cevirisi: Dict[int, List[str]] = {}   # aday -> cümle çevirisi
+
+    def _karsiligi_isle(cikti, aday: TerimAdayi, baglamli: bool,
+                        dil: str) -> Optional[str]:
+        """Ham model cevabı -> sözlüğe yazılacak karşılık (ya da None):
+        ayıkla, sözlük yazımına / biçimine getir, denetle."""
+        h, neden, ham = _karsilik_coz(cikti, aday, baglamli, dil)
+        duzeltmeler: List[str] = []
+        if h:
+            h, duzeltmeler = karsiligi_duzelt(h, aday, dil)
+            neden = karsiligi_denetle(h, aday, dil) or ""
+        if baglam_acik and baglamli:
+            cumle = _baglam_cevirisi(cikti)
+            if cumle:
+                cumle_cevirisi[id(aday)] = _tr_belirtecler(cumle)
+        if (h and not neden and baglam_acik and not aday.ozel_ad
+                and h != aday.terim and id(aday) in cumle_cevirisi
+                and not _hedef_gecer_mi(cumle_cevirisi[id(aday)],
+                                        _tr_belirtecler(h))):
+            neden = NEDEN_BAGLAM
+        if not h or neden:
+            kayit[id(aday)] = {"ham": ham, "neden": neden or NEDEN_BOS}
+            return None
+        kayit[id(aday)] = {"ham": ham, "duzeltmeler": duzeltmeler}
+        return h
+
     toplam = len(model_adaylari)
-    for parti_no, parti in enumerate(_parcalar(model_adaylari, toplu_boyut)):
+    # Sayaç (arayüzün terim ilerlemesi, core.events): önceki kurulumdan
+    # gelenler bitmiş sayılır; her parti sonunda gerçek sayı yazılır.
+    biten = len(hazir)
+    if hazir:
+        logger.info("Kitap sözlüğü: %d/%d terim çevrildi.", biten, toplam)
+    for parti in _parcalar(sorulacak, toplu_boyut):
         ciktilar = _cagir([_baglamli_metin(a) for a in parti])
         for a, c in zip(parti, ciktilar):
-            h = karsilik_ayikla(c, a, baglamli=True)
+            h = _karsiligi_isle(c, a, True, kaynak_dil)
             if h:
                 sonuc[id(a)] = h
-        logger.info("Kitap sözlüğü: %d/%d terim çevrildi.",
-                    min(toplam, (parti_no + 1) * max(1, toplu_boyut)), toplam)
-    eksik = [a for a in model_adaylari if id(a) not in sonuc]
+        biten += len(parti)
+        _bildir()
+        logger.info("Kitap sözlüğü: %d/%d terim çevrildi.", biten, toplam)
+    eksik = [a for a in sorulacak if id(a) not in sonuc]
     if eksik:
         for parti in _parcalar(eksik, toplu_boyut):
             ciktilar = _cagir([a.terim for a in parti])
             for a, c in zip(parti, ciktilar):
-                h = karsilik_ayikla(c, a, baglamli=False)
+                h = _karsiligi_isle(c, a, False, kaynak_dil)
                 if h:
                     sonuc[id(a)] = h
+            _bildir()
     dusen = [a.terim for a in model_adaylari if id(a) not in sonuc]
     if dusen:
         logger.info("Kitap sözlüğü: %d adayın karşılığı alınamadı, sözlüğe "
                     "girmedi (%s).", len(dusen), ", ".join(dusen[:8]))
     for a in model_adaylari:
+        k = kayit.get(id(a), {})
         if id(a) in sonuc:
             girdiler.append(SozlukGirdisi(a.terim, sonuc[id(a)],
                                           kaynak_turu=KAYNAK_MODEL))
+            if rapor is not None:
+                rapor.giris(a.terim, sonuc[id(a)], ham=k.get("ham", ""),
+                            duzeltmeler=k.get("duzeltmeler", ()), aday=a)
+        elif rapor is not None:
+            rapor.elenen(a.terim, k.get("neden", NEDEN_BOS),
+                         ham=k.get("ham", ""), aday=a)
     return girdiler
+
+
+# ---------------------------------------------------------------------------
+# B3 (2026-11-11): sözlüğün kimliği, yarım kurulumun ara kaydı, arayüzden
+# düzenleme (doğrulama + atomik kayıt)
+# ---------------------------------------------------------------------------
+
+#: Sözlüğün kimlik kaydı (kitap klasöründe; sözlük dosyasının biçimine
+#: dokunulmaz, TeX yolu TSV'yi aynen okur). Alanlar: ``kaynak_kimligi``
+#: (kaynak dosyanın SHA-1'i; bilinmiyorsa gövdenin), ``tsv_sha1`` (sözlük
+#: yazıldığı andaki içeriğin SHA-1'i: sonradan değiştiyse elle
+#: düzenlenmiştir), ``olusturan``, ``terim``, ``tarih``.
+SOZLUK_KIMLIK_ADI = "glossary_shared.kimlik.json"
+#: Kimlikteki ``olusturan`` değerleri: model kurdu / kökeni bilinmiyor
+#: (kullanıcı ya da TeX yolu koydu; elle yapılmış sayılır).
+OLUSTURAN_MODEL = "model"
+OLUSTURAN_BILINMIYOR = "bilinmiyor"
+#: Kaynağı değişmiş, dokunulmamış sözlüğün kenara alındığı ad.
+ONCEKI_SOZLUK_ADI = "glossary_shared.onceki.tsv"
+#: Yarım kalan sözlük kurulumunun ara kaydının eki (TSV + "#" başlık satırı).
+ARA_KAYIT_EKI = ".yarim"
+_ARA_KIMLIK_ONEKI = "# kimlik: "
+#: Kaynak kimliğinin okunduğu çıkarım kayıtları (translate_book
+#: EXTRACTION_INFO_NAME ve 1_cikar'ın kitap.json'u; eşitliği
+#: tests/test_B3_sozluk_onay.py denetler).
+CIKARIM_KIMLIK_DOSYALARI = ("full_book.kaynak.json", "kitap.json")
+#: Kaynak dosya bilinmediğinde gövde kimliğinin öneki.
+GOVDE_KIMLIK_ONEKI = "govde:"
+
+
+def _sha1_metin(metin: str) -> str:
+    return hashlib.sha1((metin or "").encode("utf-8")).hexdigest()
+
+
+def _dosya_sha1(yol) -> Optional[str]:
+    try:
+        return hashlib.sha1(Path(yol).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _kullanilmayan_yol(yol: Path) -> Path:
+    if not yol.exists():
+        return yol
+    for i in range(2, 1000):
+        aday = yol.with_name(f"{yol.stem}.{i}{yol.suffix}")
+        if not aday.exists():
+            return aday
+    return yol
+
+
+def kitap_kaynak_kimligi(kitap_klasoru,
+                         latex_govde: Optional[str] = None) -> Optional[str]:
+    """Sözlüğün bağlandığı kaynak kimliği: çıkarımın kaynak dosyasının
+    SHA-1'i (yeniden çıkarımda değişmez); bilinmiyorsa gövdenin SHA-1'i,
+    gövde de verilmemişse None (karşılaştırma yapılmaz)."""
+    klasor = Path(kitap_klasoru)
+    for ad in CIKARIM_KIMLIK_DOSYALARI:
+        try:
+            veri = json.loads((klasor / ad).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        sha1 = veri.get("source_sha1") if isinstance(veri, dict) else None
+        if isinstance(sha1, str) and sha1.strip():
+            return sha1.strip()
+    if latex_govde is None:
+        return None
+    return GOVDE_KIMLIK_ONEKI + _sha1_metin(latex_govde)
+
+
+def sozluk_kimligi_oku(kitap_klasoru) -> Optional[dict]:
+    try:
+        veri = json.loads((Path(kitap_klasoru) / SOZLUK_KIMLIK_ADI)
+                          .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return veri if isinstance(veri, dict) else None
+
+
+def sozluk_kimligi_yaz(kitap_klasoru, kaynak_kimligi: str, *,
+                       olusturan: str = OLUSTURAN_MODEL) -> None:
+    """Sözlüğün o anki içeriğini kaynağa bağla (atomik; yazılamazsa sessiz)."""
+    klasor = Path(kitap_klasoru)
+    yol = klasor / SOZLUK_DOSYA_ADI
+    from datetime import datetime
+    veri = {"kaynak_kimligi": kaynak_kimligi, "tsv_sha1": _dosya_sha1(yol),
+            "olusturan": olusturan, "terim": len(tsv_oku(yol)),
+            "tarih": datetime.now().isoformat(timespec="seconds")}
+    hedef = klasor / SOZLUK_KIMLIK_ADI
+    gecici = hedef.with_name(hedef.name + ".yaziliyor")
+    try:
+        gecici.write_text(json.dumps(veri, ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8")
+        gecici.replace(hedef)
+    except OSError as exc:
+        logger.debug("Sözlük kimliği yazılamadı: %s", exc)
+
+
+@dataclass
+class SozlukDurumu:
+    """Klasördeki sözlüğün kimlik denetimi (arayüz ve translate_book)."""
+
+    var: bool
+    kimlik: Optional[dict]
+    #: Sözlük elle düzenlenmiş (ya da kökeni bilinmiyor) mu?
+    duzenlenmis: bool
+    #: Sözlük başka bir kaynak için mi hazırlanmış?
+    baska_kaynak: bool
+
+    @property
+    def kenara_al(self) -> bool:
+        """Başka kaynağın, dokunulmamış model sözlüğü: yeniden kurulur."""
+        return self.var and self.baska_kaynak and not self.duzenlenmis
+
+    @property
+    def ileti(self) -> str:
+        if not (self.var and self.baska_kaynak):
+            return ""
+        if self.duzenlenmis:
+            return ("DİKKAT: Kitap sözlüğü (glossary_shared.tsv) başka bir kaynak "
+                    "dosya için hazırlanmış ve elle düzenlenmiş; üzerine "
+                    "yazılmadı, bu çeviride kullanılıyor. Bu kitaba ait değilse "
+                    "dosyayı silin ya da yeniden adlandırın.")
+        return ("Kitap sözlüğü (glossary_shared.tsv) başka bir kaynak dosya için "
+                "hazırlanmış ve elle düzenlenmemiş.")
+
+
+def sozluk_kimligini_denetle(kitap_klasoru, kaynak_kimligi: Optional[str]
+                             ) -> SozlukDurumu:
+    yol = Path(kitap_klasoru) / SOZLUK_DOSYA_ADI
+    if not yol.is_file():
+        return SozlukDurumu(False, None, False, False)
+    kimlik = sozluk_kimligi_oku(kitap_klasoru)
+    if kimlik is None:
+        return SozlukDurumu(True, None, True, False)
+    duzenlenmis = (kimlik.get("olusturan") != OLUSTURAN_MODEL
+                   or kimlik.get("tsv_sha1") != _dosya_sha1(yol))
+    kayitli = kimlik.get("kaynak_kimligi")
+    baska = bool(kaynak_kimligi and kayitli and kayitli != kaynak_kimligi)
+    return SozlukDurumu(True, kimlik, duzenlenmis, baska)
+
+
+def ara_kayit_yolu(kitap_klasoru) -> Path:
+    return Path(kitap_klasoru) / (SOZLUK_DOSYA_ADI + ARA_KAYIT_EKI)
+
+
+def _ara_kayit_kimligi(latex_govde: str, kaynak_dil: str) -> str:
+    """Ara kaydın geçerli olduğu kurulum: aynı gövde, aynı kaynak dil."""
+    return f"{(kaynak_dil or 'en').lower()}:{_sha1_metin(latex_govde)}"
+
+
+def ara_kayit_oku(yol, kimlik: str) -> Dict[str, str]:
+    """Yarım kurulumun karşılıkları; başka kurulumunsa ya da yoksa boş."""
+    p = Path(yol)
+    try:
+        ilk = p.read_text(encoding="utf-8").split("\n", 1)[0]
+    except (OSError, UnicodeDecodeError):
+        return {}
+    if ilk.strip() != _ARA_KIMLIK_ONEKI + kimlik:
+        return {}
+    return {g.kaynak: g.hedef for g in tsv_oku(p)}
+
+
+def ara_kayit_yaz(yol, kimlik: str, karsiliklar: Dict[str, str]) -> None:
+    p = Path(yol)
+    satirlar = [_ARA_KIMLIK_ONEKI + kimlik]
+    for k, v in karsiliklar.items():
+        k, v = _tsv_alani(k), _tsv_alani(v)
+        if k and v:
+            satirlar.append(f"{k}\t{v}")
+    gecici = p.with_name(p.name + ".yaziliyor")
+    gecici.write_text("\n".join(satirlar) + "\n", encoding="utf-8")
+    gecici.replace(p)
+
+
+def _ara_kaydi_sil(yol) -> None:
+    try:
+        Path(yol).unlink()
+    except OSError:
+        pass
+
+
+#: Arayüz düzenlemesinin doğrulama iletileri.
+DOGRULAMA_BOS_KAYNAK = "{satir}. satırda kaynak terim boş."
+DOGRULAMA_BOS_HEDEF = "{satir}. satırda Türkçe karşılık boş ({kaynak})."
+DOGRULAMA_TEKRAR = "{satir}. satırdaki terim ({kaynak}) {ilk}. satırda da var."
+
+
+def sozluk_satirlarini_dogrula(satirlar: Iterable[Sequence]
+                               ) -> Tuple[List[SozlukGirdisi], List[str]]:
+    """Arayüzde düzenlenen satırları doğrula: ``(girdiler, hatalar)``.
+
+    Satır: ``(kaynak, Türkçe[, not])``. Tamamen boş satır atlanır (silinmiş
+    sayılır). Kaynak ya da karşılık boşsa, aynı kaynak terim (harf
+    büyüklüğü farkı yok sayılarak) iki kez geçiyorsa hata. Sekme ve satır
+    sonu boşluğa iner (TSV biçim bütünlüğü). Hata varsa dosya yazılmamalı.
+    """
+    girdiler: List[SozlukGirdisi] = []
+    hatalar: List[str] = []
+    ilk_satir: Dict[str, int] = {}
+    for no, satir in enumerate(satirlar, start=1):
+        alanlar = [_tsv_alani("" if a is None else str(a)) for a in satir]
+        alanlar += [""] * (3 - len(alanlar))
+        kaynak, hedef, not_ = alanlar[:3]
+        if not kaynak and not hedef and not not_:
+            continue
+        if not kaynak:
+            hatalar.append(DOGRULAMA_BOS_KAYNAK.format(satir=no))
+            continue
+        if not hedef:
+            hatalar.append(DOGRULAMA_BOS_HEDEF.format(satir=no, kaynak=kaynak))
+            continue
+        anahtar = kaynak.lower()
+        if anahtar in ilk_satir:
+            hatalar.append(DOGRULAMA_TEKRAR.format(satir=no, kaynak=kaynak,
+                                                   ilk=ilk_satir[anahtar]))
+            continue
+        ilk_satir[anahtar] = no
+        girdiler.append(SozlukGirdisi(kaynak, hedef, not_))
+    return girdiler, hatalar
+
+
+def sozlugu_kaydet(kitap_klasoru, satirlar: Iterable[Sequence]) -> List[str]:
+    """Arayüzde düzenlenen sözlüğü doğrula ve ATOMİK yaz; hata listesi döner
+    (boşsa yazıldı). Hata varsa dosyaya dokunulmaz. Kimlik kaydına
+    dokunulmaz: içerik değiştiği için sözlük artık "elle düzenlenmiş"
+    sayılır ve sonraki çeviride ezilmez."""
+    girdiler, hatalar = sozluk_satirlarini_dogrula(satirlar)
+    if hatalar:
+        return hatalar
+    tsv_yaz(Path(kitap_klasoru) / SOZLUK_DOSYA_ADI, girdiler)
+    return []
 
 
 def kitap_sozlugu_hazirla(latex_govde: str, kaynak_dil: str, kitap_klasoru,
                           cevirmen_saglayici: Optional[Callable[[], object]] = None,
                           *, curated: Optional[Dict[str, str]] = None,
-                          en_cok: int = ADAY_EN_COK) -> KitapSozlugu:
+                          en_cok: int = ADAY_EN_COK,
+                          kaynak_kimligi: Optional[str] = None) -> KitapSozlugu:
     """Kitabın sözlüğünü hazırla: klasörde ``glossary_shared.tsv`` varsa
     onu YÜKLE (kullanıcının / TeX yolu çevirmeninin / önceki koşunun
     sözlüğü önceliklidir, üzerine yazılmaz); yoksa çıkar, çevir, yaz.
@@ -1393,23 +4433,71 @@ def kitap_sozlugu_hazirla(latex_govde: str, kaynak_dil: str, kitap_klasoru,
     yükleme; aday yoksa model hiç yüklenmez). Model kullanılamazsa ya da
     çeviri yarıda kalırsa dosya YAZILMAZ (sonraki koşu yeniden dener);
     o koşu için eldeki (curated) girdilerle devam edilir.
+
+    B3 (2026-11-11, K8): terim çevirisi her parti sonunda ara kayda
+    (``glossary_shared.tsv.yarim``; başında gövdenin kimliği) yazılır.
+    Kurulum kesilirse (iptal, çökme) sonraki koşu AYNI gövdede bitmiş
+    terimleri modele yeniden sormaz. Sözlük yazılınca ara kayıt silinir ve
+    sözlüğün kimliği (:data:`SOZLUK_KIMLIK_ADI`) yazılır.
     """
     dil = (kaynak_dil or "en").lower()
     yol = Path(kitap_klasoru) / SOZLUK_DOSYA_ADI
+    # A5 (2026-10-17): hangi kipte koşulduğu pipeline.log'a (sözlük-önce
+    # A/B ölçümünün kanıtı; translate_book istem açıkken bu işlevi çeviriden
+    # ÖNCE, kapalıyken SONRA çağırır).
+    logger.info("Kitap sözlüğü kipi: %s", istem_kipi_aciklamasi())
+    if baglam_denetimi_acik():
+        logger.info("Kitap sözlüğü: bağlam denetimi AÇIK (%s): karşılık, "
+                    "modelin cümle çevirisinde geçmiyorsa elenir.",
+                    BAGLAM_DENETIMI_ORTAM_DEGISKENI)
+    if kaynak_kimligi is None:
+        kaynak_kimligi = kitap_kaynak_kimligi(kitap_klasoru, latex_govde)
     if yol.is_file():
-        sozluk = KitapSozlugu.dosyadan_yukle(yol, dil)
-        logger.info("Kitap sözlüğü dosyadan yüklendi: %s (%d terim).",
-                    yol, len(sozluk))
-        return sozluk
+        # B3 (2026-11-11): sözlük başka bir kaynak için hazırlanmışsa ve
+        # kimse dokunmamışsa (modelin yazdığı hâliyle duruyorsa) kenara alınır
+        # ve yeniden kurulur; elle düzenlenmişse EZİLMEZ, kullanılır ve
+        # kullanıcı uyarılır.
+        durum = sozluk_kimligini_denetle(kitap_klasoru, kaynak_kimligi)
+        if durum.kenara_al:
+            kenar = _kullanilmayan_yol(yol.with_name(ONCEKI_SOZLUK_ADI))
+            try:
+                yol.replace(kenar)
+            except OSError as exc:
+                logger.warning("Kitap sözlüğü kenara alınamadı (%s): %s", yol, exc)
+            else:
+                logger.warning(durum.ileti + " Eski sözlük %s adıyla saklandı; "
+                               "sözlük yeniden kuruluyor.", kenar.name)
+        else:
+            if durum.ileti:
+                logger.warning(durum.ileti)
+            sozluk = KitapSozlugu.dosyadan_yukle(yol, dil)
+            logger.info("Kitap sözlüğü dosyadan yüklendi: %s (%d terim).",
+                        yol, len(sozluk))
+            if durum.kimlik is None:
+                # Kimliği olmayan (kullanıcının ya da TeX yolunun koyduğu, eski
+                # sürümün yazdığı) sözlük: bundan sonra bu kaynağa bağlanır,
+                # elle yapılmış sayılır (hiçbir zaman kendiliğinden kenara
+                # alınmaz).
+                sozluk_kimligi_yaz(kitap_klasoru, kaynak_kimligi,
+                                   olusturan=OLUSTURAN_BILINMIYOR)
+            return sozluk
 
     adaylar = aday_terimler(latex_govde, dil, en_cok=en_cok)
     girdiler: List[SozlukGirdisi] = []
+    rapor = SozlukRaporu(dil)
     cur: Dict[str, str] = {}
     if dil == "en":
         cur = curated if curated is not None else curated_terimleri()
         girdiler.extend(kitaptaki_curated(latex_govde, cur))
+        for g in girdiler:
+            rapor.giris(g.kaynak, g.hedef, kaynak_turu=KAYNAK_CURATED)
+        # Elle doğrulanmış terimin çekimli biçimi de adaydan düşer (aday
+        # artık sözlük biçiminde; yüzey biçimleri de karşılaştırılır).
         alinan = {g.kaynak.lower() for g in girdiler}
-        adaylar = [a for a in adaylar if a.terim.lower() not in alinan]
+        adaylar = [a for a in adaylar
+                   if a.terim.lower() not in alinan
+                   and not any(y.lower() in alinan for y, _n in a.yuzeyler)]
+    rapor.aday_sayisi = len(adaylar)
     logger.info("Kitap sözlüğü: %d aday terim (%s), %d curated terim.",
                 len(adaylar), dil, len(girdiler))
 
@@ -1421,19 +4509,58 @@ def kitap_sozlugu_hazirla(latex_govde: str, kaynak_dil: str, kitap_klasoru,
             logger.warning("Kitap sözlüğü: çeviri modeli açılamadı (%s); "
                            "sözlük bu koşuda yazılmadı.", exc)
             return KitapSozlugu(girdiler, dil)
+    ara_yol = ara_kayit_yolu(kitap_klasoru)
+    ara_kimlik = _ara_kayit_kimligi(latex_govde, dil)
+    onceki = ara_kayit_oku(ara_yol, ara_kimlik)
     try:
-        girdiler.extend(terimleri_cevir(adaylar, cevirmen, dil, curated=cur))
+        girdiler.extend(terimleri_cevir(
+            adaylar, cevirmen, dil, curated=cur, onceki=onceki,
+            parti_bitti=lambda k: ara_kayit_yaz(ara_yol, ara_kimlik, k),
+            rapor=rapor))
     except Exception as exc:
         logger.warning("Kitap sözlüğü: terim çevirisi yarıda kaldı (%s); "
-                       "sözlük bu koşuda yazılmadı.", exc)
+                       "sözlük bu koşuda yazılmadı (bitmiş terimler ara "
+                       "kayıtta, sonraki koşu modele yeniden sormaz).", exc)
         return KitapSozlugu(girdiler, dil)
+    # C2 (2026-11-11, B-11): sözlüğün kendi içindeki çelişkiler elenir; elenen
+    # terim "sözlükte yok" sayılır, rapora ve günlüğe yazılır. Anahtar terim
+    # (başlıkta geçen ya da en sık tek sözcüklü aday) sözlükte kalır;
+    # karşılığı değişen giriş raporda "turetme" alanıyla görünür.
+    turetilenler: list = []
+    anahtar = anahtar_terimler(adaylar, latex_govde, dil)
+    girdiler, celisenler = sozluk_ici_tutarlilik(
+        girdiler, dil,
+        anahtar_terimler=anahtar if ANAHTAR_TERIM_CELISKIDE_KALIR else None,
+        turetilenler=turetilenler)
+    for g, eski, etiket, aciklama in turetilenler:
+        rapor.girisi_turet(g.kaynak, g.hedef, eski, etiket, aciklama)
+    for g, neden, aciklama in celisenler:
+        rapor.girisi_ele(g.kaynak, neden, aciklama)
+    rapor.anahtar_terimleri_isle(anahtar)
+    rapor.gunluge_yaz()
     sozluk = KitapSozlugu(girdiler, dil)
     if len(sozluk):
+        # A5 (2026-10-17): terim çevirisi dakikalar sürebilir; bu arada
+        # kullanıcı (ya da TeX yolu) dosyayı koyduysa ÜZERİNE YAZILMAZ —
+        # kullanıcının sözlüğü önceliklidir ve yüklenir.
         try:
-            sozluk.tsv_yaz(yol)
-            logger.info("Kitap sözlüğü yazıldı: %s (%d terim).", yol, len(sozluk))
+            yazildi = tsv_yaz(yol, sozluk.girdiler, uzerine_yazma=False)
         except OSError as exc:
             logger.warning("Kitap sözlüğü yazılamadı (%s): %s", yol, exc)
+        else:
+            if yazildi:
+                logger.info("Kitap sözlüğü yazıldı: %s (%d terim).", yol,
+                            len(sozluk))
+                _ara_kaydi_sil(ara_yol)
+                sozluk_kimligi_yaz(kitap_klasoru, kaynak_kimligi,
+                                   olusturan=OLUSTURAN_MODEL)
+                rapor.yaz(kitap_klasoru)
+            else:
+                logger.warning("Kitap sözlüğü %s terim çevirisi sürerken "
+                               "oluşturulmuş; üzerine yazılmadı, o dosya "
+                               "yüklendi (kullanıcı sözlüğü önceliklidir).",
+                               yol)
+                return KitapSozlugu.dosyadan_yukle(yol, dil)
     return sozluk
 
 
@@ -1562,9 +4689,19 @@ def tutarlilik_bulgulari(sozluk: "KitapSozlugu", kaynak_govde: str,
 
     t_tok_onbellek: Dict[int, List[str]] = {}
 
+    buyuk_i_var = alt._buyuk_i_dagarcigi()[2]
+
     def _t_tok(j: int) -> List[str]:
         if j not in t_tok_onbellek:
-            t_tok_onbellek[j] = _tr_belirtecler(_tr_paragraf(j))
+            metin = _tr_paragraf(j)
+            if buyuk_i_var and "I" in metin:
+                # Karşılığın "İ" yerine "I" ile büyütülmüş yazımı ("Iyon
+                # Akımı") başka karşılık değildir: yazım kusurudur, sözlük
+                # geçişi onarır; burada "farklı karşılık" sayılmaz.
+                metin = _BUYUK_I_SOZCUK_RE.sub(
+                    lambda m: alt._buyuk_i_duzelt(m.group(0)) or m.group(0),
+                    metin)
+            t_tok_onbellek[j] = _tr_belirtecler(metin)
         return t_tok_onbellek[j]
 
     esit = len(k_ara) == len(t_ara)

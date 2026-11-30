@@ -2,7 +2,8 @@
 
 Üç kaynak birleşir:
 
-1. ``BUILTIN_SPECS``: kodla gelen motorlar (şimdilik hymt-7b).
+1. ``BUILTIN_SPECS``: kodla gelen motorlar (hymt2-7b varsayılan; hymt-7b
+   eski kurulumlar için kayıtlı).
 2. ``config/mt_engines.json``: kullanıcının eklediği adlı motorlar. Dosya
    yoksa sorun değil; bozuk/eksik girdiler pipeline'ı ASLA düşürmez — uyarı
    loglanır ve girdi atlanır. Builtin bir ad kullanıcı dosyasıyla EZİLEMEZ
@@ -37,7 +38,7 @@ import os
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, Dict, List, Optional, Tuple, Type
 
 from config.defaults import MT_HTTP_MAX_PARALLEL_LIMIT
 # Model kökü ve kullanıcı motor kayıtları veri kökünden türer (TASARIM F1):
@@ -58,6 +59,7 @@ from .contracts import (
     FLAVOR_GENERIC,
     FLAVOR_LMSTUDIO,
     FORMAT_CHAT,
+    FORMAT_HYMT,
     GGUF_SUFFIX,
     ID_PREFIX_SEP,
     ID_PREFIXES,
@@ -82,7 +84,19 @@ from .contracts import (
     BackendUnavailable,
     guess_format,
 )
-from .hymt import HYMTFormatEngine
+from .hymt import (
+    CARD_SAMPLING_KEYS,
+    HYMT2_7B_CARD_SAMPLING,
+    HYMT2_QUANT_VARIANTS,
+    HYMT_PROFILE_V2,
+    HYMT_PROFILES,
+    PROMPT_MODE_PIPELINE,
+    PROMPT_MODES,
+    SAMPLING_CARD,
+    SAMPLINGS,
+    HYMTFormatEngine,
+    guess_hymt_profile,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,13 +113,67 @@ ENGINE_FORMATS: Dict[str, Type[MTEngine]] = {
     "chat": ChatTemplateEngine,
 }
 
+# Sıra anlamlıdır: keşif listesi ve arayüz seçicisi yerleşikleri bu sırayla
+# gösterir (önerilen/varsayılan motor başta).
 BUILTIN_SPECS: Dict[str, EngineSpec] = {
+    # Hy-MT2 7B (A1, 17 Ekim 2026; önerilen ve varsayılan). HY-MT biçim
+    # ailesi + kartın tek kullanıcı mesajı (hymt.py). Mimari HY-MT 1.5 ile aynı
+    # (hunyuan_v1_dense, 32 katman, 8 KV başı, head_dim 128); MLX klasörü
+    # Hugging Face'teki bf16 ağırlıklar (mlx_lm doğrudan yükler).
+    # Claim: depo tencent/Hy-MT2-7B, lisans Apache-2.0; 1.8B/7B için önerilen
+    #   örnekleme temperature 0.7, top_p 0.6, top_k 20, repetition_penalty
+    #   1.05, max_tokens 4096 (card_sampling: belge + seçenek, varsayılan
+    #   çözümleme açgözlü kalır).
+    # Evidence: https://huggingface.co/tencent/Hy-MT2-7B/blob/9b0eb4e8f001def3e5ff6469a0ac96fdb39ec223/README.md
+    #   (license: apache-2.0; "Inference and Deployment"); generation_config.json
+    #   aynı revizyonda top_p 0.8 der (çelişki A1 raporunda).
+    # Date checked: 2026-10-17
+    "hymt2-7b": EngineSpec(
+        name="hymt2-7b",
+        format="hymt",
+        prompt_profile=HYMT_PROFILE_V2,
+        model_id="tencent/Hy-MT2-7B",
+        local_dir="hymt2-7b",
+        description="Hy-MT2 7B — Tencent çeviri modeli, Apache-2.0 (varsayılan)",
+        source="builtin",
+        card_sampling=dict(HYMT2_7B_CARD_SAMPLING),
+    ),
+    # Nicemli Hy-MT2 7B (B5, 11 Kasım 2026): 16 / 24 GB Mac için. bf16 ile aynı
+    # model, istem profili ve kart örneklemesi; ağırlık mlx-lm "affine"
+    # nicemlemesiyle kullanıcının makinesinde üretilir (hymt.convert_hint).
+    # Yalnız kuruluysa listelenir (LEGACY_BUILTINS); varsayılan DEĞİL. Kendi
+    # bellek havuzu vardır (nicemli çıktı bf16'nınkiyle aynı değildir).
+    # Kalite / hız farkı gerçek modelle ÖLÇÜLMEDİ; bellek hükmü formülden
+    # (core.hardware.mlx_quantized_weights_bytes).
+    "hymt2-7b-8bit": EngineSpec(
+        name="hymt2-7b-8bit",
+        format="hymt",
+        prompt_profile=HYMT_PROFILE_V2,
+        model_id="tencent/Hy-MT2-7B",
+        local_dir="hymt2-7b-8bit",
+        description="Hy-MT2 7B 8 bit — nicemlenmiş, 16–24 GB Mac için (deneysel)",
+        source="builtin",
+        card_sampling=dict(HYMT2_7B_CARD_SAMPLING),
+    ),
+    "hymt2-7b-4bit": EngineSpec(
+        name="hymt2-7b-4bit",
+        format="hymt",
+        prompt_profile=HYMT_PROFILE_V2,
+        model_id="tencent/Hy-MT2-7B",
+        local_dir="hymt2-7b-4bit",
+        description="Hy-MT2 7B 4 bit — nicemlenmiş, 16 GB Mac için (deneysel)",
+        source="builtin",
+        card_sampling=dict(HYMT2_7B_CARD_SAMPLING),
+    ),
+    # HY-MT 1.5 (eski kurulumlar için kayıtlı kalır; davranışı BİREBİR aynı:
+    # sistem ayraçlı istem, eksiz bellek havuzu). 17 Ekim 2026'dan beri
+    # varsayılan değil.
     "hymt-7b": EngineSpec(
         name="hymt-7b",
         format="hymt",
         model_id="tencent/HY-MT1.5-7B",
         local_dir="hymt-7b-mlx",
-        description="HY-MT1.5 7B — WMT25 şampiyonu (varsayılan)",
+        description="HY-MT1.5 7B — WMT25 şampiyonu",
         source="builtin",
     ),
 }
@@ -117,7 +185,56 @@ BUILTIN_SPECS: Dict[str, EngineSpec] = {
 # Değiştirmeden önce core/translator.py, latex_pipeline/translator.py ve
 # retranslator.py'deki motor varsayılanlarının da bu sabite bağlandığını
 # doğrula (denetim 24 Eyl 2026, Mercek 3 #4: 24 Eyl itibarıyla literal).
-DEFAULT_ENGINE = "hymt-7b"
+# 17 Ekim 2026 (A1): HY-MT 1.5 7B -> Hy-MT2 7B.
+DEFAULT_ENGINE = "hymt2-7b"
+
+# Çeviri belleğinde motor eki ALMAYAN tek motor (KARARLAR 8 + A1). Mevcut
+# kayıtlar (HY-MT 1.5, "<proje>" anahtarı) varsayılan motor HY-MT 1.5 iken
+# eksiz anahtarla yazıldı; varsayılan motor değişince bu kayıtlar Hy-MT2'ye
+# GÖRÜNMEMELİ (farklı model), hymt-7b ise onları görmeye devam etmeli. Bu
+# yüzden kural "varsayılan motor eksiz" değil "HY-MT 1.5 eksiz"dir; diğer her
+# motor "<proje>@<motor kimliği>" havuzunu kullanır. Anahtarı
+# core/translator.py (_memory_pool_key) kurar; core/memory.py'nin
+# memory_pool_key/memory_project_key'i için öneri: A1/oneri.patch.
+MEMORY_LEGACY_ENGINE = "hymt-7b"
+
+# Yalnız kuruluysa (klasörü models/ altında varsa) keşifte listelenen yerleşik
+# motorlar (A1, 17 Ekim 2026). HY-MT 1.5 eski kurulumlar için kayıtlıdır:
+# kimliği her zaman çözülür ve denetlenir (--mt-engine hymt-7b), ama kurulu
+# olmayan herkese "kurulu değil + dönüştürme komutu" satırıyla gösterilmez
+# (önerilen model artık Hy-MT2; HY-MT 1.5'in lisansı bölge kısıtlıdır).
+# Varsayılan motor her zaman listelenir (kurulu değilse nedeniyle).
+# B5 (11 Kasım 2026): nicemli Hy-MT2 kimlikleri de bu kümededir: kurulu olmayan
+# herkese "kurulu değil + dönüştürme komutu" satırı gösterilmez. Adın "LEGACY"
+# kalması tarihseldir: keşif (discovery._hidden_legacy) bu adı okur; anlamı
+# "yalnız kuruluysa listelenen yerleşikler"dir.
+QUANTIZED_BUILTINS = frozenset(HYMT2_QUANT_VARIANTS)
+LEGACY_BUILTINS = frozenset({"hymt-7b"}) | QUANTIZED_BUILTINS
+
+# Tam model bu Mac'e sığmadığında önerilen küçük sürüm: yerleşik motor kimliği ->
+# aynı modelin daha az bellek isteyen yerleşik sürümü. Keşif, "bu Mac'e sığmaz"
+# hükmünün yanına bu sürümü öneri olarak yazar; öneri yalnız küçük sürüm bu
+# Mac'e sığıyorsa verilir (discovery.smaller_variant_advice). Hy-MT2 7B'nin tam
+# sürümü en az 32 GB bellekli Mac ister; 16-24 GB Mac'te 8 bit sürüm önerilir.
+SMALLER_VARIANT: Dict[str, str] = {"hymt2-7b": "hymt2-7b-8bit"}
+
+# Yerleşik tam modelin yayımlanmış config.json'undaki, bellek hesabına giren
+# alanlar (core.hardware.dense_parameter_counts, kv_shape_from_hf_config,
+# mlx_quantized_weights_bytes girdisi). Model KURULU DEĞİLKEN "bu Mac'e sığar
+# mı" hükmü bunlarla, model inmeden verilir (keşif önerilecek sürümü seçer:
+# discovery.missing_model_advice). Kaynak: Hugging Face tencent/Hy-MT2-7B
+# config.json; kurulu kopyanın alanlarıyla birebir aynı olduğu 16 Kasım 2026'da
+# denetlendi (test bu bilgisayarda kuruluysa yeniden karşılaştırır). Kaydı
+# olmayan modelde hüküm verilmez (tahmin uydurulmaz).
+BUILTIN_MODEL_CONFIGS: Dict[str, Dict[str, Any]] = {
+    "hymt2-7b": {
+        "model_type": "hunyuan_v1_dense", "num_hidden_layers": 32,
+        "num_attention_heads": 32, "num_key_value_heads": 8, "hidden_size": 4096,
+        "head_dim": 128, "intermediate_size": 14336, "vocab_size": 128167,
+        "tie_word_embeddings": True, "use_qk_norm": True, "attention_bias": False,
+        "mlp_bias": False, "torch_dtype": "bfloat16",
+    },
+}
 
 # local_dir yalnızca models/ altında TEK dizin adı olabilir (path traversal
 # guard'ı: kullanıcı json'ı "../../.ssh" gibi bir yol veremez). Önekli
@@ -129,6 +246,9 @@ _USER_SPEC_KEYS = frozenset({
     "format", "model_id", "local_dir", "description", "languages", "strip_tokens",
     "backend", "model", "base_url", "path", "flavor", "options", "extra_body",
     "think", "chat_template_kwargs", "system_prompt", "raw",
+    # A1 (2026-10-17): HY-MT biçim ailesi profili ve ölçülecek seçenekler
+    # (yalnız açıkça yazılınca etkili; bkz. _parse_hymt_options)
+    "prompt_profile", "prompt_mode", "sampling", "card_sampling",
 })
 # options değer türleri (contracts.ENGINE_OPTION_KEYS ile aynı küme)
 _INT_OPTIONS = frozenset({"num_ctx", "n_ctx", "max_parallel", "n_gpu_layers", "seed"})
@@ -245,14 +365,40 @@ def _sources():
 # ---------------------------------------------------------------------------
 # Önekli kimlik ayrıştırma (TASARIM C.1)
 # ---------------------------------------------------------------------------
+def _guess_profile(name: str) -> str:
+    """HY-MT biçimi tahmin edilen adda istem profili (A1): Hy-MT2 adı -> "hymt2".
+
+    HY-MT dışı adlarda ve HY-MT 1.5 adlarında boş (bugünkü davranış AYNEN).
+    """
+    return guess_hymt_profile(name) if guess_format(name) == FORMAT_HYMT else ""
+
+
+def _format_and_profile(path: Path) -> Tuple[str, str]:
+    """``models/`` girdisinin biçimi ve HY-MT profili (B4 önerisi, 2026-11-11).
+
+    Keşifle AYNI kural (``discovery.model_format_hint``): ad YA DA üst veri
+    (GGUF ``general.name``, sohbet şablonundaki HY-MT belirteçleri). Adı
+    HY-MT demeyen resmî HY-MT dosyası da HY-MT istem biçimiyle açılır
+    (keşif kaydının ``format_guess``'i ile çözülen spec tutarlı olur).
+    Dosya yoksa ya da okunamazsa yalnız ad kuralı (bugünkü davranış).
+    """
+    try:
+        from . import discovery   # çağrı anında (modül özniteliği; döngü yok)
+        return discovery.model_format_hint(path)
+    except Exception:   # keşif yardımcısı yok/başarısız: bugünkü ad kuralı
+        return guess_format(path.name), _guess_profile(path.name)
+
+
 def _parse_mlx(engine_id: str, value: str) -> EngineSpec:
     if _is_single_segment(value):
         if value.lower().endswith(GGUF_SUFFIX):
             raise _bad_id(engine_id, "MLX kimliği klasör ister; .gguf dosyası için gguf: öneki")
         folder = value
         label = folder[:-len(_NOSYNC_SUFFIX)] if folder.endswith(_NOSYNC_SUFFIX) else folder
+        fmt, profile = _format_and_profile(Path(MODELS_DIR) / folder)
         return EngineSpec(
-            name=engine_id, format=guess_format(folder), local_dir=folder,
+            name=engine_id, format=fmt, local_dir=folder,
+            prompt_profile=profile,
             description=f"{label} · {BACKEND_LABELS[BACKEND_MLX]}",
             source=SPEC_SOURCE_ADHOC, backend=BACKEND_MLX,
         )
@@ -260,8 +406,10 @@ def _parse_mlx(engine_id: str, value: str) -> EngineSpec:
         path = resolve_allowed_path(value, engine_id=engine_id)
         label = path.name[:-len(_NOSYNC_SUFFIX)] if path.name.endswith(_NOSYNC_SUFFIX) \
             else path.name
+        fmt, profile = _format_and_profile(path)
         return EngineSpec(
-            name=engine_id, format=guess_format(path.name), path=str(path),
+            name=engine_id, format=fmt, path=str(path),
+            prompt_profile=profile,
             description=f"{label} · {BACKEND_LABELS[BACKEND_MLX]}",
             source=SPEC_SOURCE_ADHOC, backend=BACKEND_MLX,
         )
@@ -282,8 +430,10 @@ def _gguf_path(engine_id: str, value: str) -> Path:
 
 def _parse_gguf(engine_id: str, value: str) -> EngineSpec:
     path = _gguf_path(engine_id, value)
+    fmt, profile = _format_and_profile(path)
     return EngineSpec(
-        name=engine_id, format=guess_format(path.name), path=str(path),
+        name=engine_id, format=fmt, path=str(path),
+        prompt_profile=profile,
         description=f"{path.name} · {BACKEND_LABELS[BACKEND_LLAMACPP]}",
         source=SPEC_SOURCE_ADHOC, backend=BACKEND_LLAMACPP,
     )
@@ -391,6 +541,69 @@ def _parse_options(name: str, raw: Any) -> Dict[str, Any]:
                            name, value, MT_HTTP_MAX_PARALLEL_LIMIT, MT_HTTP_MAX_PARALLEL_LIMIT)
             value = MT_HTTP_MAX_PARALLEL_LIMIT
         out[key] = value
+    return out
+
+
+def _parse_hymt_options(name: str, raw: Dict[str, Any], fmt: str,
+                        backend: str) -> Dict[str, Any]:
+    """mt_engines.json'daki HY-MT ailesi alanları (A1): geçersiz değer uyarı + yok sayılır.
+
+    - ``prompt_profile``: "hymt1.5" | "hymt2" (yalnız format "hymt").
+    - ``prompt_mode``: hymt.PROMPT_MODES (yalnız Hy-MT2 profilinde etkili).
+    - ``sampling``: "greedy" | "card"; ``card_sampling`` verilmezse Hy-MT2
+      profilinde kartın 7B değerleri. Kart örneklemesi yalnız MLX arka ucunda
+      uygulanır (sunucu / llama.cpp için options.temperature / repeat_penalty).
+    Bu alanları içermeyen kayıt bugünkü gibi çözülür (hepsi boş).
+    """
+    out: Dict[str, Any] = {}
+    profile = raw.get("prompt_profile")
+    if profile is not None:
+        if fmt != FORMAT_HYMT:
+            logger.warning("mt_engines.json: '%s' prompt_profile yalnız format 'hymt' için, "
+                           "yok sayıldı", name)
+        elif profile not in HYMT_PROFILES:
+            logger.warning("mt_engines.json: '%s' prompt_profile '%s' geçersiz (geçerli: %s), "
+                           "yok sayıldı", name, profile, ", ".join(HYMT_PROFILES))
+        elif profile == HYMT_PROFILE_V2:
+            out["prompt_profile"] = HYMT_PROFILE_V2
+    mode = raw.get("prompt_mode")
+    if mode is not None:
+        if mode not in PROMPT_MODES:
+            logger.warning("mt_engines.json: '%s' prompt_mode '%s' geçersiz (geçerli: %s), "
+                           "yok sayıldı", name, mode, ", ".join(PROMPT_MODES))
+        else:
+            if out.get("prompt_profile") != HYMT_PROFILE_V2 and mode != PROMPT_MODE_PIPELINE:
+                logger.warning("mt_engines.json: '%s' prompt_mode yalnız prompt_profile "
+                               "'hymt2' ile etkili", name)
+            out["prompt_mode"] = mode
+    sampling = raw.get("sampling")
+    if sampling is not None:
+        if sampling not in SAMPLINGS:
+            logger.warning("mt_engines.json: '%s' sampling '%s' geçersiz (geçerli: %s), "
+                           "yok sayıldı", name, sampling, ", ".join(SAMPLINGS))
+        else:
+            out["sampling"] = sampling
+            if sampling == SAMPLING_CARD and backend != BACKEND_MLX:
+                logger.warning("mt_engines.json: '%s' sampling 'card' yalnız mlx arka ucunda "
+                               "uygulanır; sunucu / llama.cpp için options.temperature ve "
+                               "options.repeat_penalty kullanın", name)
+    card = raw.get("card_sampling")
+    if card is not None:
+        if not isinstance(card, dict):
+            logger.warning("mt_engines.json: '%s' card_sampling sözlük değil, yok sayıldı", name)
+        else:
+            picked: Dict[str, Any] = {}
+            for key, value in card.items():
+                ok = key in CARD_SAMPLING_KEYS and isinstance(value, (int, float)) \
+                    and not isinstance(value, bool) and value >= 0
+                if ok:
+                    picked[key] = value
+                elif not (isinstance(key, str) and key.startswith("_")):
+                    logger.warning("mt_engines.json: '%s' card_sampling '%s' geçersiz, "
+                                   "yok sayıldı", name, key)
+            out["card_sampling"] = picked
+    if out.get("prompt_profile") == HYMT_PROFILE_V2 and "card_sampling" not in out:
+        out["card_sampling"] = dict(HYMT2_7B_CARD_SAMPLING)
     return out
 
 
@@ -576,6 +789,7 @@ def _parse_user_spec(name: str, raw: object) -> Optional[EngineSpec]:
         think=think,
         system_prompt=flags.get("system_prompt", False),
         raw=flags.get("raw", False),
+        **_parse_hymt_options(name, raw, fmt, backend),
         **spec_kwargs,
     )
 

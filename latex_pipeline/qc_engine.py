@@ -58,10 +58,12 @@ import json
 import logging
 import math
 import re
+import bisect
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from latex_pipeline.patterns import (
     TRANSLATOR_NOTE_FOOTNOTE_OPEN_RE,
@@ -69,6 +71,7 @@ from latex_pipeline.patterns import (
     xref_label_alternation,
 )
 from latex_pipeline.kutu_onarim import ORTAM as _KUTU_ORTAMI
+from config.defaults import QC_LOSS_GATE_MARGIN, QC_MIN_SCORE
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +88,29 @@ def _lang_detect():
 
 
 _STRAY_DOLLAR_RE = re.compile(r"(?<!\\)\$")
+# A3 önerisi (2026-10-17, kalem 1): 29a çapa anahtarında display kapanışından
+# hemen önceki tek noktalama (Yol B onu display'in sonuna alıyor; ":" için
+# "{:}" biçimi; '\right.' görünmez ayracı noktalama değildir) ve kapanış
+# önündeki boşluk iki yanda da atılır.
+_ANCHOR_TRAILING_PUNCT_RE = re.compile(
+    r"\s*(?:(?:\{:\}|(?<!\\right)(?<!\\bigr)(?<!\\Bigr)(?<!\\biggr)(?<!\\Biggr)"
+    r"[.,;:])\s*)?(\\\]|\$\$)$")
+# B1 önerisi (2026-11-11, kalem 6): Yol B matematik içindeki düzyazıyı kapalı
+# tabloyla çeviriyor ("\\text{const.}" -> "\\text{sabit}",
+# latex_pipeline/yerel_dizgi.py). Metin komutlarının İÇERİĞİ 29a çapa
+# anahtarına girmez (iki yanda aynı kural): display çapa olmayı sürdürür.
+_ANCHOR_MATH_TEXT_RE = re.compile(
+    r"(\\(?:text|textrm|textit|textbf|textnormal|mbox|mathrm|operatorname)"
+    r"\s*)\{[^{}]*\}")
+# C1 önerisi (2026-11-11, dalga C; okuma bulgusu B-1): Yol B, display'den
+# sonra satır başında kalan Türkçe eki display'in SONUNA metin kipinde alıyor
+# ("x = y\\text{'dir.}"; latex_pipeline/yerel_display.py). İçeriği boşaltılmış
+# metin komutu kapanıştan hemen önceyse anahtara girmez (iki yanda aynı
+# kural): kaynağın "= \\text{const}" ile biten display'i de aynı anahtarı
+# verir, display çapa olmayı sürdürür.
+_ANCHOR_TRAILING_TEXT_RE = re.compile(
+    r"(?:\s*\\(?:text|textrm|textnormal|mbox)\s*\{\})+"
+    r"\s*(?:(?:\{:\}|[.,;:])\s*)?(\\\]|\$\$)$")
 
 
 def _clean_for_language(text: str) -> str:
@@ -122,6 +148,51 @@ def _clean_for_language(text: str) -> str:
 # kullanır.
 UNTRANSLATED_PARAGRAPH_CHARS = 200
 UNTRANSLATED_SENTENCE_CHARS = 100
+# Kesin çevrilmemiş cümle (yalnız yerel model yolu): çevrilmemiş sayılan satır
+# kaynak gövdede sözcüğü sözcüğüne AYNEN geçiyor ve bir cümle. Uzunluk eşiği
+# kısa satırı "muhtemelen çevrilmemiş" (medium) sayıyordu; uzun belgede o
+# düşüm ölçekle eriyor, kaynak dilde kalan liste maddesi ya da kısa paragraf
+# geçer karar alıyordu. Kaynakla aynı olan cümle belirsiz değildir: bulgu
+# critical olur ve düşümü uzunlukla ölçeklenmez (içerik kaybı sayılmaz,
+# kayıpsızlık defterine girmez). Cümle ölçütü, kaynak dilde bırakılması olağan
+# satırları dışarıda tutar: en az bu kadar sözcük, cümle sonu noktalaması ve
+# sözcüklerin en çok bu payı büyük harfle başlıyor (dizi adı, program adı,
+# kitap adı gibi her sözcüğü büyük harfli öbek cümle değildir; ölçülen üç
+# elle çeviri referansında kaynakla aynı kalan kısa satırların üçü de böyle).
+# Elle çeviri kipinde uygulanmaz: çevirmen bir cümleyi bilerek özgün dilinde
+# bırakabilir.
+UNTRANSLATED_CERTAIN_MIN_WORDS = 6
+UNTRANSLATED_CERTAIN_MAX_CAPITALIZED = 0.5
+_UNTRANSLATED_SENTENCE_END_RE = re.compile(r"[.!?…][\"'”’»)\]}]*\s*$")
+
+# C3 (B-17, 2026-11-11): çevrilmemiş tablo hücresi (``_check_untranslated_
+# table_cells``). Hücre kanıtı: kaynakta aynen geçen hücrede en az bu kadar
+# harfli bir sözcük; birim, büyük harfli kısaltma ve tek büyük harfle başlayan
+# sözcük (özel ad olabilir: "Saturn"; Almancada ve Türkçede aynı yazılan
+# "Beton") tek başına kanıt değildir.
+TABLE_CELL_MIN_WORD_CHARS = 3
+# Bütün tablo kararı: başlık satırında en az bir metin hücresi ve bütün metin
+# hücrelerinin en az bu payı kaynakta aynen duruyorsa (en az
+# TABLE_VERBATIM_MIN_CELLS metin hücresi) tablo çevrilmemiştir; büyük harfli
+# hücreler de sayılır ("Season & Barrels & Days"). Çevrilmiş tabloda başlık
+# çevrilir ve gövdedeki özel adlar payı bu eşiğe taşımaz.
+TABLE_VERBATIM_SHARE = 0.8
+TABLE_VERBATIM_MIN_CELLS = 3
+# Tablo hücresinde kanıt sayılmayan (≥ 3 harfli) birim simgeleri; daha kısa
+# birimler (km, kg, ч, с) sözcük eşiğinin altında kalır.
+# Kanıt sözcüğü ünlü taşımalı: "vdp", "pdv" gibi ünsüz dizileri matematik
+# artığıdır (JRD'de "∫vdp ∫pdv" hücresi). Roma rakamı ("xxiii") sayıdır.
+_TABLE_VOWEL_RE = re.compile(r"[aeiouyäöüàâéèêëîïôûùáíóúñåæøœаеёиоуыэюяєії]",
+                             re.IGNORECASE)
+_TABLE_ROMAN_RE = re.compile(r"^[ivxlcdm]+$", re.IGNORECASE)
+# Kod/tanımlayıcı hücresi ("python\_source", "\texttt{json}"): dil değildir.
+_TABLE_CODE_CELL_RE = re.compile(r"_|\\(?:texttt|verb|url|href|code)\b")
+_TABLE_UNIT_WORDS = frozenset({
+    "mol", "kcal", "atm", "bar", "psi", "rpm", "min", "sec", "khz", "mhz",
+    "ghz", "thz", "mpa", "kpa", "gpa", "hpa", "kwh", "mwh", "mbar", "mmhg",
+    "моль", "мин", "сек", "мпа", "кпа", "гпа", "кдж", "мдж", "квт", "мвт",
+    "атм", "об",
+})
 
 # F2-03: bağlantı belirteçleri — eskiden satırı dil denetiminden BÜTÜNÜYLE
 # muaf tutan desenin (https?://, doi.org/, DOI:, arXiv:) AYNISI; artık
@@ -162,6 +233,32 @@ _REFERENCE_NAME_PARTICLES = frozenset({
 # (yazar listesi + yıl). Daha uzun metin künye değil düzyazıdır.
 REFERENCE_MAX_CHARS = 600
 REFERENCE_YEAR_HEAD_CHARS = 200
+# A2 (2026-10-17): yazar listesi soyadı + BAŞ HARF(LER) biçiminde ve hemen
+# ardından parantezli yıl: "Banerjee A, Duflo E (2011) Poor economics ...",
+# "\item Kao Y-F, Vela Velupillai K, Zambelli S (2012) ...", "Hoffman M, de
+# Freitas N (2012) ...". Kaynakça başlığı dönüşümde düşünce bu satırlar
+# İngilizce akışta "çevrilmemiş" sayılıyordu (600 sayfalık bir TeX yolu
+# referans çevirisinde 117 bulgu). Baş harf zorunluluğu düzyazıyı dışarıda
+# tutar ("Smith and Jones (2019) showed that ..." eşleşmez).
+_REFERENCE_AUTHOR_RE_PART = (
+    r"[^\W\d_][\w'’\-]*(?:\s+[^\W\d_][\w'’\-]*){0,2}"  # soyadı ("van der Zander")
+    r"\s+[A-Z](?:[A-Z]|-[A-Z]){0,4}"                  # baş harf(ler): A, LA, Y-F
+    r"(?:\s+(?:Jr|Sr|II|III)\.?)?"                    # "Cox LA Jr"
+)
+_REFERENCE_AUTHOR_INITIALS_RE = re.compile(
+    r"(?:\\(?:bib)?item\b(?:\s*\[[^\]]*\])?\s*)?"
+    r"(?:" + _REFERENCE_AUTHOR_RE_PART + r"\s*,\s*)*"
+    + _REFERENCE_AUTHOR_RE_PART
+    # yıl, isteğe bağlı ay/gün: "(2011)", "(2016b)", "(2018 Nov 3)"
+    + r"\s*(?:,?\s*et\s+al\.?\s*)?\((?:1[5-9]|20)\d{2}[a-z]?\b[^()]{0,12}\)"
+)
+# Okuma listesi girdisi: "\item <eser adı> (Yazar, Yayınevi, 2016)" — eser
+# adında cümle sonu yok, parantezde en az iki virgül ve yıl. "(Smith, 2019)"
+# gibi tek virgüllü atıf eşleşmez.
+_REFERENCE_READING_LIST_RE = re.compile(
+    r"\\item\s+[^.!?]{3,200}?\s\((?:[^()]*,){2,}[^()]*"
+    r"\b(?:1[5-9]|20)\d{2}\)[.;]?\s*$"
+)
 
 
 def _looks_like_reference(text: str) -> bool:
@@ -528,6 +625,138 @@ def strip_translator_notes(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Puan: uzunluk ölçeği ve bütünlük tavanı (kulvar A2, 2026-10-17)
+# ---------------------------------------------------------------------------
+# Eski formül (100 - 15 x critical - 8 x high - 3 x medium - 1 x low) mutlak
+# düşümdü; kitap uzunluğuyla ölçeklenmediği için tam kitapta her çıktı 0
+# alıyor, çıkış 3 anlamsızlaşıyordu (107 ve 160 sayfalık TeX yolu referans
+# çevirileri 0). Yeni puan:
+#   * Ham puan (raporda ayrıca yazılır): eski formülün AYNISI.
+#   * Kaynak gövdesi SCORE_REFERENCE_WORDS sözcüğe kadar olan belgede puan
+#     ham puandır (kısa belgede hiçbir şey değişmez).
+#   * Daha uzun belgede düşümler f = SCORE_REFERENCE_WORDS / L ile küçülür
+#     (L: kaynak gövdenin doğal dil sözcüğü; kaynak yoksa çevirininki):
+#     puan bulgu YOĞUNLUĞUNU ölçer. SCORE_UNSCALED_CHECKS bulguları ve
+#     bölüm kaybı ölçeklenmez.
+#   * Bütünlük tavanı (yalnız uzun belgede): kaynak dilde kalan satırların
+#     sözcük payının her yüzdesi tavanı SCORE_UNTRANSLATED_POINTS_PER_PERCENT
+#     puan düşürür; ölçek gerçek kusuru (bir bölümün yarısı çevrilmemiş)
+#     sulandıramaz. Kısa belgede ham puan her çevrilmemiş paragrafı zaten
+#     tam (-15) cezalandırır.
+# Bulgu listesi ölçekten etkilenmez. Değerlerin kalibrasyonu
+# 17 Ekim 2026 külliyat ölçümünden (korpus: TeX yolu referans
+# çevirileri geçer; 3 çevrilmemiş paragraflı 20 sayfalık yerel model çıktısı,
+# yarısı kaynak dilde bırakılmış bölüm ve yer tutucu kalıntısı kalır).
+SCORE_DEDUCTION: Dict[str, float] = {
+    "critical": 15.0, "high": 8.0, "medium": 3.0, "low": 1.0,
+}
+# Referans uzunluk (kaynak sözcüğü). Korpusta teknik metin sayfa başına
+# ~240-260 doğal dil sözcüğü (matematik sayılmaz): ~3 sayfa. Bu boydan kısa
+# belgede puan eskisiyle aynıdır (mevcut testlerin belgeleri çok daha kısa).
+# Korpus taraması (A2/RAPOR.md): 500-800 aralığında yanlış karar yok;
+# 1000'de 160 sayfalık referans eşiğin altında kalıyor (88), 700'de 91,7.
+# 700, kısa yerel model çıktısını tavan olmadan da eşiğin altında tutar
+# (7 sayfalık Almanca çıktı: ölçek 0,68).
+SCORE_REFERENCE_WORDS = 700
+# Ölçeklenmeyen denetimler: her bulgu okurun gördüğü kesin bir boru hattı
+# kusurudur (yer tutucu kalıntısı = kaybolan formül/birim/atıf; istem
+# sızıntısı) ve sayıları belge uzunluğuyla "gürültü" gibi büyümez.
+SCORE_UNSCALED_CHECKS = frozenset({
+    "placeholder_orphans", "stash_placeholder_orphan",
+    "ner_placeholder_residue", "prompt_leakage",
+})
+# Kaynak dilde kalan sözcük payının her yüzdesi için tavandan düşülen puan:
+# %0,5 pay tavanı 90'a (bugünkü eşik) indirir.
+SCORE_UNTRANSLATED_POINTS_PER_PERCENT = 20.0
+
+
+# ---------------------------------------------------------------------------
+# Kayıpsızlık kapısı (kulvar B2, 2026-11-11)
+# ---------------------------------------------------------------------------
+# Çeviri her zaman KAYIPSIZDIR: gerçek içerik kaybı (ya da uydurulan içerik)
+# kitap uzunluğundan bağımsız olarak kapıyı düşürür. Uzunluk ölçeği bulgu
+# YOĞUNLUĞUNU ölçer; 160 sayfalık bir referansta sayıya dönmüş altı formül
+# yoğunlukla tartılıp 91,7 ile geçiyordu (A2/RAPOR.md, "kayıp tavanı").
+#   * Kayıp bulgusu = ``QCIssue.loss_kind`` dolu bulgu (``QCReport.losses``).
+#     Düşümü ÖLÇEKLENMEZ ve puan ``kayıp tavanı``nı (eşik - QC_LOSS_GATE_MARGIN)
+#     aşamaz: tek bir kayıp, başka hiçbir bulgu olmasa da çıkış 3 verir.
+#     İki giriş (translate_book.py, 2_derle.py) yalnız puana baktığı için
+#     ikisi de değişmeden doğru karar verir.
+#   * Her kayıp konumuyla raporlanır: bölüm (çevirideki en yakın başlık),
+#     çeviri satırı, kaynak satırı ve kaynak parçası (``qc_report.txt``,
+#     "KAYIPSIZLIK DENETİMİ" başlığı).
+#   * Sayfalama artıkları (sayfa numarası, sızmış üst bilgi, devam eden
+#     tablonun yinelenen başlığı, "devamı" etiketi, yalnız numaradan oluşan
+#     bölüm etiketi) AYRI sayılır (``QCReport.pagination_residue``), bulgu
+#     değildir, puanı ve kapıyı etkilemez.
+#   * Kanıt ilkesi: kapı yalnız kanıtı olan kaybı sayar (sayım açığı, dil
+#     bağımsız belirteçlerin yokluğu, formülün sayıya çökmesi). Kanıtı
+#     olmayan kuşku (ör. yalnız uzunluk oranı) eski bulgusuyla, ölçekli
+#     kalır: temiz çeviri yanlış alarmla düşürülmez.
+#   * Kurallar modelden bağımsızdır (Ek 1): hangi motorun ürettiğine değil,
+#     kaynağa göre neyin eksik ya da fazla olduğuna bakılır.
+LOSS_PARAGRAPH = "paragraf"
+LOSS_FORMULA = "formül"
+LOSS_FIGURE = "şekil"
+LOSS_TABLE = "tablo"
+# Düşen kod bloğu ya da kod bloğunun içinden düşen satır (kod çevrilmez;
+# paragraf yeniden çevirisiyle onarılmaz).
+LOSS_CODE = "kod bloğu"
+LOSS_FOOTNOTE = "dipnot"
+LOSS_CAPTION = "altyazı"
+LOSS_LIST_ITEM = "liste maddesi"
+LOSS_HEADING = "başlık"
+LOSS_PLACEHOLDER = "yer tutucu"
+LOSS_ADDED = "eklenen içerik"
+# C3 (2026-11-11): paragraftaki biçim komutu (italik, kalın) ya da parantez
+# içi açıklama düşmüş (bkz. ``_loss_structure``).
+LOSS_STRUCTURE = "biçim ya da açıklama"
+LOSS_KINDS: Tuple[str, ...] = (
+    LOSS_PARAGRAPH, LOSS_FORMULA, LOSS_FIGURE, LOSS_TABLE, LOSS_CODE,
+    LOSS_FOOTNOTE, LOSS_CAPTION, LOSS_LIST_ITEM, LOSS_HEADING, LOSS_STRUCTURE,
+    LOSS_PLACEHOLDER, LOSS_ADDED,
+)
+RESIDUE_PAGE_NUMBER = "sayfa numarası"
+RESIDUE_RUNNING_HEADER = "üst bilgi"
+RESIDUE_TABLE_HEADER = "yinelenen tablo başlığı"
+RESIDUE_CONTINUED = "devamı etiketi"
+RESIDUE_CHAPTER_LABEL = "bölüm etiketi"
+RESIDUE_KINDS: Tuple[str, ...] = (
+    RESIDUE_PAGE_NUMBER, RESIDUE_RUNNING_HEADER, RESIDUE_TABLE_HEADER,
+    RESIDUE_CONTINUED, RESIDUE_CHAPTER_LABEL,
+)
+# Kapıya giren hazır bulgular: bu denetimlerin CRITICAL/HIGH bulgusu okurun
+# gördüğü kesin kayıp ya da fazlalıktır (yer tutucu = geri konmamış formül,
+# birim ya da atıf; istem sızıntısı = kaynakta olmayan metin).
+LOSS_FROM_CHECK: Dict[str, str] = {
+    "placeholder_orphans": LOSS_PLACEHOLDER,
+    "stash_placeholder_orphan": LOSS_PLACEHOLDER,
+    "ner_placeholder_residue": LOSS_PLACEHOLDER,
+    "prompt_leakage": LOSS_ADDED,
+}
+# Kayıp bulgusunun adı. Bilinen bir ad ("Bilgi kaybı") yeniden kullanılır;
+# kayıp türü ``loss_kind`` alanında ve iletide durur.
+LOSS_CHECK_NAME = "information_loss"
+
+
+def _is_unscaled_issue(issue: "QCIssue") -> bool:
+    """Bulgunun düşümü uzunlukla ölçeklenmez mi?
+
+    ``SCORE_UNSCALED_CHECKS`` + bölüm (``\\chapter``) kaybı: çeviride bütün
+    bir bölüm yoksa bu belge düzeyinde tek bulgudur, uzun kitapta küçülmesi
+    kaybı sulandırırdı. B2: kayıpsızlık kapısının her bulgusu
+    (``loss_kind``) da ölçeklenmez.
+    """
+    if issue.check_name in SCORE_UNSCALED_CHECKS:
+        return True
+    if getattr(issue, "loss_kind", "") or getattr(issue, "unscaled", False):
+        return True
+    return (issue.check_name == "information_loss"
+            and issue.severity in ("critical", "high")
+            and issue.context.startswith("en_chapter="))
+
+
+# ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
 
@@ -543,6 +772,21 @@ class QCIssue:
     confidence: float     # 0.0 - 1.0 (how sure we are this is a real issue)
     fix_suggestion: str   # What to fix (regex pattern or replacement text)
     context: str          # Surrounding text for debugging
+    # B2 (2026-11-11), kayıpsızlık kapısı. ``loss_kind`` doluysa bulgu
+    # gerçek bir içerik kaybıdır (ya da uydurulan içerik): ``LOSS_KINDS``.
+    loss_kind: str = ""
+    source_line: int = 0       # kaynak gövdede satır (1 tabanlı; yoksa 0)
+    source_excerpt: str = ""   # kaynak parçası (kaybolan içerik)
+    chapter: str = ""          # çevirideki en yakın bölüm başlığı
+    # Kaybın kayıp denetimi hizalamasındaki yeri: kaynak ve çeviri gövdesinde
+    # kaybın bulunduğu paragraf(lar)ın satır aralığı (1 tabanlı, uçlar
+    # dahil; bilinmiyorsa (0, 0)). Kayıp onarımı bu aralığın kaynağını
+    # yeniden çevirtip çeviri aralığının yerine yazar (konum tahmini yok).
+    source_span: Tuple[int, int] = (0, 0)
+    target_span: Tuple[int, int] = (0, 0)
+    # Bulgunun düşümü belge uzunluğuyla ölçeklenmez (``_is_unscaled_issue``):
+    # tek başına kesin bir kusur (ör. kaynakla aynı kalmış cümle).
+    unscaled: bool = False
 
     @property
     def category(self) -> str:
@@ -556,11 +800,73 @@ class QCIssue:
 
 
 @dataclass
+class QCResidue:
+    """Çeviride bulunmayan ama içerik sayılmayan kaynak parçası (sayfalama
+    artığı). Bulgu değildir; ayrı sayılır, puanı ve kapıyı etkilemez."""
+
+    kind: str            # RESIDUE_KINDS
+    source_line: int     # kaynak gövdede satır (1 tabanlı)
+    source_excerpt: str  # kaynak parçası
+
+
+@dataclass
 class QCReport:
     """Aggregated quality control report."""
 
     issues: List[QCIssue] = field(default_factory=list)
-    score: float = 100.0  # 0-100
+    score: float = 100.0  # 0-100 (ölçekli; kapı ve raporun "Score:" satırı)
+    # A2 (2026-10-17): puanın bileşenleri (bkz. "Puan: uzunluk ölçeği").
+    raw_score: float = 100.0          # ölçeksiz eski formül
+    length_words: int = 0             # ölçekte kullanılan uzunluk (sözcük)
+    length_scale: float = 1.0         # f = min(1, SCORE_REFERENCE_WORDS / L)
+    untranslated_share: float = 0.0   # kaynak dilde kalan sözcük payı (0..1)
+    score_ceiling: Optional[float] = None  # puanı bağlayan tavan (yoksa None)
+    # B2 (2026-11-11): kayıpsızlık kapısı (bkz. "Kayıpsızlık kapısı").
+    pagination_residue: List[QCResidue] = field(default_factory=list)
+    loss_ceiling: Optional[float] = None   # kayıp varsa uygulanan tavan
+
+    @property
+    def losses(self) -> List[QCIssue]:
+        """Kapıyı düşüren bulgular: gerçek içerik kaybı ya da eklenen
+        içerik (``loss_kind`` dolu)."""
+        return [i for i in self.issues if i.loss_kind]
+
+    @property
+    def loss_gate_failed(self) -> bool:
+        """Kayıpsızlık kapısı düştü mü (en az bir kayıp bulgusu)?"""
+        return any(i.loss_kind for i in self.issues)
+
+    def loss_counts(self) -> Dict[str, int]:
+        """Kayıp türü -> sayı (``LOSS_KINDS`` sırasıyla, yalnız olanlar)."""
+        counts = Counter(i.loss_kind for i in self.issues if i.loss_kind)
+        ordered = {k: counts[k] for k in LOSS_KINDS if counts.get(k)}
+        for k, n in counts.items():
+            ordered.setdefault(k, n)
+        return ordered
+
+    def residue_counts(self) -> Dict[str, int]:
+        """Sayfalama artığı türü -> sayı."""
+        counts = Counter(r.kind for r in self.pagination_residue)
+        return {k: counts[k] for k in RESIDUE_KINDS if counts.get(k)}
+
+    def loss_summary(self) -> str:
+        """Tek satır Türkçe özet (rapor ve günlük)."""
+        def _fmt(counts: Dict[str, int]) -> str:
+            return ", ".join(f"{k} {n}" for k, n in counts.items())
+
+        losses = self.loss_counts()
+        n_loss = sum(losses.values())
+        if n_loss:
+            head = (f"Kayıpsızlık: KAPI GEÇMEDİ — {n_loss} kayıp "
+                    f"({_fmt(losses)})")
+        else:
+            head = "Kayıpsızlık: kayıp bulunmadı"
+        residue = self.residue_counts()
+        n_res = sum(residue.values())
+        if n_res:
+            head += (f" · sayfalama artığı {n_res} ({_fmt(residue)}; "
+                     "kapıyı düşürmez)")
+        return head
 
     @property
     def critical_count(self) -> int:
@@ -582,6 +888,31 @@ class QCReport:
     def auto_fixable_count(self) -> int:
         return sum(1 for i in self.issues if i.auto_fixable)
 
+    def score_breakdown(self) -> str:
+        """Tek satır Türkçe açıklama: ham puan, uzunluk ölçeği, tavan.
+
+        Ör. "Ham puan: 0/100 (ölçeksiz) · uzunluk ölçeği 0,03 (39117 kaynak
+        sözcüğü) · kaynak dilde kalan pay %0,4".
+        """
+        def _tr(x: float, nd: int) -> str:
+            return f"{x:.{nd}f}".replace(".", ",")
+
+        parts = [f"Ham puan: {self.raw_score:.0f}/100 (ölçeksiz)"]
+        if self.length_scale < 1.0:
+            parts.append(f"uzunluk ölçeği {_tr(self.length_scale, 3)} "
+                         f"({self.length_words} sözcük; referans "
+                         f"{SCORE_REFERENCE_WORDS})")
+        else:
+            parts.append(f"uzunluk ölçeği yok ({self.length_words} sözcük "
+                         f"<= {SCORE_REFERENCE_WORDS})")
+        parts.append("kaynak dilde kalan pay "
+                     f"%{_tr(100.0 * self.untranslated_share, 1)}")
+        if self.score_ceiling is not None:
+            parts.append(f"bütünlük tavanı {self.score_ceiling:.0f}")
+        if self.loss_ceiling is not None:
+            parts.append(f"kayıp tavanı {self.loss_ceiling:.0f}")
+        return " · ".join(parts)
+
     def print_summary(self) -> None:
         """Print a concise summary of the QC report."""
         print("=" * 60)
@@ -596,6 +927,11 @@ class QCReport:
             "F"
         )
         print(f"\n  Score: {self.score:.0f}/100 ({grade})")
+        # A2: ham (ölçeksiz) puan ve ölçeğin dayanağı. "Score:" satırının
+        # biçimi değişmez (parse_qc_report_summary onu okur).
+        print(f"  {self.score_breakdown()}")
+        # B2: kayıpsızlık özeti ("Score:" ve "Issues by check:" biçimi aynı).
+        print(f"  {self.loss_summary()}")
         print(f"  Total issues: {len(self.issues)}")
         print(f"    CRITICAL: {self.critical_count}")
         print(f"    HIGH:     {self.high_count}")
@@ -629,7 +965,56 @@ class QCReport:
                         ctx += "..."
                     print(f"           -> {ctx}")
 
+        self._print_loss_section()
         print("=" * 60)
+
+    # B2 (2026-11-11): qc_report.txt'te kayıpların ayrı başlığı. Biçimin
+    # okuyucusu ``parse_qc_report_losses`` (2_derle.py); birlikte değişir.
+    LOSS_SECTION_HEAD = "KAYIPSIZLIK DENETİMİ"
+    _LOSS_EXCERPT_CHARS = 160   # rapora yazılan kaynak parçası (karakter)
+    _RESIDUE_LIST_MAX = 40      # tek tek yazılan sayfalama artığı (kalanı sayı)
+
+    def _print_loss_section(self) -> None:
+        """Kayıpları konumlarıyla (bölüm, satır, kaynak parçası), sayfalama
+        artıklarını ayrı sayarak yaz. İkisi de yoksa bölüm yazılmaz."""
+        losses = self.losses
+        if not losses and not self.pagination_residue:
+            return
+
+        def _clip(text: str) -> str:
+            flat = " ".join(text.split())
+            cut = self._LOSS_EXCERPT_CHARS
+            return flat if len(flat) <= cut else flat[:cut] + "..."
+
+        print(f"\n  {self.LOSS_SECTION_HEAD}")
+        if losses:
+            print(f"  İçerik kaybı: {len(losses)} (kapı geçmez)")
+            ordered = sorted(losses, key=lambda i: (i.line_num, i.source_line))
+            for n, issue in enumerate(ordered, 1):
+                where = [f"çeviri satır {issue.line_num}"]
+                if issue.source_line:
+                    where.append(f"kaynak satır {issue.source_line}")
+                chapter = (f"Bölüm: {_clip(issue.chapter)} · "
+                           if issue.chapter else "")
+                print(f"    {n}. [{issue.loss_kind}] {chapter}"
+                      f"{' · '.join(where)}")
+                print(f"       {issue.message}")
+                if issue.source_excerpt:
+                    print(f"       Kaynak: {_clip(issue.source_excerpt)}")
+        else:
+            print("  İçerik kaybı: 0")
+        residue = self.pagination_residue
+        if residue:
+            counts = ", ".join(f"{k} {n}"
+                               for k, n in self.residue_counts().items())
+            print(f"  Sayfalama artığı: {len(residue)} (kapıyı düşürmez; "
+                  f"{counts})")
+            for item in residue[:self._RESIDUE_LIST_MAX]:
+                print(f"    - [{item.kind}] kaynak satır {item.source_line}: "
+                      f"{_clip(item.source_excerpt)}")
+            if len(residue) > self._RESIDUE_LIST_MAX:
+                print(f"    ... ve {len(residue) - self._RESIDUE_LIST_MAX} "
+                      "tane daha")
 
 
 # print_summary biçiminin okuyucusu (2026-09-25, dalga Q): 2_derle --json
@@ -666,6 +1051,49 @@ def parse_qc_report_summary(text: str, top: int = 3) -> Optional[dict]:
             checks.append({"check": cm.group(1), "count": int(cm.group(2))})
     checks.sort(key=lambda c: -c["count"])  # kararlı: eşitlikte rapor sırası
     return {"score": float(m.group(1)), "top": checks[:top]}
+
+
+_SUMMARY_LOSS_COUNT_RE = re.compile(
+    r"^\s*İçerik kaybı:\s*(\d+)", re.MULTILINE)
+_SUMMARY_RESIDUE_COUNT_RE = re.compile(
+    r"^\s*Sayfalama artığı:\s*(\d+)", re.MULTILINE)
+_SUMMARY_LOSS_ITEM_RE = re.compile(
+    r"^\s{4}\d+\.\s+\[([^\]]+)\]\s+(.*)$")
+
+
+def parse_qc_report_losses(text: str, top: int = 5) -> Optional[dict]:
+    """``QCReport.print_summary`` çıktısının "KAYIPSIZLIK DENETİMİ"
+    bölümünü okur (B2, 2026-11-11; 2_derle.py kullanır).
+
+    Döner: ``{"loss_count": int, "residue_count": int, "items": [{"kind",
+    "where", "message"}, ...]}`` (``items`` ilk *top* kayıp). Bölüm yoksa
+    (kayıp da artık da yok) sayılar 0, liste boş; rapor biçimi tanınmıyorsa
+    (skor satırı yok) ``None``.
+    """
+    if not _SUMMARY_SCORE_RE.search(text or ""):
+        return None
+    out = {"loss_count": 0, "residue_count": 0, "items": []}
+    head = text.find(QCReport.LOSS_SECTION_HEAD)
+    if head < 0:
+        return out
+    section = text[head:]
+    m = _SUMMARY_LOSS_COUNT_RE.search(section)
+    if m:
+        out["loss_count"] = int(m.group(1))
+    m = _SUMMARY_RESIDUE_COUNT_RE.search(section)
+    if m:
+        out["residue_count"] = int(m.group(1))
+    lines = section.splitlines()
+    for idx, line in enumerate(lines):
+        im = _SUMMARY_LOSS_ITEM_RE.match(line)
+        if not im:
+            continue
+        message = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+        out["items"].append({"kind": im.group(1), "where": im.group(2).strip(),
+                             "message": message})
+        if len(out["items"]) >= top:
+            break
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -967,6 +1395,16 @@ _PROPER_NOUN_RE = re.compile(
     r"(?:(?:Dr|Prof|Mr|Mrs|Ms)\.\s+)?"  # optional title
     r"(?:[A-Z][a-z]+(?:\s+(?:of|the|and|in|for|de|von|van|al)\s+)?){2,}"
 )
+# Özel ad denetiminde (``_check_name_ref_corruption`` Bölüm C) "of/the/in/
+# for" ile bağlanmış öbek ("Law of Universal Gravitation", "Theory of
+# Relativity", "Royal Society of London") bir yasa, kuram ya da kurum ADIDIR
+# ve Türkçeye çevrilmesi gerekir ("Evrensel Çekim Yasası"; yer adı da
+# yerelleşir: London -> Londra). Doğru çeviride kaynağın sözcükleri
+# bulunmadığı için bunlar özel ad bozulması sayılmaz. "and" ile bağlı öbek
+# ("Smith and Jones" gibi iki kişi adı da olabilir), kişi adı tanecikleri
+# (de/von/van/al) ve unvanlı adlar denetlenmeye devam eder.
+_DESIGNATION_CONNECTOR_RE = re.compile(r"\s(?:of|the|in|for)\s")
+_NAME_PARTICLE_RE = re.compile(r"\s(?:de|von|van|al)\s")
 
 # <<LATEX_N>> placeholder
 _LATEX_PLACEHOLDER_RE = re.compile(r"<<LATEX_\d+>>")
@@ -987,6 +1425,48 @@ _FORMULA_PLACEHOLDER_RE = re.compile(r"\[\[FORMULA_\d+\]\]")
 
 # @...@@ proper noun markers
 _PROPER_NOUN_MARKER_RE = re.compile(r"@[^@]+@@")
+
+# A2 (2026-10-17): yer tutucu kalıntısının GENEL deseni (kalem 4). Model yer
+# tutucunun gövdesini altı kaynak dilde ve Türkçede çevirebiliyor (FORMÜLA,
+# FÓRMULA, FORMULE, FORMEL, ФОРМУЛА…), ayraçları düşürebiliyor ya da bozuyor
+# ("[[ FÓRMULA 1 ]]", "«FORMULE_4»", "[UNITÀ_1]", "<< EINHEIT 5 >>"). Kanonik
+# biçimler eski desenlerde kalır (burada ikinci kez sayılmaz).
+#   * [[…]] ve ⟦…⟧: her harf düzeninde (LaTeX metninde başka anlamı yok).
+#   * <<…>> ve «…»: Fransız tırnağı da olabildiğinden yalnız BÜYÜK harfli ad
+#     ya da alt çizgili biçim.
+#   * Tek köşeli ayraç ve ayraçsız biçim: BÜYÜK harfli ad (en az 3 harf) +
+#     alt çizgi + sayı; ayraçsız boşluklu biçim ("FORMÜLA 0") yalnız bilinen
+#     yer tutucu adlarında (aşağıdaki küme; "BÖLÜM 3" sayılmaz).
+_PH_NAME = r"[^\W\d_]{2,24}"
+_PH_BRACKETED_RE = re.compile(
+    r"\[\[\s*(?P<n1>" + _PH_NAME + r")(?P<s1>[\s_\-]*)\d{1,4}\s*\]\]"
+    r"|⟦\s*(?P<n2>" + _PH_NAME + r")(?P<s2>[\s_\-]*)\d{1,4}\s*⟧"
+    r"|<<\s*(?P<n3>" + _PH_NAME + r")(?P<s3>[\s_\-]*)\d{1,4}\s*>>"
+    r"|«\s*(?P<n4>" + _PH_NAME + r")(?P<s4>[\s_\-]*)\d{1,4}\s*»"
+    r"|(?<!\[)\[(?P<n5>[^\W\d_]{3,24})_\d{1,4}\](?!\])"
+)
+_PH_BARE_RE = re.compile(
+    r"(?<![\w\\{])(?P<n>[^\W\d_]{3,24})(?P<sep>_|[ \t]+)\d{1,4}(?![\w}])")
+# Ayraçsız alt çizgili biçimde bilinmeyen ad en az bu kadar harf olmalı:
+# kısa büyük harfli kısaltmalar ("SPO_2" = SpO2, "ISO_9001") yer tutucu
+# değildir (160 sayfalık bir referans çeviride "SPO_2" yanlış alarmı).
+_PH_BARE_MIN_LETTERS = 5
+# Yer tutucu türlerinin (FORMULA, UNIT, REF, LATEX, TERM, CMD) altı kaynak
+# dildeki ve Türkçedeki adları (casefold); ayraçsız boşluklu biçim için.
+_PH_KNOWN_NAMES = frozenset({
+    "formula", "formül", "formüla", "formel", "formule", "fórmula",
+    "формула", "unit", "birim", "einheit", "unité", "unite", "unidad",
+    "unità", "unita", "единица", "ref", "pgref", "referans", "verweis",
+    "réf", "rif", "ссылка", "latex", "lateks", "латекс", "term", "terim",
+    "begriff", "terme", "término", "termine", "термин", "cmd", "komut",
+    "befehl", "commande", "comando", "команда",
+})
+# Bağımsız değişkeni anahtar/kod olan komutlar (içerikleri yer tutucuya
+# benzese de kalıntı değildir: \label{FIG_1}, \ref{EQ_2}).
+_PH_KEY_ARG_RE = re.compile(
+    r"\\(?:label|ref|eqref|pageref|autoref|cref|Cref|cite[a-zA-Z]*|"
+    r"includegraphics|input|include|url|href|texttt|path|nolinkurl)\*?"
+    r"\s*(?:\[[^\]]*\]\s*)?\{[^{}]*\}")
 
 # ASCII-corruption signature in a Turkish glossary value: an uppercase ASCII
 # 'I' sitting mid-word after a lowercase letter (e.g. "isinIm" for "ışınım",
@@ -1684,7 +2164,7 @@ class _SourceContext:
     """Bir kaynak gövdeden bir kez çıkarılan QC bağlamı (önbelleklenir)."""
 
     __slots__ = ("lang", "letter_runs", "norm_words", "word_count",
-                 "first_person")
+                 "first_person", "_trigrams")
 
     def __init__(self, source_body: str) -> None:
         ld = _lang_detect()
@@ -1708,6 +2188,19 @@ class _SourceContext:
             "ru" if lang == "cyrillic" else lang or "")
         self.first_person = (sum(1 for w in words if w in fp_words)
                              if fp_words else 0)
+        self._trigrams: Optional[frozenset] = None
+
+    def trigrams(self) -> frozenset:
+        """Kaynaktaki ardışık üç sözcüklük dizilerin kümesi (tembel; kaynak
+        başına bir kez). B2: öbek denetimi (kural 6) her çeviri sözcüğü için
+        kaynakta dizi arar; 1,4 MB'lık ``norm_words`` içinde alt dizgi
+        aramak yerine kümeye bakılır (600 sayfalık kitapta ölçülen fark:
+        dakikalar yerine milisaniyeler)."""
+        if self._trigrams is None:
+            words = self.norm_words.split()
+            self._trigrams = frozenset(
+                zip(words, words[1:], words[2:]))
+        return self._trigrams
 
     def is_first_person_voice(self) -> bool:
         """Kaynak birinci tekil şahısla mı yazılmış (yazar/anlatıcı sesi)?"""
@@ -1747,6 +2240,1691 @@ class _SourceContext:
 # QCEngine
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Kayıpsızlık kapısı: yardımcılar (2026-11-11)
+# ---------------------------------------------------------------------------
+# Sabitler 11 Kasım 2026 kalibrasyonunda ölçüldü
+# (13 TeX yolu referansı, 7 bozuk çıktı, gerçek yerel model çıktıları).
+
+_LOSS_HEADING_RE = re.compile(
+    r"^\s*\\(part|chapter|section|subsection|subsubsection|paragraph)\*?"
+    r"\s*(?:\[[^\]]*\])?\s*\{")
+_LOSS_TABULAR_RE = re.compile(
+    r"\\begin\{(?:tabular[xy]?\*?|longtable\*?|supertabular\*?|xltabular|"
+    r"tabu|longtabu)\}")
+_LOSS_CAPTION_RE = re.compile(
+    r"\\caption(?:of)?\*?\s*(?:\[[^\]]*\])?\s*\{")
+_LOSS_ITEM_RE = re.compile(r"\\item(?![A-Za-z])")
+_LOSS_GRAPHICS_RE = re.compile(
+    r"\\includegraphics\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}")
+_LOSS_FOOTNOTE_RE = re.compile(r"\\footnote(?:text)?\s*(?:\[[^\]]*\])?\s*\{")
+# Display matematik bloğu: \[...\] ("\\[2pt]" satır aralığı değildir),
+# satır başında açılan $$...$$ (satır ortasındaki "$a$$b$" yan yana iki satır
+# içi formüldür) ve denklem ortamları.
+_LOSS_DISPLAY_ENVS = ("equation", "align", "gather", "multline", "eqnarray",
+                      "flalign", "alignat", "displaymath")
+_LOSS_DISPLAY_RE = re.compile(
+    r"(?<!\\)\\\[(?P<a>.*?)(?<!\\)\\\]"
+    r"|(?m:^[ \t]*)\$\$(?P<b>.*?)(?<!\\)\$\$"
+    r"|\\begin\{(?P<env>" + "|".join(_LOSS_DISPLAY_ENVS) + r")(?P<star>\*?)\}"
+    r"(?P<c>.*?)\\end\{(?P=env)(?P=star)\}",
+    re.DOTALL)
+# Satır içi matematik TeX gibi soldan taranır (``_loss_inline_spans``): satır
+# içi formülün içindeki '$' her zaman kapatır, "$$" orada "kapat + yeni satır
+# içi formül aç" demektir. Sanitizer metin kipindeki Yunan harfini matematiğe
+# sarınca ardından gelen alt indisle bitişik iki formül oluşur
+# ("$\alpha$${}_{G0}$"); tek bir düzenli ifade bu çifti göremiyor, aradaki
+# düzyazıyı formül sanıyordu (doğru çeviride sahte "formül kaybı").
+_LOSS_INLINE_TOKEN_RE = re.compile(r"\\.|\$\$|\$|\n")
+_LOSS_PAREN_MATH_RE = re.compile(r"\\\((.+?)\\\)")
+_LOSS_MATH_NOISE_RE = re.compile(
+    r"\\(?:tag|label)\*?\{[^{}]*\}|\\(?:nonumber|notag)\b|(?<!\\)%[^\n]*")
+_LOSS_MATH_TAIL_RE = re.compile(r"(?:\{[.,;:]\}|[.,;:])+$")
+_LOSS_VERBATIM_RE = re.compile(
+    r"\\begin\{(lstlisting|verbatim\*?|Verbatim|minted)\}.*?\\end\{\1\}",
+    re.DOTALL)
+_LOSS_REF_RE = re.compile(
+    r"\\(?:cite[a-zA-Z]*\*?(?:\[[^\]]*\])*|(?:eq|page|auto|c|C)?ref\*?)"
+    r"\{([^{}]*)\}")
+# Sayıya çökmüş formül: display anahtarında tek başına duran 1-4 basamaklı
+# tam sayı (üst/alt simge, ondalık ya da daha uzun sayı parçası değil).
+_LOSS_COLLAPSE_INT_RE = re.compile(r"(?<![\w.,^_{\\])(\d{1,4})(?![\w.,])")
+# Çökmenin yerine geçtiği kaynak parçası gerçek matematik olmalı: iç ortam
+# ya da en az bu kadar karakterlik, komut içeren ifade.
+_LOSS_COLLAPSE_MIN_SOURCE = 12
+# Bir blokta en çok bu kadar çökmüş sayı aranır (iki matris yan yana: 2).
+_LOSS_COLLAPSE_MAX_INTS = 4
+_LOSS_COLLAPSE_FONT_RE = re.compile(
+    r"\\(?:mathbf|boldsymbol|bm|mathrm|mathit|mathsf|textbf|mathbb|mathcal)"
+    r"(?![A-Za-z])")
+
+
+def _loss_collapse_skeleton(key: str) -> str:
+    """Çökme karşılaştırması için iskelet: yazı tipi komutları, süslü
+    ayraçlar ve boşluk atılır (çevirmen "\\mathbf{K}" yerine "K" yazmış
+    olabilir)."""
+    return re.sub(r"[{}\s]", "", _LOSS_COLLAPSE_FONT_RE.sub("", key))
+
+
+def _loss_inline_spans(text: str) -> List[Tuple[int, int, str]]:
+    """Satır içi matematik: ``[(başlangıç, bitiş, içerik), ...]``.
+
+    ``$...$`` ve ``\\(...\\)`` soldan, TeX'in kuralıyla taranır: satır içi
+    formülün içinde '$' kapatır, "$$" kapatıp yeni bir satır içi formül açar
+    ("$a$$b$" iki formüldür). Metin kipinde "$$" display açar; aynı satırda
+    kapanan display atlanır, kapanmayan "$$" yok sayılır (satır başı ya da
+    çok satırlı display'i çağıran ``_LOSS_DISPLAY_RE`` ile önceden siler).
+    Satır içi formül satırı aşmaz: kapanmadan biten satırdaki açılış
+    bırakılır. Kaçışlı karakter (``\\$``) formül açmaz ve kapatmaz.
+    """
+    out: List[Tuple[int, int, str]] = []
+    open_at = -1
+    pos = 0
+    while True:
+        m = _LOSS_INLINE_TOKEN_RE.search(text, pos)
+        if m is None:
+            break
+        tok = m.group(0)
+        start = m.start()
+        pos = m.end()
+        if tok == "\n":
+            open_at = -1
+            continue
+        if open_at >= 0:
+            if tok[0] == "\\":
+                continue
+            body = text[open_at + 1:start]
+            if body:
+                out.append((open_at, start + 1, body))
+            open_at = start + 1 if tok == "$$" else -1
+            continue
+        if tok == "\\(":
+            pm = _LOSS_PAREN_MATH_RE.match(text, start)
+            if pm is not None:
+                out.append((start, pm.end(), pm.group(1)))
+                pos = pm.end()
+            continue
+        if tok[0] == "\\":
+            continue
+        if tok == "$$":
+            close = _loss_display_close(text, pos)
+            if close >= 0:
+                pos = close
+            continue
+        open_at = start
+    return out
+
+
+def _loss_display_close(text: str, pos: int) -> int:
+    """*pos*'tan sonra aynı satırda kapanan "$$"nin sonrası; yoksa -1."""
+    while True:
+        m = _LOSS_INLINE_TOKEN_RE.search(text, pos)
+        if m is None or m.group(0) == "\n":
+            return -1
+        pos = m.end()
+        if m.group(0) == "$$":
+            return pos
+
+
+def _loss_inline_sub(text: str, repl: str) -> str:
+    """Satır içi matematiği *repl* ile değiştir (``_loss_inline_spans``)."""
+    spans = _loss_inline_spans(text)
+    if not spans:
+        return text
+    parts: List[str] = []
+    last = 0
+    for start, end, _body in spans:
+        parts.append(text[last:start])
+        parts.append(repl)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+# Paragrafın dil bağımsız belirteçleri: düzyazıdaki sayılar. Binlik/ondalık
+# ayraç atılır ("4,000" = "4.000" = "4000", "0.5" = "0,5" -> "05"); imzası
+# _LOSS_NUMBER_MIN_DIGITS basamaktan kısa sayı belirteç değildir: Türkçe
+# çeviri küçük sayıları yazıyla verir ("Chapter 10" -> "Onuncu bölüm"; 600
+# sayfalık referansta ölçüldü), üç basamaklı sayı, yıl ve ondalık ise
+# rakamla kalır. Matematik ve adresler sayılmaz: TeX yolunda çevirmen
+# formülü onarır (OCR indisi), boru hattı çıplak adresi bağlantıya çevirir.
+_LOSS_NUMBER_RE = re.compile(r"(?<![\w\\])\d[\d.,]*\d")
+_LOSS_NUMBER_MIN_DIGITS = 3
+_LOSS_URL_RE = re.compile(r"(?:https?://|www\.)\S+|\bdoi:\s*\S+",
+                          re.IGNORECASE)
+# İmzası bu kadar uzun sayı, çevirideki sayıların bitişik akışında da aranır
+# (gruplama farkı: "0.5,0.9" ile "0,5; 0,9").
+_LOSS_NUMBER_STREAM_MIN = 4
+# Belirteçlerinin en az bu oranı çevirinin BAŞKA bir paragrafında bir arada
+# duruyorsa içerik düşmemiş, yer değiştirmiştir (hizalama oraya ulaşamadı).
+_LOSS_TOKEN_MOVED_RATIO = 0.6
+_LOSS_TOKEN_STRIP_RE = re.compile(
+    r"\\(?:includegraphics|label|ref|eqref|pageref|autoref|cref|Cref|cite"
+    r"[a-zA-Z]*|url|href|hypertarget|hyperlink|bibitem)\*?"
+    r"(?:\[[^\]]*\])*\{[^{}]*\}")
+# Belirteç kanıtı: paragrafın en az bu kadar ayrı belirteci olmalı ve
+# bunların en çok bu oranı çevirideki pencerede bulunmalı (3 belirteçte 0,
+# 4-7'de 1, 8-11'de 2 ...). Pencere: hizalanan boncuk ± bu kadar boncuk.
+_LOSS_TOKEN_MIN = 3
+_LOSS_TOKEN_MAX_FOUND_RATIO = 0.25
+_LOSS_TOKEN_WINDOW = 3
+# Display formülün korunup korunmadığı: anahtarının en az bu oranı çevirideki
+# penceredeki matematikte eşleşiyorsa (birleştirilmiş ya da satır içine
+# alınmış) formül yerindedir.
+_LOSS_MATH_COVERAGE = 0.7
+_LOSS_MATH_MATCH_MIN = 4       # sayılan en kısa ortak parça (karakter)
+_LOSS_MATH_WINDOW = 2
+# Blok sayısı açığının bulunduğu yerin çevresinde aday aranan boncuk sayısı.
+_LOSS_MATH_LOCATE_RADIUS = 8
+# Satır içi formül (yalnız yerel model yolu): yer tutucudan AYNEN geri
+# yazılır; bu boydan kısa belirteç (tek harf, "x") başka formülün parçası
+# olarak her yerde geçer, yokluğu kanıt sayılmaz.
+_LOSS_INLINE_MIN_CHARS = 3
+_LOSS_INLINE_FUZZY = 0.75      # onarılmış (az değişmiş) formül eşiği
+_LOSS_INLINE_FUZZY_MIN_CHARS = 8   # bundan kısa formülde onarım aranmaz
+# Denge penceresi: metin bir display formülün öbür yanına taşınabilir
+# (paragraf, formül, "burada ..." paragrafı: iki boncuk uzak). Gerçek Hy-MT2
+# çıktısında ölçüldü: ± 1 boncukta taşınan "$\vec{F}$" kayıp görünüyordu.
+_LOSS_INLINE_WINDOW = 2
+# C3 (2026-11-11): paragraf düzeyinde biçim komutu ve parantez içi açıklama
+# (``retranslator.latex_yapi_ogeleri``). Sayılan türler (``retranslator.
+# YAPI_ITALIK``/``YAPI_KALIN``/``YAPI_PARANTEZ``): italik
+# (\\textit/\\emph/\\textsl; kısaltma italiği hariç), kalın (\\textbf) ve
+# parantez içi açıklama (rakamsız, en az üç harfli). Başvuru/atıf
+# ``_loss_inline``'ın, dipnot ``_loss_counted``'ın işidir. Denge penceresi
+# satır içi formülünkiyle aynı gerekçeyle ± 2 boncuk: Türkçe söz dizimi
+# açıklamayı cümlenin öbür yanına, metin de bir display formülün öbür
+# yanına taşıyabilir.
+_LOSS_STRUCTURE_WINDOW = 2
+# Rapor: kaynak paragraftaki yapıların en çok bu kadarı gösterilir.
+_LOSS_STRUCTURE_SHOW = 4
+# Parantez içi açıklamanın sözcük sınırı (``retranslator.
+# YAPI_PARANTEZ_EN_COK_SOZCUK``) KAYNAKTA terim parantezini seçer. Aynı terimin
+# Türkçe karşılığı sınırı aşabilir ("(finite-thrust maneuver)" ->
+# "(sınırlı itiş manevrası)"); çeviride sınırı aşan parantez de VARDIR. Bu
+# yüzden sınırı aşan parantezler ayrı anahtarda sayılır ve açık şöyle
+# hesaplanır: çevirideki uzun parantezler önce kaynaktaki uzun parantezlerin
+# (ara söz) karşılığı sayılır, artanı kısa terim parantezinin uzamış
+# karşılığıdır. Böylece kısa terimi düşürüp uzun ara sözü parantezde bırakan
+# çeviri yine kayıp verir.
+_LOSS_LONG_PAREN = "uzun parantez"
+# Kaynakta Latince kısaltmayla başlayan parantez ("(e.g., …)", "(i.e. …)")
+# sayılmaz (Türkçede çoğunlukla ", yani …" ara sözü olur). Çeviride parantez
+# olarak kalırsa Türkçe karşılığıyla başlar; böyle UZUN parantez de uzun
+# sayılmaz, yoksa kaynakta karşılığı olmayan "fazla" uzun parantez komşu
+# paragraftaki gerçek bir açığı kapatırdı (saklı bir yerel model koşusunda
+# "(örneğin, …)" komşu altyazıdaki düşmüş parantezi örtüyordu). Kısa sayım
+# değişmez: "(yani \textit{…})" eskisi gibi sayılır.
+_LOSS_TR_ABBREV_PAREN_RE = re.compile(
+    r"^\s*(?:\\(?:textit|emph|textsl)\s*\{\s*)?"
+    r"(?:örneğin|ör\.|yani|krş\.|karş\.)", re.IGNORECASE)
+
+
+def _loss_paren_items(text: str) -> Tuple[List[str], int]:
+    """Parantez içi açıklamalar: ``(kısa öğelerin içleri, uzun sayısı)``
+    (kurallar :func:`_loss_paren_counts`'ta)."""
+    if "(" not in text:
+        return [], 0
+    from latex_pipeline import retranslator as _rt
+
+    flat = _rt._matematigi_maskele(text)
+    short: List[str] = []
+    longer = 0
+    for m in re.finditer(r"(?<!\\)\(", flat):
+        end = _rt._grup_sonu(flat, m.start(), "(", ")")
+        inner = text[m.start() + 1:end]
+        if (any(ch.isdigit() for ch in inner)
+                or _rt._harf_sayisi(inner) < _rt.YAPI_PARANTEZ_EN_AZ_HARF
+                or _rt._PARANTEZ_KISALTMA_RE.match(inner)
+                or _rt._PARANTEZ_KIMLIK_RE.search(inner)):
+            continue
+        if (_rt._PARANTEZ_BICIM_RE.search(inner)
+                or len(inner.split()) <= _rt.YAPI_PARANTEZ_EN_COK_SOZCUK):
+            short.append(inner)
+        elif not _LOSS_TR_ABBREV_PAREN_RE.match(inner):
+            longer += 1
+    return short, longer
+
+
+def _loss_paren_counts(text: str) -> Tuple[int, int]:
+    """Parantez içi açıklama sayısı: ``(kısa, uzun)``. Kısa sayım ``retranslator.
+    latex_yapi_ogeleri``nin parantez sayımıyla AYNIDIR (rakamlı, kısa,
+    Latince kısaltmayla başlayan ve kimlik taşıyan parantez ile matematiğin
+    içi sayılmaz; biçim komutu taşıyan ya da sözcük sınırını aşmayan parantez
+    kısadır). Uzun sayım sınırı aşanlardır; Türkçe kısaltma karşılığıyla
+    başlayan uzun parantez sayılmaz."""
+    short, longer = _loss_paren_items(text)
+    return len(short), longer
+
+
+def latex_yapi_sayimi_iki_yan(text: str) -> Counter:
+    """Kaynak ya da çeviri metninin yapı sayımı: ``retranslator.
+    latex_yapi_sayimi`` türleri; parantez içi açıklama kısa (sözcük
+    sınırında) ve uzun (``_LOSS_LONG_PAREN``) olarak ayrı sayılır (iki yanda
+    aynı kural; açığı :func:`latex_yapi_eksigi_sayim` hesaplar)."""
+    from latex_pipeline.retranslator import YAPI_PARANTEZ, latex_yapi_sayimi
+
+    counts = latex_yapi_sayimi(text)
+    counts.pop(YAPI_PARANTEZ, None)
+    short, longer = _loss_paren_counts(text)
+    if short:
+        counts[YAPI_PARANTEZ] = short
+    if longer:
+        counts[_LOSS_LONG_PAREN] = longer
+    return counts
+
+
+def latex_yapi_eksigi_sayim(source: Counter, translated: Counter) -> Counter:
+    """İki yapı sayımından (``latex_yapi_sayimi_iki_yan``) kaynağa göre
+    çeviride EKSİK olanlar: tür -> adet. Fazlası serbesttir; uzun
+    parantezlerin hesabı ``_LOSS_LONG_PAREN`` notunda."""
+    from latex_pipeline.retranslator import YAPI_PARANTEZ
+
+    src = Counter(source)
+    out = Counter(translated)
+    src_long = src.pop(_LOSS_LONG_PAREN, 0)
+    out_long = out.pop(_LOSS_LONG_PAREN, 0)
+    if out_long > src_long:
+        out[YAPI_PARANTEZ] += out_long - src_long
+    return src - out
+
+
+def latex_yapi_eksigi(source: str, translated: str) -> Dict[str, int]:
+    """*source*'taki LaTeX yapılarından (biçim komutu, başvuru, atıf, dipnot,
+    etiket, bağlantı, parantez içi açıklama) *translated*'da EKSİK olanlar:
+    tür -> eksik adet (boş = kayıp yok). Kayıp kapısı ve yeniden çeviri
+    kabulü aynı sayımı kullanır; içeriği çeviride parantez dışında duran
+    açıklama eksik sayılmaz (:func:`_loss_paren_deficit_evidence`)."""
+    deficit = latex_yapi_eksigi_sayim(latex_yapi_sayimi_iki_yan(source),
+                                      latex_yapi_sayimi_iki_yan(translated))
+    _loss_paren_deficit_evidence(deficit, source, source, translated)
+    return dict(deficit)
+
+
+# Parantez içi açıklama çeviride cümleye katılabilir: "the main harbour
+# (Valdora)" -> "ana liman olan Valdora", "the (constant) values" -> "sabit
+# değerler". Parantez kalkar, içerik yerindedir; parantez SAYISI bunu kayıp
+# sayıyordu (gerçek bir yerel model çıktısında 4 yanlış alarm: özel ad,
+# tek sözcüklük açıklama, tablo altyazısındaki açıklama). Kural: eksik
+# sayılan açıklamalar, içeriği çeviride parantez dışında da bulunmayan
+# öğelerin sayısına indirilir. Kanıt sayıma dayalıdır: öğedeki her içerik
+# sözcüğü kaynak bölgede kaç kez geçiyorsa çeviri bölgesinde o kadar
+# karşılık bulunmalıdır (sözcük paragrafın başka yerinde de geçiyorsa o kadar
+# karşılık aranır; yoksa gerçek düşme gizlenirdi).
+# * Kimlik belirteci (kısaltma "GEO", büyük harfle başlayan ad "Valdora"):
+#   çeviride aynen kalır, Türkçe ek alabilir ("GEO'nun"); her kaynak dilde.
+#   Kısaltma yalnız böyle kanıtlanır (sözlükteki küçük harfli karşılığı
+#   başka bir sözcükle karışır).
+# * Sıradan sözcük (yalnız İngilizce kaynakta; kaynak dil, bölgedeki işlev
+#   sözcüklerinden saptanır): genel İngilizce-Türkçe sözlüğün
+#   (``core.dictionary_loader``) ilk ``_LOSS_PAREN_DICT_SENSES`` tek
+#   sözcüklük karşılığından birinin kökü çeviride geçmeli. İşlev sözcükleri
+#   ("the", "of") kanıt istemez; içerik sözcüğü olmayan öğe kanıtlanamaz.
+#   Sözlük yoksa (paketli uygulama, açık depo) ya da okunamazsa kanıt
+#   yoktur: eski davranış (kayıp).
+# Sözlükteki karşılıklar anlam sırasıyla değil kayıt sırasıyla gelir; ilk
+# dördü gerçek olgulardaki karşılığı kapsıyor ("constant" -> sabit, "ram" ->
+# koç, "definition" -> tanım), daha fazlası rastlantı eşleşmesini artırır.
+_LOSS_PAREN_DICT_SENSES = 4
+# Kök en az bu kadar harf: daha kısa kök ("ay", "su") başka sözcüklerin
+# başında rastlantıyla geçer.
+_LOSS_PAREN_ROOT_MIN = 3
+# Fiil karşılığının mastar eki atılır ("vurmak" -> "vur").
+_LOSS_PAREN_INFINITIVE = ("mak", "mek")
+# Kök sonundaki sert ünsüz ek alınca yumuşar ("kitap" -> "kitabı").
+_LOSS_PAREN_SOFTEN = {"p": "b", "ç": "c", "t": "d", "k": "ğ"}
+_LOSS_PAREN_WORD_RE = re.compile(r"[^\W\d_]+")
+# Yüklenen sözlük dizini (None: henüz yüklenmedi; boş: yok ya da okunamadı).
+_LOSS_PAREN_DICT: Optional[Dict[str, Tuple[str, ...]]] = None
+_LOSS_PAREN_DICT_LOCK = threading.Lock()
+
+
+def _loss_paren_dictionary_read(path) -> Dict[str, Tuple[str, ...]]:
+    """Genel sözlük dosyasından İngilizce sözcük (küçük harf) -> ilk
+    ``_LOSS_PAREN_DICT_SENSES`` tek sözcüklük Türkçe karşılık (küçük harf,
+    kayıt sırasıyla). Dosya satır satır okunur: ``DictionaryLoader``
+    bütün kayıtları belleğe alır (1,46 milyon kayıtta ~1 GB tepe artış),
+    burada yalnız bu dizin tutulur (~60 MB). Dosya yoksa ya da okunamazsa
+    boş sözlük."""
+    out: Dict[str, List[str]] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                rec = line.strip()
+                if rec.startswith("["):
+                    rec = rec[1:].lstrip()
+                if rec.endswith("]"):
+                    rec = rec[:-1].rstrip()
+                rec = rec.rstrip(",").rstrip()
+                if not rec.startswith("{"):
+                    continue
+                try:
+                    item = json.loads(rec)
+                except ValueError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                word = str(item.get("word") or "").strip().lower()
+                sense = str(item.get("tr") or "").strip().lower()
+                if (not word or not sense or sense == word
+                        or not _LOSS_PAREN_WORD_RE.fullmatch(sense)):
+                    continue
+                senses = out.setdefault(word, [])
+                if len(senses) < _LOSS_PAREN_DICT_SENSES \
+                        and sense not in senses:
+                    senses.append(sense)
+    except (OSError, UnicodeDecodeError):
+        return {}
+    return {w: tuple(s) for w, s in out.items()}
+
+
+def _loss_paren_dictionary() -> Dict[str, Tuple[str, ...]]:
+    """Süreçte bir kez, ilk gerektiğinde yüklenen sözlük dizini."""
+    global _LOSS_PAREN_DICT
+    if _LOSS_PAREN_DICT is None:
+        with _LOSS_PAREN_DICT_LOCK:
+            if _LOSS_PAREN_DICT is None:
+                import time
+                started = time.perf_counter()
+                try:
+                    from core.dictionary_loader import DictionaryLoader
+                    path = DictionaryLoader().dictionary_path
+                except Exception:   # paket ya da modül yok: kanıt yok
+                    path = None
+                index = (_loss_paren_dictionary_read(path)
+                         if path is not None else {})
+                logger.debug("Parantez kanıtı sözlüğü: %d sözcük, %.1f sn",
+                             len(index), time.perf_counter() - started)
+                _LOSS_PAREN_DICT = index
+    return _LOSS_PAREN_DICT
+
+
+def _loss_paren_plain(text: str) -> str:
+    """Matematik örtülü, komut adları atılmış metin (sözcük taraması)."""
+    from latex_pipeline.retranslator import _matematigi_maskele
+    return re.sub(r"\\[A-Za-z@]+\*?", " ", _matematigi_maskele(text))
+
+
+def _loss_paren_roots(senses: Tuple[str, ...]) -> Set[str]:
+    """Türkçe karşılıkların katlanmış kökleri (ek almış biçimi önekle
+    yakalamak için)."""
+    roots: Set[str] = set()
+    for sense in senses:
+        root = _fold_ci(sense).lower()
+        if (root.endswith(_LOSS_PAREN_INFINITIVE)
+                and len(root) - 3 >= _LOSS_PAREN_ROOT_MIN):
+            root = root[:-3]
+        if len(root) < _LOSS_PAREN_ROOT_MIN:
+            continue
+        roots.add(root)
+        soft = _LOSS_PAREN_SOFTEN.get(root[-1])
+        if soft:
+            roots.add(root[:-1] + soft)
+    return roots
+
+
+# Model sondası (yalnız "Yerel model ile çevir"). Genel sözlük paketli
+# uygulamada ve açık depoda yoktur; İngilizce dışındaki kaynak dillerde de
+# sıradan sözcüklü açıklamanın içeriği sözlükle kanıtlanamaz. Boru hattı bu
+# yüzden kendi çevirmenini sonda olarak kurar (``parantez_sondasi_kur``):
+# kanıtlanamayan açıklamanın içi modele TEK BAŞINA çevirtilir; çevirinin her
+# içerik sözcüğünün kökü çeviri bölgesinde, açıklamanın sözcüklerinin kaynak
+# bölgede en çok geçtiği kadar bulunursa içerik yerindedir (sayıma dayalı;
+# sözcük paragrafın başka yerinde de geçiyorsa o kadar karşılık aranır).
+# Kısaltma sondalanmaz: kökü önekle başka sözcüğe karışır ("GEO" ->
+# "geometrik"); yalnız aynen geçişiyle kanıtlanır. Sonda kanıtı yalnız
+# kanıt EKLER, eksik sayımını hiçbir zaman artırmaz; sonda kurulmamışsa,
+# hata verirse ya da boş dönerse eski davranış (kayıp). TeX yolunda (elle
+# çeviri) sonda kurulmaz.
+# Bir koşuda en çok bu kadar sonda çağrısı (her biri bir model çağrısı;
+# aynı açıklama önbellekten gelir). Gerçek 107 sayfalık bir kitapta kanıt
+# isteyen kısa açıklama 10'dan azdı; tavan bozuk bir çeviride denetimin
+# dakikalarca modeli beklemesini önler.
+_LOSS_PAREN_PROBE_MAX = 80
+_LOSS_PAREN_PROBE: Optional[Callable[[str], str]] = None
+_LOSS_PAREN_PROBE_CACHE: Dict[str, str] = {}
+_LOSS_PAREN_PROBE_STATS: Dict[str, int] = {"cagri": 0}
+# İçeriği sondayla bulunan açıklamalar (denetim bir koşuda birkaç kez
+# çalışır; sayaç farklı açıklama sayar).
+_LOSS_PAREN_PROBE_EVIDENCED: Set[str] = set()
+
+
+def parantez_sondasi_kur(sonda: Optional[Callable[[str], str]]) -> None:
+    """Kısa parantez açıklamalarının içerik kanıtı için model sondasını kur
+    (``None``: sonda yok). Önbellek ve sayaçlar sıfırlanır; boru hattı her
+    kitabın kalite döngüsünden önce çağırır."""
+    global _LOSS_PAREN_PROBE
+    _LOSS_PAREN_PROBE = sonda if callable(sonda) else None
+    _LOSS_PAREN_PROBE_CACHE.clear()
+    _LOSS_PAREN_PROBE_STATS.update(cagri=0)
+    _LOSS_PAREN_PROBE_EVIDENCED.clear()
+
+
+def parantez_sondasi_sayaclari() -> Dict[str, int]:
+    """Kurulu sondanın sayaçları: yapılan model çağrısı (``cagri``) ve
+    içeriği sondayla bulunan farklı açıklama (``kanit``)."""
+    return {"cagri": _LOSS_PAREN_PROBE_STATS["cagri"],
+            "kanit": len(_LOSS_PAREN_PROBE_EVIDENCED)}
+
+
+def _loss_paren_probe(inner: str) -> str:
+    """*inner*'ın (açıklamanın düz metni) sondadaki çevirisi; sonda yoksa,
+    tavan dolduysa ya da hata verirse boş metin."""
+    sonda = _LOSS_PAREN_PROBE
+    if sonda is None or not inner:
+        return ""
+    if inner in _LOSS_PAREN_PROBE_CACHE:
+        return _LOSS_PAREN_PROBE_CACHE[inner]
+    if _LOSS_PAREN_PROBE_STATS["cagri"] >= _LOSS_PAREN_PROBE_MAX:
+        return ""
+    _LOSS_PAREN_PROBE_STATS["cagri"] += 1
+    try:
+        out = sonda(inner)
+    except Exception as exc:   # sonda kanıt ekler; hatası kaybı gizlemez
+        logger.debug("Parantez sondası hata verdi (%s): %s",
+                     type(exc).__name__, inner[:60])
+        out = ""
+    out = out if isinstance(out, str) else ""
+    _LOSS_PAREN_PROBE_CACHE[inner] = out
+    return out
+
+
+def _loss_paren_unevidenced(items: List[str], src_region: str,
+                            tr_region: str) -> int:
+    """*items* (kaynaktaki kısa parantez içleri) arasından içeriği
+    *tr_region*'da bulunamayanların sayısı (kurallar
+    ``_LOSS_PAREN_DICT_SENSES`` ve ``_LOSS_PAREN_PROBE_MAX`` notlarında;
+    *src_region* sayımın kaynak yanıdır)."""
+    if not items:
+        return 0
+    ld = _lang_detect()
+    src_plain = _loss_paren_plain(src_region)
+    src_words = _LOSS_PAREN_WORD_RE.findall(src_plain)
+    tr_words = _LOSS_PAREN_WORD_RE.findall(_loss_paren_plain(tr_region))
+    hits, family = ld.profile_hits(ld.tokenize_words(src_plain))
+    english = hits.get("en", 0) > family
+    stop = ld.frequent_words("en") if english else frozenset()
+    tr_folded: Optional[List[str]] = None
+    verdicts: Dict[str, bool] = {}
+
+    def _probe_evidenced(inner: str, words: List[str]) -> bool:
+        """Sonda kanıtı: açıklamanın modeldeki tek başına çevirisinin her
+        içerik sözcüğü çeviri bölgesinde yeterince geçiyor mu?"""
+        nonlocal tr_folded
+        if any(len(w) > 1 and w.isupper() for w in words):
+            return False   # kısaltma yalnız aynen geçişiyle kanıtlanır
+        key = " ".join(_loss_paren_plain(inner).split())
+        out = _loss_paren_probe(key)
+        if not out:
+            return False
+        tr_stop = ld.frequent_words("tr")
+        content = [w for w in _LOSS_PAREN_WORD_RE.findall(_loss_paren_plain(out))
+                   if len(w) >= _LOSS_PAREN_ROOT_MIN and w.lower() not in tr_stop]
+        if not content:
+            return False
+        need = max(sum(1 for s in src_words if s.lower() == w.lower())
+                   for w in words) or 1
+        if tr_folded is None:
+            tr_folded = [_fold_ci(t).lower() for t in tr_words]
+        for w in content:
+            roots = _loss_paren_roots((w,))
+            if not roots or sum(1 for t in tr_folded
+                                if any(t.startswith(r) for r in roots)) < need:
+                return False
+        _LOSS_PAREN_PROBE_EVIDENCED.add(key)
+        return True
+
+    def _evidenced(word: str) -> bool:
+        nonlocal tr_folded
+        if word in verdicts:
+            return verdicts[word]
+        ok = False
+        if any(ch.isupper() for ch in word):
+            need = sum(1 for w in src_words if w == word)
+            ok = sum(1 for t in tr_words if t.startswith(word)) >= need
+            acronym = len(word) > 1 and word.isupper()
+        else:
+            acronym = False
+        if not ok and english and not acronym:
+            roots = _loss_paren_roots(
+                _loss_paren_dictionary().get(word.lower(), ()))
+            if roots:
+                low = word.lower()
+                need = sum(1 for w in src_words if w.lower() == low)
+                if tr_folded is None:
+                    tr_folded = [_fold_ci(t).lower() for t in tr_words]
+                ok = sum(1 for t in tr_folded
+                         if any(t.startswith(r) for r in roots)) >= need
+        verdicts[word] = ok
+        return ok
+
+    missing = 0
+    for inner in items:
+        words = [w for w in _LOSS_PAREN_WORD_RE.findall(
+            _loss_paren_plain(inner)) if w.lower() not in stop]
+        if not words:
+            missing += 1
+        elif not all(_evidenced(w) for w in words) \
+                and not _probe_evidenced(inner, words):
+            missing += 1
+    return missing
+
+
+def _loss_paren_deficit_evidence(deficit, src_para: str, src_region: str,
+                                 tr_region: str) -> None:
+    """Parantez açığını (*deficit*'in ``YAPI_PARANTEZ`` anahtarı; yerinde
+    değiştirilir) içeriği *tr_region*'da bulunamayan öğe sayısına indir
+    (bkz. ``_LOSS_PAREN_DICT_SENSES`` notu). Öğeler *src_para*'nın kısa
+    parantezleridir; kayıp kapısı ve yeniden çeviri kabulü ortak kullanır."""
+    from latex_pipeline.retranslator import YAPI_PARANTEZ
+
+    need = deficit.get(YAPI_PARANTEZ, 0)
+    if need <= 0:
+        return
+    left = _loss_paren_unevidenced(_loss_paren_items(src_para)[0],
+                                   src_region, tr_region)
+    if left < need:
+        if left > 0:
+            deficit[YAPI_PARANTEZ] = left
+        else:
+            del deficit[YAPI_PARANTEZ]
+
+
+# Uzunluk kanıtı (yalnız yerel model yolu: boru hattı paragraf sırasını ve
+# yapısını korur, çevirmen gibi metni başka yere taşımaz). Kaynak paragrafın
+# beklenen çeviri boyu = kaynak boyu x belge oranı. Çeviri bunun en çok
+# _LOSS_LEN_MAX_RATIO'su kadarsa ve eksik en az _LOSS_LEN_MIN_SHORTFALL
+# karakterse paragraf yarıda kesilmiş ya da düşmüştür; eksiğin en az
+# _LOSS_LEN_UNCOMPENSATED payı ± _LOSS_LEN_WINDOW boncukluk pencerede de
+# kapanmıyorsa (metin formülün ya da sayfa sonunun öbür yanına taşınmamış)
+# kayıp yazılır. Ölçüm (RAPOR.md): gerçek yerel model çıktılarında 200+
+# karakterlik paragrafların oranı 0,60-1,39 aralığında; 0,60-0,80 arası
+# kısalmalar (modelin yan cümle atlaması, sınır kayması, derli toplu çeviri)
+# birbirinden uzunlukla ayrılamıyor, eşik bunların altında tutuldu.
+_LOSS_LEN_MAX_RATIO = 0.55
+_LOSS_LEN_MIN_SHORTFALL = 150
+_LOSS_LEN_UNCOMPENSATED = 0.6
+_LOSS_LEN_WINDOW = 3
+# TeX yolunda çevirmen metni yeniden düzenler (şekille bölünen paragrafı
+# birleştirir, altyazıya karışmış gövde metnini yerine taşır: bir referansta
+# altı paragraf uzağa taşınmış 600 karakter ölçüldü) ve OCR çöpünü atar.
+# Aynı kanıt orada daha sıkı uygulanır: daha geniş telafi penceresi, eksiğin
+# daha büyük payı telafisiz, daha büyük eksik; tablo satırları ve sözcük
+# çeşitliliği düşük (yinelenen OCR çöpü) paragraflar sayılmaz. Ölçüm (12
+# temiz referans + 386 sayfalık Rusça çeviri, RAPOR.md): ± 3 boncukluk
+# pencereyle 5 yanlış aday; ± 8 boncuk ve 0,8 payla eksik eşiği 150-400
+# aralığının tamamında 0 aday. Eşik 200 seçildi (yerel yolun 150'sinin
+# üstünde pay).
+_LOSS_LEN_MANUAL_MAX_RATIO = 0.5
+_LOSS_LEN_MANUAL_MIN_SHORTFALL = 200
+_LOSS_LEN_MANUAL_UNCOMPENSATED = 0.5
+_LOSS_LEN_MANUAL_WINDOW = 8
+# Penceredeki tek bir boncuk (ya da bitişik iki boncuk) eksiğin en az bu
+# payı kadar fazla metin taşıyorsa metin oraya taşınmıştır (kayıp değil).
+_LOSS_LEN_MOVED_SHARE = 0.5
+# Birleşik boncukta "öteki üyenin boyuna uyma" payı (beklenen boyun oranı;
+# olağan çeviri uzunluk oynaması 200+ karakterde ±%25'in içinde ölçüldü).
+_LOSS_LEN_MEMBER_TOLERANCE = 0.3
+_LOSS_LEN_MIN_WORDS = 20          # çeşitlilik ölçülecek en az sözcük
+_LOSS_LEN_MIN_DIVERSITY = 0.3     # ayrı sözcük / sözcük
+_LOSS_WORD_RE = re.compile(r"[^\W\d_]{2,}")
+# Cümle sayısı kanıtı (iki yol): model ya da çevirmen paragrafın yalnız ilk
+# cümlelerini çevirip durursa çeviri beklenenin _LOSS_LEN_MAX_RATIO'sunun
+# biraz üstünde kalabilir (altı cümleden üçü: oran 0,55-0,65). Bu aralık
+# uzunlukla "derli toplu çeviri"den ayrılamaz; cümle sayısı da belirgin
+# düşmüşse ayrılır. Kural: bire bir hizalanmış düzyazı paragrafta çeviri
+# beklenenin en çok _LOSS_LEN_SENT_MAX_RATIO'su, kaynakta en az
+# _LOSS_LEN_SENT_MIN cümle var ve çevirideki cümle sayısı bunun en çok
+# _LOSS_LEN_SENT_SHARE'i. Eksik eşiği ve telafi ölçüleri uzunluk kanıtınınkiyle
+# aynıdır. Ölçüm: 25 temiz çiftte (TeX yolu referansları ve üç model ailesinin
+# gerçek yerel model çıktıları) 300+ karakterlik yaklaşık 2.600 düzyazı
+# paragrafın yalnız 3'ünde oran 0,55-0,70 aralığında; hiçbirinde cümle sayısı
+# da düşmemiş.
+_LOSS_LEN_SENT_MAX_RATIO = 0.7
+_LOSS_LEN_SENT_MIN = 3
+_LOSS_LEN_SENT_SHARE = 0.6
+# Cümle sonu: nokta/ünlem/soru (ardından kapanış tırnağı ya da ayracı
+# gelebilir) + boşluk + BÜYÜK harf, ya da metnin sonu. "Fig. 2.3", "3.14",
+# "i.e. the" cümle sonu değildir (ardından rakam ya da küçük harf gelir).
+_LOSS_SENTENCE_END_RE = re.compile(
+    r"[.!?…][\"'”’»)\]]*(?:\s+(?P<next>\S)|\s*$)")
+
+
+def _loss_sentence_count(text: str) -> int:
+    """Düzyazı paragraftaki cümle sayısı (yaklaşık; iki yanda aynı kural).
+    Matematik, atıf/başvuru komutları ve adresler sayım dışıdır."""
+    clean = _LOSS_TOKEN_STRIP_RE.sub(" ", text)
+    clean = _LOSS_URL_RE.sub(" ", clean)
+    clean = _LOSS_DISPLAY_RE.sub(" ", clean)
+    clean = _loss_inline_sub(clean, " x ")
+    count = 0
+    for m in _LOSS_SENTENCE_END_RE.finditer(clean.strip()):
+        nxt = m.group("next")
+        if nxt is None or (nxt.isalpha() and nxt.isupper()):
+            count += 1
+    return count
+# Sayfalama artığı desenleri.
+_RESIDUE_PAGE_NUMBER_RE = re.compile(
+    r"^[\[(]?\s*(?:\d{1,4}|[ivxlcdm]{1,7}|[IVXLCDM]{1,7})\s*[\])]?[.]?$")
+_RESIDUE_CONTINUED_RE = re.compile(
+    r"\b(?:continued|contd?\.?|cont\.|fortsetzung|fortgesetzt|suite|"
+    r"continuaci[oó]n|continua|segue|продолжение|окончание|devam[ıi]?)\b",
+    re.IGNORECASE)
+_RESIDUE_CONTINUED_MAX_CHARS = 80
+# İki tablo arasındaki metin en çok bu kadar karakterse (sayfa numarası, üst
+# bilgi) ikincisi birincinin devamı olabilir.
+_RESIDUE_TABLE_GAP_CHARS = 120
+_RESIDUE_HEADER_MAX_CHARS = 90
+# Yalnız numaradan oluşan bölüm etiketi ("Chapter 2", "Глава 6", "Teil II"):
+# başlığı ardından gelen başlıktır, numarayı LaTeX basar.
+_RESIDUE_LABEL_RE = re.compile(
+    r"^(?:(?:chapter|part|appendix|kapitel|teil|anhang|chapitre|partie|"
+    r"annexe|cap[ií]tulo|parte|ap[eé]ndice|capitolo|appendice|глава|часть|"
+    r"приложение|bölüm|kısım|ek)\s+)?"
+    r"(?:\d{1,3}|[ivxlcdm]{1,7}|[a-zа-я])[.:]?$",
+    re.IGNORECASE)
+_RESIDUE_EDGE_NUMBERS_RE = re.compile(
+    r"^(?:[\d.]+\s+)+|(?:\s+[\d.]+)+$")
+# Aynı başlığın yinelenmesi (üst bilgiden başlığa dönmüş satır) ancak bu
+# kadar satır yakındaysa artık sayılır; uzaktaki aynı adlı başlık ("Özet",
+# "Alıştırmalar") gerçek başlıktır.
+_RESIDUE_DUP_HEADING_MAX_LINES = 60
+# Başlık açığının yanında bölüm etiketi aranan komşu başlık sayısı (etiket
+# ile asıl başlık art arda durur; hizalama bir başlık kayabilir).
+_RESIDUE_LABEL_NEAR_HEADINGS = 2
+# Başlık komutu kalkıp metni düz paragraf olarak kalan başlık: çevirideki
+# paragraf, başlık satırının en çok bu katı (+ pay) uzunlukta olmalı.
+_LOSS_HEADING_TEXT_MAX_RATIO = 2.0
+_LOSS_HEADING_TEXT_SLACK = 20
+
+
+def _loss_split_paragraphs(lines: List[str]) -> List[Tuple[str, int, int]]:
+    """Satırları paragraflara böl: ``(metin, ilk satır, son satır)``.
+
+    29a'nın tanımıyla aynı (boş satır ayırır; ``\\begin``/``\\end`` ve yorum
+    satırları paragrafa girmez ama paragrafı da bölmez); satır numaraları
+    1 tabanlı."""
+    out: List[Tuple[str, int, int]] = []
+    cur: List[str] = []
+    first = last = 0
+    for n, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped:
+            if cur:
+                out.append(("\n".join(cur), first, last))
+                cur = []
+            continue
+        if stripped.startswith("\\begin") or stripped.startswith("\\end"):
+            continue
+        if stripped.startswith("%"):
+            continue
+        if not cur:
+            first = n
+        last = n
+        cur.append(stripped)
+    if cur:
+        out.append(("\n".join(cur), first, last))
+    return out
+
+
+def _loss_math_key(body: str) -> str:
+    """Display/satır içi matematiğin karşılaştırma anahtarı: etiket, numara
+    ve boşluk atılır; sondaki noktalama sayılmaz."""
+    key = _LOSS_MATH_NOISE_RE.sub("", body)
+    key = "".join(key.split())
+    return _LOSS_MATH_TAIL_RE.sub("", key)
+
+
+def _loss_mask_keep_lines(text: str, pattern: "re.Pattern") -> str:
+    """*pattern* eşleşmelerini boşlukla ört; satır sayısı ve konumlar aynı
+    kalır (satır numarası hesabı bozulmasın)."""
+    def _blank(m: "re.Match") -> str:
+        return re.sub(r"[^\n]", " ", m.group(0))
+    return pattern.sub(_blank, text)
+
+
+def _loss_display_blocks(text: str) -> List[Tuple[int, int, str, str]]:
+    """Belgedeki display matematik blokları: ``(ilk satır, son satır,
+    anahtar, ham metin)``. Ham metin, etiket/numara atılmış ve boşlukları
+    teke indirilmiş gövdedir (anahtarda boşluk yoktur; "\\quad 47" ile
+    "\\quad47" ayrımı ham metinde durur). Kod ortamları taranmaz; boş blok
+    ve yalnız rakamdan oluşan ``\\[4\\]`` (kaçışlı köşeli ayraç) blok
+    sayılmaz."""
+    if "\\[" not in text and "$$" not in text and "\\begin{" not in text:
+        return []
+    masked = _loss_mask_keep_lines(text, _LOSS_VERBATIM_RE)
+    out: List[Tuple[int, int, str, str]] = []
+    line = 1
+    pos = 0
+    for m in _LOSS_DISPLAY_RE.finditer(masked):
+        body = m.group("a")
+        if body is None:
+            body = m.group("b")
+        if body is None:
+            body = m.group("c") or ""
+        key = _loss_math_key(body)
+        if not key or key.isdigit():
+            continue
+        line += masked.count("\n", pos, m.start())
+        pos = m.start()
+        raw = _LOSS_MATH_TAIL_RE.sub(
+            "", " ".join(_LOSS_MATH_NOISE_RE.sub("", body).split()))
+        out.append((line, line + m.group(0).count("\n"), key, raw))
+    return out
+
+
+def _loss_inline_tokens(text: str) -> List[str]:
+    """Paragraftaki satır içi matematik anahtarları (boş ``{}`` atılır:
+    "$a$ ${}^{b}$" ile "$a^{b}$" aynı akışı verir)."""
+    out: List[str] = []
+    for _start, _end, body in _loss_inline_spans(text):
+        key = _loss_math_key(body).replace("{}", "")
+        if key:
+            out.append(key)
+    return out
+
+
+def _loss_math_stream(text: str) -> str:
+    """Metindeki bütün matematiğin (display + satır içi) birleşik anahtarı."""
+    parts = [blk[2] for blk in _loss_display_blocks(text)]
+    rest = _LOSS_DISPLAY_RE.sub(" ", text)
+    parts.extend(_loss_inline_tokens(rest))
+    return "\x00".join(p.replace("{}", "") for p in parts)
+
+
+def _loss_number_tokens(text: str, min_digits: int = _LOSS_NUMBER_MIN_DIGITS
+                        ) -> Set[str]:
+    """Paragrafın dil bağımsız sayı belirteçleri (rakam imzası): yalnız
+    düzyazıdaki sayılar (matematik, adres ve komut anahtarları dışında)."""
+    clean = _LOSS_TOKEN_STRIP_RE.sub(" ", text)
+    clean = _LOSS_URL_RE.sub(" ", clean)
+    clean = _LOSS_DISPLAY_RE.sub(" ", clean)
+    clean = _loss_inline_sub(clean, " ")
+    out: Set[str] = set()
+    for m in _LOSS_NUMBER_RE.finditer(clean):
+        sig = re.sub(r"[.,]", "", m.group(0))
+        if len(sig) >= min_digits:
+            out.add(sig)
+    return out
+
+
+# Display'in öbür yanına taşınan metnin içerik kanıtı (yerel model yolu):
+# dil bağımsız belirteçler. Satır içi formül (``_LOSS_INLINE_MIN_CHARS``'tan
+# kısası her yerde geçer), düzyazıdaki sayı (``_LOSS_NUMBER_MIN_DIGITS``) ve
+# özel ad: cümle başında olmayan büyük harfli sözcük ya da kısaltma (çeviride
+# aynen kalır, ek alabilir). Ardından numara ya da başvuru gelen etiket
+# ("Fig. 6.10", "Table 2", "Section~\ref{…}") ad değildir: çevrilir.
+_LOSS_SHIFT_NAME_MIN = 3
+_LOSS_SHIFT_LABEL_RE = re.compile(r"\.?[\s~]*(?:\d|\{)")
+
+
+def _loss_shift_profile(text: str) -> Tuple[Counter, Counter, List[str]]:
+    """Metnin belirteç profili: (satır içi formül anahtarları, düzyazı
+    sayıları, düzyazı sözcükleri). Sayım ``_loss_shift_count`` ile."""
+    prose = _LOSS_DISPLAY_RE.sub(" ", text)
+    maths = Counter(t for t in _loss_inline_tokens(prose)
+                    if len(t) >= _LOSS_INLINE_MIN_CHARS)
+    clean = _LOSS_TOKEN_STRIP_RE.sub(" ", prose)
+    clean = _LOSS_URL_RE.sub(" ", clean)
+    clean = _loss_inline_sub(clean, " ")
+    numbers: Counter = Counter()
+    for m in _LOSS_NUMBER_RE.finditer(clean):
+        sig = re.sub(r"[.,]", "", m.group(0))
+        if len(sig) >= _LOSS_NUMBER_MIN_DIGITS:
+            numbers[sig] += 1
+    words = _LOSS_PAREN_WORD_RE.findall(re.sub(r"\\[A-Za-z@]+\*?", " ",
+                                               clean))
+    return maths, numbers, words
+
+
+def _loss_shift_names(text: str) -> Counter:
+    """Kaynak metindeki özel ad belirteçleri (bkz. ``_LOSS_SHIFT_NAME_MIN``
+    notu): cümle başında olmayan büyük harfli sözcük ya da kısaltma."""
+    prose = _loss_inline_sub(_LOSS_DISPLAY_RE.sub(" ", text), " ")
+    # Başvuru/atıf profildeki gibi atılır; yerine konan rakam önündeki
+    # etiketi ("Section~\ref{…}") etiket olarak tanıtır.
+    prose = _LOSS_TOKEN_STRIP_RE.sub(" 0 ", _LOSS_URL_RE.sub(" ", prose))
+    prose = re.sub(r"\\[A-Za-z@]+\*?", " ", prose)
+    out: Counter = Counter()
+    for m in _LOSS_PAREN_WORD_RE.finditer(prose):
+        w = m.group(0)
+        acronym = len(w) > 1 and w.isupper()
+        if not w[0].isupper() or (not acronym
+                                  and len(w) < _LOSS_SHIFT_NAME_MIN):
+            continue
+        if _LOSS_SHIFT_LABEL_RE.match(prose, m.end()):
+            continue
+        before = prose[:m.start()].rstrip()
+        if not acronym and (not before or before[-1] in ".!?:"):
+            continue
+        out[w] += 1
+    return out
+
+
+def _loss_shift_count(profile: Tuple[Counter, Counter, List[str]],
+                      token: Tuple[str, str]) -> int:
+    """*token* (``("m"|"n"|"a", değer)``) *profile*'da kaç kez geçiyor?
+    Ad, sözcüğün başında aranır (Türkçe ek: "Valdora'nın")."""
+    kind, value = token
+    if kind == "m":
+        return profile[0][value]
+    if kind == "n":
+        return profile[1][value]
+    return sum(1 for w in profile[2] if w.startswith(value))
+
+
+def _loss_shift_tokens(text: str, names: bool = True) -> Counter:
+    """Metnin belirteçleri: ``(tür, değer) -> adet`` (tür ``m`` formül,
+    ``n`` sayı, ``a`` ad; *names* False ise ad yok: çeviri yanında ad
+    saptanamaz)."""
+    maths, numbers, _words = _loss_shift_profile(text)
+    out: Counter = Counter()
+    out.update({("m", k): v for k, v in maths.items()})
+    out.update({("n", k): v for k, v in numbers.items()})
+    if names:
+        out.update({("a", k): v for k, v in _loss_shift_names(text).items()})
+    return out
+
+
+def _loss_element_lines(lines: List[str], pattern: "re.Pattern") -> List[int]:
+    """*pattern*'in geçtiği satırlar (aynı satırda birden çok kez geçerse
+    satır o kadar yinelenir); yorum satırları sayılmaz."""
+    out: List[int] = []
+    for n, line in enumerate(lines, 1):
+        if "\\" not in line or line.lstrip().startswith("%"):
+            continue
+        hits = len(pattern.findall(line))
+        if hits:
+            out.extend([n] * hits)
+    return out
+
+
+def _loss_heading_title(line: str) -> str:
+    """Başlık satırının süslü ayraç içindeki metni (dengeli okunur)."""
+    m = _LOSS_HEADING_RE.match(line)
+    if not m:
+        return ""
+    grp = _read_brace_group(line, m.end() - 1)
+    return (grp[0] if grp is not None else line[m.end():]).strip()
+
+
+def _loss_title_norm(title: str) -> str:
+    """Başlık karşılaştırma biçimi: baştaki/sondaki numaralar, komutlar ve
+    noktalama atılır, küçük harf."""
+    text = re.sub(r"\\[a-zA-Z]+\*?", " ", title)
+    text = re.sub(r"[{}~]", " ", text)
+    text = " ".join(text.split())
+    text = _RESIDUE_EDGE_NUMBERS_RE.sub("", text).strip(" .:-–—")
+    return text.casefold()
+
+
+# ---------------------------------------------------------------------------
+# Kayıpsızlık kapısı: tablo satırı/hücresi ve kod bloğu sayımı
+# ---------------------------------------------------------------------------
+# Tablo yalnız ortam sayısıyla denetlenince bir satırın ya da bir hücrenin
+# düşmesi görünmüyordu (ondalığı virgüllü tabloda sayı belirteci de yok).
+# Satır, hücre ve dolu hücre sayısı dilden bağımsızdır; kaynak ve çevirinin
+# tabloları sırayla eşlenip karşılaştırılır (``QCEngine._loss_table_rows``).
+# Kod bloğu çevrilmez: blok sayısı ve (aynen duran kodda) satırları da
+# karşılaştırılır (``QCEngine._loss_code_blocks``).
+_LOSS_TABLE_ENV_RE = re.compile(
+    r"\\(?P<kind>begin|end)\{(?P<env>tabular[xy]?\*?|longtable\*?|"
+    r"supertabular\*?|xltabular|tabu|longtabu)\}")
+# Genişlik bağımsız değişkeni de alan tablo ortamları (sütun tanımından önce).
+_LOSS_TABLE_WIDTH_ENVS = frozenset({"tabular*", "tabularx", "tabulary",
+                                    "xltabular"})
+_LOSS_TABLE_NESTED_RE = re.compile(
+    r"\\begin\{([A-Za-z*]+)\}(?:(?!\\begin\{)(?!\\end\{).)*?\\end\{\1\}",
+    re.DOTALL)
+# Satır sayılmayan çizgi ve aralık komutları.
+_LOSS_TABLE_RULE_RE = re.compile(
+    r"\\(?:toprule|midrule|bottomrule|hline|hhline|endhead|endfirsthead|"
+    r"endfoot|endlastfoot|addlinespace|specialrule|noalign|rowcolor|"
+    r"arrayrulecolor)\b(?:\s*\[[^\]\n]*\])?(?:\s*\{[^{}\n]*\})*"
+    r"|\\c(?:mid)?rule(?:\([^)\n]*\))?(?:\[[^\]\n]*\])?\{[^{}\n]*\}")
+# Yorum: kaçışsız '%' (önündeki ters bölü sayısı çift: "\\% not" satır sonu +
+# yorumdur, "\%" yüzde işaretidir). Satır sonu ters bölüleri korunur.
+_LOSS_TABLE_COMMENT_RE = re.compile(r"(?<!\\)((?:\\\\)*)%[^\n]*")
+# Satır sonunun eki: "\\*" ve "\\[2pt]" (her zaman eşleşir; boş olabilir).
+_LOSS_TABLE_ROW_TAIL_RE = re.compile(r"\*?[ \t]*(?:\[[^\]\n]*\])?")
+_LOSS_TABLE_MULTICOL_RE = re.compile(r"^\s*\\multicolumn\s*\{\s*(\d+)\s*\}")
+# Hücre "dolu" mu: boşluk ve boş bağımsız değişkenli komutlar atıldıktan sonra
+# harf, rakam ya da bir komut kalmalı. Yalnız noktalamadan oluşan hücre ("-",
+# "· · ·": veri yok işareti ya da tarama artığı) boş sayılır; iki yanda aynı
+# kural.
+_LOSS_TABLE_EMPTY_ARG_RE = re.compile(r"\\[A-Za-z]+\*?\s*\{\s*\}")
+_LOSS_TABLE_SPACING_RE = re.compile(
+    r"\\(?:quad|qquad|hfill|vfill|strut|null|par|newline|centering|"
+    r"raggedright|raggedleft|noindent|relax|[hv]space\*?\s*\{[^{}]*\}|"
+    r"[hv]?phantom\s*\{[^{}]*\}|[,;:! ])")
+_LOSS_TABLE_FILLED_RE = re.compile(r"[^\W_]|\\[A-Za-z]")
+# Elle çeviri kipinde boşalan METİN hücresi ancak bu kadar harf taşıyorsa
+# etikettir; daha kısası (tek harf, çizgiden okunmuş "l") tarama artığı
+# olabilir.
+_LOSS_TABLE_LABEL_MIN_LETTERS = 3
+# Kod ortamları (``_LOSS_VERBATIM_RE`` ile aynı adlar; gövde ayrı yakalanır).
+_LOSS_CODE_BLOCK_RE = re.compile(
+    r"\\begin\{(lstlisting|verbatim\*?|Verbatim|minted)\}(?P<body>.*?)"
+    r"\\end\{\1\}", re.DOTALL)
+# Kod bloğunun satır kanıtı yalnız çevirinin AYNEN bıraktığı kodda aranır:
+# çeviri bloğunun satırlarının en az bu payı kaynak blokta harfi harfine
+# geçmeli. Elle çeviride kod ortamına dönmüş çizim/şema metni çevrilir ve
+# satırları yeniden bölünür (ölçülen bir referansta 15 satır 14 olmuştu);
+# orada satır sayısı kanıt değildir.
+_LOSS_CODE_VERBATIM_SHARE = 0.5
+
+
+class _LossTable:
+    """Bir tablo ortamı: ilk/son satır (1 tabanlı) ve içerik satırları.
+
+    ``rows``: ``[(satır no, [hücre, ...]), ...]``; çizgi komutları, yorumlar
+    ve hiçbir hücresi dolu olmayan satırlar yoktur. Hücre metninde satır içi
+    matematik "M", iç ortam "ENV" ile örtülüdür (içlerindeki ``&`` ve ``\\\\``
+    ayraç değildir)."""
+
+    __slots__ = ("first", "last", "rows", "_stream", "_digits")
+
+    def __init__(self, first: int, last: int,
+                 rows: List[Tuple[int, List[str]]]) -> None:
+        self.first = first
+        self.last = last
+        self.rows = rows
+        self._stream: Optional[Set[str]] = None
+        self._digits = ""
+
+    @staticmethod
+    def filled(cell: str) -> bool:
+        text = _LOSS_TABLE_EMPTY_ARG_RE.sub("", cell)
+        text = _LOSS_TABLE_SPACING_RE.sub("", text)
+        return bool(_LOSS_TABLE_FILLED_RE.search(text))
+
+    @staticmethod
+    def span(cells: List[str]) -> int:
+        """Satırın kapladığı sütun sayısı (``\\multicolumn{n}`` n sayılır)."""
+        total = 0
+        for cell in cells:
+            m = _LOSS_TABLE_MULTICOL_RE.match(cell)
+            total += max(1, int(m.group(1))) if m else 1
+        return total
+
+    def numbers(self) -> Tuple[Set[str], str]:
+        """Tablodaki sayı imzaları ve bütün rakamların bitişik akışı."""
+        if self._stream is None:
+            text = "\n".join(" ".join(cells) for _n, cells in self.rows)
+            self._stream = {re.sub(r"[.,]", "", m.group(0))
+                            for m in _LOSS_NUMBER_RE.finditer(text)}
+            self._digits = re.sub(r"\D", "", text)
+        return self._stream, self._digits
+
+
+def _loss_table_rows(body: str, first_line: int
+                     ) -> List[Tuple[int, List[str]]]:
+    """Tablo gövdesini (sütun tanımından sonrası) içerik satırlarına böl.
+
+    Satır ``\\\\`` ile, hücre kaçışsız ``&`` ile ayrılır; süslü ayraç içindeki
+    (``\\makecell{a \\\\ b}``) ve matematiğin/iç ortamın içindeki ayraçlar
+    sayılmaz. Çevirmenin hücre içinde satır kırması satır sayısını değiştirmez.
+    """
+    text = _LOSS_TABLE_COMMENT_RE.sub(r"\1", body)
+    while True:
+        masked = _LOSS_TABLE_NESTED_RE.sub(
+            lambda m: "ENV" + "\n" * m.group(0).count("\n"), text)
+        if masked == text:
+            break
+        text = masked
+    text = _loss_inline_sub(text, "M")
+    text = _LOSS_TABLE_RULE_RE.sub(" ", text)
+    rows: List[Tuple[int, List[str]]] = []
+    cells: List[str] = []
+    cell: List[str] = []
+    depth = 0
+    line = row_line = first_line
+    started = False
+    i = 0
+    n = len(text)
+
+    def _close_row() -> None:
+        nonlocal cells, cell, started
+        cells.append(" ".join("".join(cell).split()))
+        if any(_LossTable.filled(c) for c in cells):
+            rows.append((row_line, cells))
+        cells, cell, started = [], [], False
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line += 1
+        elif not started and not ch.isspace():
+            started = True
+            row_line = line
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "\\" and depth == 0:
+                _close_row()
+                i += 2
+                i = _LOSS_TABLE_ROW_TAIL_RE.match(text, i).end()
+                continue
+            cell.append(text[i:i + 2])
+            if nxt == "\n":
+                line += 1
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif ch == "&" and depth == 0:
+            cells.append(" ".join("".join(cell).split()))
+            cell = []
+            i += 1
+            continue
+        cell.append(ch)
+        i += 1
+    _close_row()
+    return rows
+
+
+def _loss_tables(text: str) -> List[_LossTable]:
+    """Belgedeki tablo ortamları (en dıştakiler; kod ortamlarının içi
+    taranmaz)."""
+    if "\\begin{" not in text:
+        return []
+    masked = _loss_mask_keep_lines(text, _LOSS_VERBATIM_RE)
+    out: List[_LossTable] = []
+    stack: List[Tuple[str, int]] = []
+    for m in _LOSS_TABLE_ENV_RE.finditer(masked):
+        env = m.group("env")
+        if m.group("kind") == "begin":
+            stack.append((env, m.end()))
+            continue
+        if not stack or stack[-1][0] != env:
+            continue   # eşi olmayan kapanış: yok say
+        _env, start = stack.pop()
+        if stack:
+            continue   # iç tablo: dıştaki tablonun hücresi
+        pos = start
+        # Bağımsız değişkenler: isteğe bağlı [konum], (genişlik) ve sütun
+        # tanımı. Gövde bunlardan sonra başlar.
+        groups = 2 if env in _LOSS_TABLE_WIDTH_ENVS else 1
+        while groups and pos < m.start():
+            while pos < m.start() and masked[pos] in " \t":
+                pos += 1
+            if masked.startswith("[", pos):
+                close = masked.find("]", pos, m.start())
+                if close < 0:
+                    break
+                pos = close + 1
+                continue
+            if not masked.startswith("{", pos):
+                break
+            grp = _read_brace_group(masked, pos)
+            if grp is None:
+                break
+            pos = grp[1]
+            groups -= 1
+        first = masked.count("\n", 0, start) + 1
+        body_line = masked.count("\n", 0, pos) + 1
+        rows = _loss_table_rows(masked[pos:m.start()], body_line)
+        out.append(_LossTable(first, masked.count("\n", 0, m.start()) + 1,
+                              rows))
+    out.sort(key=lambda t: t.first)
+    return out
+
+
+def _loss_code_blocks(text: str) -> List[Tuple[int, List[str]]]:
+    """Belgedeki kod blokları: ``[(ilk satır, [dolu satır, ...]), ...]``
+    (satırların baş/son boşluğu atılır, iç boşluk teke iner)."""
+    if "\\begin{" not in text:
+        return []
+    out: List[Tuple[int, List[str]]] = []
+    for m in _LOSS_CODE_BLOCK_RE.finditer(text):
+        body = m.group("body")
+        # Açılış satırının kalanı (``[language=python]``, ``{python}``) kod
+        # değildir.
+        nl = body.find("\n")
+        body = body[nl + 1:] if nl >= 0 else ""
+        lines = [" ".join(ln.split()) for ln in body.split("\n")]
+        out.append((text.count("\n", 0, m.start()) + 1,
+                    [ln for ln in lines if ln]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Kayıpsızlık kapısı: içeriği değişen display denklem (yalnız yerel model yolu)
+# ---------------------------------------------------------------------------
+# Formül denetimleri "denklem var mı" diye bakıyordu; işareti, indisi ya da
+# kesri değişen denklem görünmüyordu. Yerel model yolunda matematik yer
+# tutucudan AYNEN geri yazılır: kaynak ve çevirinin display blokları sırayla
+# eşlenir ve karşılaştırılır (``QCEngine._loss_display_changed``). Boru
+# hattının çeviri yanında yaptığı KAYIPSIZ yeniden biçimlemeler fark
+# sayılmaz; karşılaştırma anahtarı (``_loss_display_canon``) bunları atar:
+#   * ``\text{…}`` türü metin (çevrilir: "const" -> "sabit", "and" -> "ve";
+#     display'in sonuna alınan Türkçe ek: ``\text{'dir.}``),
+#   * satır bölme ve hizalama (``\\``, ``&``, aligned/split/gathered
+#     sarmalayıcıları: taşan denklemi bölen adım), boşluk komutları,
+#     ``\left``/``\right`` ve boy komutları,
+#   * eş anlamlı aksan komutları (``\bar`` = ``\overline``),
+#   * rakamlar arasında olmayan noktalama.
+# Anahtarı yine farklı çıkan blokta kaynak blok sanitizer'dan geçirilip yeniden
+# karşılaştırılır (çeviri yanı o adımdan geçmiştir; kaynak geçmemiştir).
+# Ölçüm: gerçek yerel model çıktılarının display bloklarında (beş koşu, 506
+# blok) ham anahtarla 40 fark, bu anahtarla 0.
+# Elle çeviri kipinde sayılmaz: çevirmen taramadan bozuk gelen formülü kaynak
+# PDF'ten onarır (ölçüm: 386 sayfalık bir çeviride 984 bloğun 677'si, 160
+# sayfalık bir referansta 346 bloğun 24'ü kaynak gövdeden farklı ve doğru).
+_LOSS_EQ_TEXT_RE = re.compile(
+    r"\\(?:text|textrm|textit|textbf|textnormal|textup|mbox|hbox|mathrm|"
+    r"operatorname)\*?\s*\{[^{}]*\}")
+_LOSS_EQ_LAYOUT_RE = re.compile(
+    r"\\\\(?:\s*\[[^\]]*\])?|&"
+    r"|\\(?:begin|end)\{(?:aligned|alignedat|split|gathered|multlined)\}"
+    r"(?:\{\d+\})?"
+    r"|\\(?:left|right)\s*\.(?![A-Za-z])"
+    r"|\\(?:left|right|bigl|bigr|bigm|big|Bigl|Bigr|Big|biggl|biggr|bigg|"
+    r"Biggl|Biggr|Bigg|quad|qquad|displaystyle|nonumber|notag|limits|"
+    r"nolimits)(?![A-Za-z])"
+    r"|\\[,;:! ]")
+_LOSS_EQ_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("\\overline", "\\bar"), ("\\widetilde", "\\tilde"),
+    ("\\widehat", "\\hat"), ("\\dfrac", "\\frac"), ("\\tfrac", "\\frac"),
+)
+_LOSS_EQ_PUNCT_RE = re.compile(r"(?<!\d)[.,;:]|[.,;:](?!\d)")
+# Eşlenen iki blok ancak bu kadar benziyorsa "aynı denklemin değişmiş hâli"
+# sayılır; daha az benzeyen çift hizalama kaymasıdır (blok düşmesi ya da
+# eklenmesi: sayım denetiminin işi).
+_LOSS_EQ_SAME_RATIO = 0.6
+
+
+def _loss_display_canon(body: str) -> str:
+    """Display denklem gövdesinin karşılaştırma anahtarı: kayıpsız yeniden
+    biçimlemeler atılmış (gerekçe: bölüm başındaki not)."""
+    key = _LOSS_MATH_NOISE_RE.sub("", body)
+    previous = None
+    while previous != key:      # iç içe \text{\textit{…}}
+        previous = key
+        key = _LOSS_EQ_TEXT_RE.sub("", key)
+    key = _LOSS_EQ_LAYOUT_RE.sub(" ", key)
+    for alias, canon in _LOSS_EQ_ALIASES:
+        if alias in key:
+            key = re.sub(re.escape(alias) + r"(?![A-Za-z])",
+                         lambda _m, c=canon: c, key)
+    key = "".join(key.split())
+    key = _LOSS_EQ_PUNCT_RE.sub("", key)
+    return key.replace("{}", "")
+
+
+def _loss_display_spans(text: str) -> List[Tuple[int, str, str]]:
+    """Display blokları: ``[(ilk satır, bloğun tam metni, gövde), ...]``;
+    ``_loss_display_blocks`` ile aynı bloklar (kod ortamları taranmaz, boş ve
+    yalnız rakamdan oluşan blok sayılmaz)."""
+    if "\\[" not in text and "$$" not in text and "\\begin{" not in text:
+        return []
+    masked = _loss_mask_keep_lines(text, _LOSS_VERBATIM_RE)
+    out: List[Tuple[int, str, str]] = []
+    line = 1
+    pos = 0
+    for m in _LOSS_DISPLAY_RE.finditer(masked):
+        body = m.group("a")
+        if body is None:
+            body = m.group("b")
+        if body is None:
+            body = m.group("c") or ""
+        key = _loss_math_key(body)
+        if not key or key.isdigit():
+            continue
+        line += masked.count("\n", pos, m.start())
+        pos = m.start()
+        out.append((line, m.group(0), body))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Kayıpsızlık kapısı: eklenen ve yinelenen içerik
+# ---------------------------------------------------------------------------
+# Kapı kaynak -> çeviri yönünde kuruluydu: çeviride olup kaynakta olmayan
+# içerik (iki kez yazılmış paragraf ya da madde, araya eklenmiş paragraf,
+# uydurma cümle) yalnız istem sızıntısı, yineleme döngüsü ve çok büyük
+# uzunluk fazlasıyla görülüyordu. Üç kanıt eklenir; hepsi KAYNAKLA
+# karşılaştırılır (``QCEngine._loss_repeated_lines``, ``_loss_added_units``,
+# ``_loss_added_numbers``):
+#   * Yinelenen satır: çeviride aynı düzyazı satırı / liste maddesi en çok
+#     ``_LOSS_REPEAT_WINDOW`` satır arayla iki kez geçiyor ve kaynağın
+#     hizalanan yerinde böyle bir yineleme yok. Karşılaştırma harf ve rakam
+#     üzerinden yapılır (boşluk, noktalama ve madde numarası sayılmaz);
+#     ``_LOSS_REPEAT_MIN_CHARS`` harf/rakamdan kısa satır ("Çözüm.", "elde
+#     ederiz", "Şu biçimde yazılabilir:") iki farklı kaynak satırının meşru
+#     karşılığı olabilir, sayılmaz. Ölçüm (temiz 30 çift): 25 ve üstünde
+#     kaynakta yansıması olmayan yineleme yok; 20'de bir tane ("$…$
+#     büyüklüğü"). Kaynaktaki yansıma yarı eşikle aranır (kaynak cümle
+#     çevirisinden kısa olabilir).
+#   * Eşi olmayan çeviri birimi: hizalamada kaynak karşılığı bulunmayan, iki
+#     komşusu da temiz hizalanmış, en az ``_LOSS_ADDED_UNIT_MIN_CHARS``
+#     karakterlik düzyazı satırı. Display denklemin komşusu sayılmaz (Türkçe
+#     söz dizimi metni denklemin öbür yanına taşır). Kaynak paragrafı iki
+#     çeviri paragrafına eşlenmişse (1-2) ve biri tek başına kaynağa uyuyorsa
+#     öteki fazladır. Bu kanıt YALNIZ yerel model yolunda sayılır: boru hattı
+#     paragraf yapısını korur (ölçüm: gerçek yerel model çıktılarında çeviride
+#     fazla paragraf hiç yok). Elle çeviri kipinde çevirmen paragrafı böler,
+#     sırayı değiştirir, taramanın düşürdüğü metni ve altyazıyı kaynak PDF'ten
+#     geri getirir (ölçüm: referanslarda onlarca 0-1 ve 1-2 eşleme; 386
+#     sayfalık bir çeviride dört "eşi olmayan" paragrafın dördü de böyle);
+#     kaynak gövdede karşılığının olmaması orada eklenmiş içerik kanıtı
+#     değildir.
+#   * Kaynakta hiç geçmeyen sayı: bire bir eşlenen düzyazı satırında, kaynak
+#     gövdenin HİÇBİR yerinde geçmeyen en az ``_LOSS_NUMBER_MIN_DIGITS``
+#     basamaklı sayı var VE satırın cümle sayısı kaynağınkinden fazla. Tek
+#     başına yeni sayı kanıt değildir: çevirmen saati 24 saatlik yazıma
+#     ("5pm" -> "17.00"), onyılı yıla ("in the twenties" -> "1920'li
+#     yıllarda") çevirebilir; ölçülen bir referansta 14 böyle sayı var.
+_LOSS_REPEAT_MIN_CHARS = 30
+_LOSS_REPEAT_WINDOW = 3
+_LOSS_REPEAT_PREFIX_RE = re.compile(
+    r"^(?:\\item\s*(?:\[[^\]]*\])?)?\s*(?:\(?\d{1,3}[.)])?\s*")
+_LOSS_REPEAT_KEY_RE = re.compile(r"[\W_]+")
+_LOSS_ADDED_UNIT_MIN_CHARS = 100
+# Eklenen birim cümle olmalı: en az bu kadar sözcük (dizin girdisi, etiket,
+# sayı dizisi değil).
+_LOSS_ADDED_UNIT_MIN_WORDS = 8
+# Sayı sayılmayan yazım dönüşümleri: saat ("17.00", "04:40") ve onyıl
+# ("1920'li", "1960'lar").
+_LOSS_ADDED_NUMBER_FORMAT_RE = re.compile(
+    r"(?<![\d.,])\d{1,2}[.:]\d{2}(?![\d.,])"
+    r"|\d{3,4}\s*['’]\s*l(?:[ıiuü]|[ae]r)")
+_LOSS_THREE_DIGITS_RE = re.compile(r"\d\D*\d\D*\d")
+# Display matematik satırı (açılış, kapanış ya da tek satırlık blok).
+_LOSS_DISPLAY_LINE_RE = re.compile(
+    r"\\\[|\\\]|^\s*\$\$|\\(?:begin|end)\{(?:"
+    + "|".join(_LOSS_DISPLAY_ENVS) + r")\*?\}")
+
+def belge_orani(kaynak_govde: str, ceviri_govde: str) -> float:
+    """Çevirinin kaynağa göre belge genelindeki boy oranı (kayıp kapısının
+    paragraf metinleriyle; uzunluk kanıtının beklenen boy çarpanı)."""
+    return _LossContext(kaynak_govde.split("\n"),
+                        ceviri_govde.split("\n")).doc_ratio
+
+
+class _LossContext:
+    """Kayıpsızlık kapısının analiz başına bağlamı: kaynak ve çeviri
+    paragrafları, küresel hizalama (boncuklar) ve satır eşlemesi.
+
+    Çeviri satırları 29a ile aynı biçimde verilir (TeX yolunda çevirmen
+    notları soyulmuş); ``tr_line_map`` soyulmuş satır numarasını özgün
+    çeviri satırına çevirir (not çok satırlıysa kayma olur).
+    """
+
+    def __init__(self, en_lines: List[str], tr_lines: List[str],
+                 tr_line_map: Optional[List[int]] = None) -> None:
+        self.en_lines = en_lines
+        self.tr_lines = tr_lines
+        self._tr_line_map = tr_line_map
+        self.en = _loss_split_paragraphs(en_lines)
+        self.tr = _loss_split_paragraphs(tr_lines)
+        self.en_texts = [p[0] for p in self.en]
+        self.tr_texts = [p[0] for p in self.tr]
+        self._en_first = [p[1] for p in self.en]
+        self._tr_first = [p[1] for p in self.tr]
+        self.doc_ratio = (sum(len(t) for t in self.tr_texts)
+                          / max(sum(len(t) for t in self.en_texts), 1))
+        self._beads: Optional[List[Tuple[int, int, int, int, int]]] = None
+        self._en_bead: List[int] = []
+        self._tr_bead: List[int] = []
+        self._bead_tr_line: List[int] = []
+        self._chapters: Optional[List[Tuple[int, str]]] = None
+        self._units: Optional[Tuple[List[Tuple[int, int, str, str]],
+                                    List[Tuple[int, str, int, bool]]]] = None
+
+    # -- hizalama ---------------------------------------------------------
+    @property
+    def beads(self) -> List[Tuple[int, int, int, int, int]]:
+        """Küresel hizalamanın boncukları (tembel; analiz başına bir kez)."""
+        if self._beads is None:
+            n, m = len(self.en), len(self.tr)
+            beads = None
+            if n and m:
+                beads = QCEngine._para_dp_beads(self.en_texts, self.tr_texts,
+                                                self.doc_ratio)
+            if beads is None:
+                # Hizalama yok (bir yan boş ya da bant dışı): sırayla eşle.
+                k = min(n, m)
+                beads = [(1, i, 1, i, 1) for i in range(k)]
+                beads += [(2, i, 1, m, 0) for i in range(k, n)]
+                beads += [(3, n, 0, j, 1) for j in range(k, m)]
+            self._beads = beads
+            self._en_bead = [0] * n
+            self._tr_bead = [0] * m
+            for b, (_code, i0, di, j0, dj) in enumerate(beads):
+                for i in range(i0, i0 + di):
+                    self._en_bead[i] = b
+                for j in range(j0, j0 + dj):
+                    self._tr_bead[j] = b
+            # Boncuğun çevirideki satırı: kendi ilk çeviri paragrafı; çeviri
+            # yanı boşsa (1-0) kendisinden sonraki ilk çeviri paragrafı.
+            last_line = self.tr[-1][2] if self.tr else 1
+            lines = [0] * len(beads)
+            nxt = last_line
+            for b in range(len(beads) - 1, -1, -1):
+                _code, _i0, _di, j0, dj = beads[b]
+                if dj:
+                    nxt = self.tr[j0][1]
+                lines[b] = nxt
+            self._bead_tr_line = lines
+        return self._beads
+
+    @staticmethod
+    def _para_index(firsts: List[int], paras: List[Tuple[str, int, int]],
+                    line: int) -> int:
+        """*line*'ı içeren paragraf; satır bir boşluktaysa (``\\begin``
+        satırı, boş satır) ardından gelen paragraf."""
+        if not paras:
+            return -1
+        k = bisect.bisect_right(firsts, line) - 1
+        if k < 0:
+            return 0
+        if line > paras[k][2] and k + 1 < len(paras):
+            return k + 1
+        return k
+
+    def bead_of_en_line(self, line: int) -> int:
+        _ = self.beads
+        k = self._para_index(self._en_first, self.en, line)
+        return self._en_bead[k] if k >= 0 else 0
+
+    def bead_of_tr_line(self, line: int) -> int:
+        _ = self.beads
+        k = self._para_index(self._tr_first, self.tr, line)
+        return self._tr_bead[k] if k >= 0 else 0
+
+    def tr_line_of_bead(self, bead: int) -> int:
+        """Boncuğun özgün çevirideki satırı (1 tabanlı)."""
+        _ = self.beads
+        if not self._bead_tr_line:
+            return 1
+        return self.orig_tr_line(self._bead_tr_line[bead])
+
+    def orig_tr_line(self, line: int) -> int:
+        """Bağlamın çeviri satır numarasını özgün çeviri satırına çevir."""
+        if self._tr_line_map is None:
+            return line
+        if 1 <= line <= len(self._tr_line_map):
+            return self._tr_line_map[line - 1]
+        return line
+
+    def tr_window(self, bead: int, radius: int) -> str:
+        """*bead* ± *radius* boncuğun çeviri paragraflarının metni."""
+        beads = self.beads
+        lo = max(0, bead - radius)
+        hi = min(len(beads) - 1, bead + radius)
+        parts: List[str] = []
+        for b in range(lo, hi + 1):
+            _code, _i0, _di, j0, dj = beads[b]
+            parts.extend(self.tr_texts[j0:j0 + dj])
+        return "\n\n".join(parts)
+
+    def en_text_of_bead(self, bead: int) -> str:
+        _code, i0, di, _j0, _dj = self.beads[bead]
+        return "\n\n".join(self.en_texts[i0:i0 + di])
+
+    def _raw_span(self, lines: List[str], paras: List[Tuple[str, int, int]],
+                  p0: int, p1: int) -> str:
+        """Paragraf ``[p0, p1)`` aralığının HAM satırları. Paragraf metni
+        ``\\begin``/``\\end`` satırlarını taşımaz; matematik akışı ortamı
+        tanıyabilsin diye aralık, önceki paragrafın bittiği satırdan
+        sonrakinin başladığı satıra kadar genişletilir."""
+        if p1 <= p0 or not paras:
+            return ""
+        first = paras[p0 - 1][2] + 1 if p0 > 0 else 1
+        last = paras[p1][1] - 1 if p1 < len(paras) else len(lines)
+        return "\n".join(lines[first - 1:last])
+
+    def tr_raw_window(self, bead: int, radius: int) -> str:
+        """*bead* ± *radius* boncuğun çeviri yanının ham satırları."""
+        beads = self.beads
+        lo = max(0, bead - radius)
+        hi = min(len(beads) - 1, bead + radius)
+        j_lo = beads[lo][3]
+        j_hi = beads[hi][3] + beads[hi][4]
+        return self._raw_span(self.tr_lines, self.tr, j_lo, j_hi)
+
+    def en_raw_window(self, bead: int, radius: int) -> str:
+        """*bead* ± *radius* boncuğun kaynak yanının ham satırları."""
+        beads = self.beads
+        lo = max(0, bead - radius)
+        hi = min(len(beads) - 1, bead + radius)
+        i_lo = beads[lo][1]
+        i_hi = beads[hi][1] + beads[hi][2]
+        return self._raw_span(self.en_lines, self.en, i_lo, i_hi)
+
+    # -- satır birimleri ----------------------------------------------------
+    def para_lines(self, tr_side: bool, k: int) -> List[Tuple[int, str]]:
+        """*k*. paragrafın satırları: ``[(satır no, metin), ...]``
+        (``_loss_split_paragraphs``'ın paragrafa aldığı satırlar)."""
+        lines = self.tr_lines if tr_side else self.en_lines
+        _text, first, last = (self.tr if tr_side else self.en)[k]
+        out: List[Tuple[int, str]] = []
+        for n in range(first, last + 1):
+            text = lines[n - 1].strip()
+            if text and not text.startswith(("\\begin", "\\end", "%")):
+                out.append((n, text))
+        return out
+
+    def line_units(self) -> Tuple[List[Tuple[int, int, str, str]],
+                                  List[Tuple[int, str, int, bool]]]:
+        """Satır düzeyinde eşleme (tembel; analiz başına bir kez).
+
+        Döner ``(çiftler, fazlalar)``:
+          * çiftler: bire bir eşlenen satırlar ``(kaynak satırı, çeviri
+            satırı, kaynak metni, çeviri metni)``;
+          * fazlalar: kaynakta eşi olmayan çeviri satırları ``(çeviri satırı,
+            metin, yakın kaynak satırı, bölünmüş)``. ``bölünmüş`` yanlışsa
+            satırın hizalamada hiç eşi yoktur (0-1) ve iki komşusu temiz
+            hizalanmıştır; doğruysa satır, tek kaynak birimine eşlenen İKİ
+            çeviri biriminden biridir ve öteki tek başına kaynağa uymaktadır
+            (1-2).
+
+        Çok satırlı paragrafta (liste, boş satırla ayrılmamış gövde) satırlar
+        paragrafın içinde aynı uzunluk tabanlı hizalamayla eşlenir.
+        """
+        if self._units is not None:
+            return self._units
+        beads = self.beads
+        ratio = self.doc_ratio if self.doc_ratio > 0 else 1.0
+        low = QCEngine._PARA_RESYNC_RATIO_LOW
+        high = QCEngine._PARA_RESYNC_RATIO_HIGH
+        tol = _LOSS_LEN_MEMBER_TOLERANCE
+        pairs: List[Tuple[int, int, str, str]] = []
+        extras: List[Tuple[int, str, int, bool]] = []
+
+        def _fits(en_len: int, tr_len: int) -> bool:
+            return low * en_len * ratio <= tr_len <= high * en_len * ratio
+
+        def _extra_member(en_len: int, first: int, second: int) -> int:
+            """1-2 eşlemede fazla olan üye (0/1): öteki üye tek başına
+            kaynağa uyuyorsa (iki üye de uyuyorsa ötekisi kaynağa daha yakın
+            olan). Hiçbiri tek başına uymuyorsa (bölünmüş paragraf) -1."""
+            expected = max(en_len * ratio, 1.0)
+            hits = [(abs(other - expected), k)
+                    for k, other in ((0, second), (1, first))
+                    if abs(other - expected) <= tol * expected]
+            return min(hits)[1] if hits else -1
+
+        def _bead_fits(b: int) -> bool:
+            if not 0 <= b < len(beads):
+                return False
+            code, i0, _di, j0, _dj = beads[b]
+            return code == 1 and _fits(len(self.en_texts[i0]),
+                                       len(self.tr_texts[j0]))
+
+        for b, (code, i0, di, j0, dj) in enumerate(beads):
+            if code == 3:
+                if _bead_fits(b - 1) and _bead_fits(b + 1):
+                    hint = self.en[beads[b - 1][1]][2]
+                    extras.extend((n, text, hint, False)
+                                  for n, text in self.para_lines(True, j0))
+                continue
+            if code == 5:
+                k = _extra_member(len(self.en_texts[i0]),
+                                  len(self.tr_texts[j0]),
+                                  len(self.tr_texts[j0 + 1]))
+                if k >= 0:
+                    extras.extend((n, text, self.en[i0][1], True)
+                                  for n, text in self.para_lines(True, j0 + k))
+                continue
+            if code != 1:
+                continue
+            en_text, tr_text = self.en_texts[i0], self.tr_texts[j0]
+            if "\n" not in en_text and "\n" not in tr_text:
+                pairs.append((self.en[i0][1], self.tr[j0][1], en_text, tr_text))
+                continue
+            en_l = self.para_lines(False, i0)
+            tr_l = self.para_lines(True, j0)
+            if len(en_l) == len(tr_l):
+                pairs.extend((a[0], c[0], a[1], c[1])
+                             for a, c in zip(en_l, tr_l))
+                continue
+            sub = QCEngine._para_dp_beads([t for _n, t in en_l],
+                                          [t for _n, t in tr_l], ratio)
+            if not sub:
+                continue
+
+            def _sub_fits(k: int) -> bool:
+                c, a0, _da, c0, _dc = sub[k]
+                return c == 1 and _fits(len(en_l[a0][1]), len(tr_l[c0][1]))
+
+            for k, (c, a0, _da, c0, _dc) in enumerate(sub):
+                if c == 1:
+                    pairs.append((en_l[a0][0], tr_l[c0][0],
+                                  en_l[a0][1], tr_l[c0][1]))
+                elif c == 3 and len(sub) > 1:
+                    if ((k == 0 or _sub_fits(k - 1))
+                            and (k == len(sub) - 1 or _sub_fits(k + 1))):
+                        hint = en_l[min(a0, len(en_l) - 1)][0]
+                        extras.append((tr_l[c0][0], tr_l[c0][1], hint, False))
+                elif c == 5:
+                    m = _extra_member(len(en_l[a0][1]), len(tr_l[c0][1]),
+                                      len(tr_l[c0 + 1][1]))
+                    if m >= 0:
+                        extras.append((tr_l[c0 + m][0], tr_l[c0 + m][1],
+                                       en_l[a0][0], True))
+        self._units = (pairs, extras)
+        return self._units
+
+    # -- yer belirleme ----------------------------------------------------
+    def locate_deficits(self, en_elems: List[int], tr_elems: List[int],
+                        deficit: int) -> List[Tuple[int, int]]:
+        """Sayım açığının yerleri: ``[(kaynak satırı, boncuk), ...]``.
+
+        Boncuklar sırayla gezilir ve birikimli fark (kaynak - çeviri öğe
+        sayısı) izlenir. Farkın *k* düzeyine SON kez çıktığı boncuk, *k*.
+        eksik öğenin düştüğü yerdir: yerel hizalama kaymaları (bir boncukta
+        eksik, komşusunda fazla) birbirini götürür, kalıcı basamak kalır.
+        """
+        beads = self.beads
+        if deficit <= 0 or not beads:
+            return []
+        nb = len(beads)
+        diff = [0] * nb
+        en_by_bead: Dict[int, List[int]] = {}
+        for line in en_elems:
+            b = self.bead_of_en_line(line)
+            diff[b] += 1
+            en_by_bead.setdefault(b, []).append(line)
+        for line in tr_elems:
+            diff[self.bead_of_tr_line(line)] -= 1
+        last_cross: Dict[int, int] = {}
+        level = 0
+        for b in range(nb):
+            new_level = level + diff[b]
+            if new_level > level:
+                for k in range(max(level, 0) + 1, new_level + 1):
+                    last_cross[k] = b
+            level = new_level
+        out: List[Tuple[int, int]] = []
+        used: Counter = Counter()
+        for k in range(1, deficit + 1):
+            b = last_cross.get(k)
+            if b is None or b not in en_by_bead:
+                continue
+            elems = en_by_bead[b]
+            pick = elems[max(0, len(elems) - 1 - used[b])]
+            used[b] += 1
+            out.append((pick, b))
+        return out
+
+    # -- bölüm ------------------------------------------------------------
+    def chapter_at(self, orig_tr_line: int, tr_lines: List[str]) -> str:
+        """Özgün çeviride *orig_tr_line*'dan önceki en yakın bölüm başlığı
+        (``\\chapter``; belgede hiç yoksa ``\\section``)."""
+        if self._chapters is None:
+            found: Dict[str, List[Tuple[int, str]]] = {}
+            for n, line in enumerate(tr_lines, 1):
+                m = _LOSS_HEADING_RE.match(line)
+                if m:
+                    found.setdefault(m.group(1), []).append(
+                        (n, _loss_heading_title(line)))
+            self._chapters = []
+            for level in ("chapter", "section", "part", "subsection"):
+                if found.get(level):
+                    self._chapters = found[level]
+                    break
+        title = ""
+        for n, text in self._chapters:
+            if n > orig_tr_line:
+                break
+            title = text
+        return title
+
+
+# Model çıktısı artıkları (B2, Ek 1: tak-çıkar; kural modelden bağımsız).
+# Genel sohbet modelleri çevirinin yanına kaynakta olmayan metin ekleyebilir:
+# ön söz, düşünme metni ve sohbet şablonu belirteçleri, kod çiti, ret ya da
+# öz anlatım, açıklama notu. Her desen KAYNAKLA karşılaştırılır: kaynağın
+# hizalanan yerinde de aynı desen varsa (yapay zekâ üzerine bir kitap bu
+# sözleri gerçekten içerebilir) bulgu yazılmaz.
+_MODEL_ARTIFACT_PATTERNS: Tuple[Tuple[str, "re.Pattern"], ...] = (
+    ("ön söz", re.compile(
+        r"^\s*(?:(?:sure|certainly|of course|okay|ok)[,!.]?\s+)?"
+        r"(?:here(?:'s|\s+is|\s+are)\s+(?:the|your|my|a)\s+(?:[\w-]+\s+){0,3}"
+        r"translat\w+"
+        r"|(?:the\s+)?(?:turkish\s+)?translation(?:\s+into\s+turkish)?\s*:"
+        r"|(?:türkçe\s+)?çeviri(?:si)?\s*:"
+        r"|işte\s+(?:[\w-]+\s+){0,3}çeviri\w*"
+        r"|aşağıda\s+(?:[\w-]+\s+){0,3}çeviri\w*\s+(?:yer\s+al|bulun|ver)\w*"
+        r"|(?:elbette|tabii(?:\s+ki)?|tamam)[,!.]\s+(?:işte|aşağıda)\b)",
+        re.IGNORECASE)),
+    ("düşünme metni ya da sohbet şablonu", re.compile(
+        r"</?think(?:ing)?>"
+        r"|<\|(?:im_start|im_end|endoftext|eot_id|start_header_id|"
+        r"end_header_id|channel|message|start|end|return)\|>"
+        r"|</?(?:start|end)_of_turn>|\[/?INST\]|<</?SYS>>"
+        r"|^\s*(?:assistant|analysis)\s*$"
+        r"|^\s*#{2,3}\s*(?:response|instruction|input|output)\s*:?\s*$",
+        re.IGNORECASE)),
+    ("kod çiti", re.compile(r"^\s*```")),
+    ("ret ya da öz anlatım", re.compile(
+        r"\b(?:I'?m\s+sorry,?\s+but"
+        r"|I\s+(?:can(?:no|')t|am\s+unable\s+to)\s+"
+        r"(?:translate|assist|help|comply|provide)"
+        r"|as\s+an\s+AI(?:\s+language\s+model)?"
+        r"|üzgünüm,?\s+(?:ancak|ama|fakat)"
+        r"|bir\s+(?:yapay\s+zek[aâ]|dil\s+modeli)\s+olarak)\b",
+        re.IGNORECASE)),
+)
+# Açıklama notu ("Not: ..."): yalnız yerel model yolunda ve yalnız not
+# kaynakta karşılığı olmayan bir FAZLALIK ise (eşsiz çeviri paragrafı ya da
+# beklenenden belirgin uzun paragraf). TeX yolunda çevirmen notu meşrudur.
+_MODEL_NOTE_RE = re.compile(
+    r"^\s*(?:\(\s*)?(?:not|note|açıklama|translator'?s?\s+note|"
+    r"çevir(?:men|i)\w*\s+notu)\s*:", re.IGNORECASE)
+_SOURCE_NOTE_RE = re.compile(
+    r"^\s*(?:\\\w+\{)?\s*(?:\(\s*)?(?:note|n\.\s?b\.|nb|remark|notice|"
+    r"hinweis|anmerkung|bemerkung|remarque|nota|nota\s+bene|observaci[oó]n|"
+    r"osservazione|примечание|замечание)\b", re.IGNORECASE)
+_MODEL_NOTE_MIN_RATIO = 1.3   # notlu paragraf beklenenin en az bu katı uzun
+
+# 29a/29b ileti başlangıçları (kayıpsızlık kapısı bu bulguları tanır).
+_MSG_29A_LOSS = "Information loss: TR paragraph"
+_MSG_29A_BLOAT = "Possible hallucination/repetition: TR paragraph"
+_MSG_29B_LOOP = "MT repetition loop detected"
+
+
 class QCEngine:
     """Post-translation quality control engine.
 
@@ -1761,10 +3939,16 @@ class QCEngine:
                  book_type: Optional[str] = None,
                  user_defined_envs: Optional[Iterable[str]] = None,
                  kitap_sozlugu=None,
-                 tutarlilik_denetimi: bool = True) -> None:
+                 tutarlilik_denetimi: bool = True,
+                 min_score: float = QC_MIN_SCORE) -> None:
         # Book type for context-aware checks (e.g. skip first_person_academic
         # for non-academic genres like 'philosophy', 'novel')
         self._book_type: Optional[str] = book_type
+        # B2 (2026-11-11): çıkış eşiği (config.defaults.QC_MIN_SCORE).
+        # Kayıpsızlık kapısının tavanı buna göre kurulur (eşik - pay); eşiği
+        # değiştiren çağıran aynı değeri burada da vermelidir.
+        self._min_score: float = float(min_score)
+        self._loss_ctx: Optional[_LossContext] = None
 
         # G2c (KARAR 25, 2026-10-05): kitabın kendi sözlüğü
         # (latex_pipeline.kitap_sozlugu.KitapSozlugu; glossary_shared.tsv).
@@ -1974,6 +4158,14 @@ class QCEngine:
         # tuttuğu satırlar (kulvar F2): Check 34 bu satırlarda İngilizce
         # artikel aramaz ("a principiis" Latincedir).
         self._foreign_quote_lines: Set[int] = set()
+        # C3 (B-4, 2026-11-11): son birim kararında (``_prose_unit_verdict``)
+        # alıntı muafiyeti uygulandı mı? Yalnız düzyazı komutundan oluşan
+        # satır (``\\textit{<Latince paragraf>}``) muaf kalınca satır
+        # ``_foreign_quote_lines``'a da yazılır.
+        self._unit_quote_hit: bool = False
+        # C3 (B-17): çevrilmemiş tablo hücresi taşıyan satırlar (öbek
+        # denetimi bu satırları ikinci kez saymaz).
+        self._table_src_lines: Set[int] = set()
         # Check 2'nin karışık dilli (Türkçe + İngilizce cümle) diye raporladığı
         # satırlar: Check 34 bunlarda artikeli ikinci kez saymaz.
         self._mixed_language_lines: Set[int] = set()
@@ -2152,6 +4344,10 @@ class QCEngine:
         "hallucination",
         "foreign_language_leakage",
         "number_hallucination",
+        # 2026-10-26 (JRD_Kitap_1): kaynağın OCR matematiğini çeviriye geri
+        # sokuyordu; AutoFixer listesiyle senkron.
+        "inline_math_loss",
+        "broken_inline_math",
     })
 
     def _source_context(self, source_body: str) -> Optional[_SourceContext]:
@@ -2319,6 +4515,7 @@ class QCEngine:
         if not translated_body or not translated_body.strip():
             logger.warning("Empty translated body -- nothing to check.")
             report.score = 0.0
+            report.raw_score = 0.0
             return report
 
         tr_lines = translated_body.split("\n")
@@ -2334,12 +4531,22 @@ class QCEngine:
         self._src_ctx = self._source_context(source_body)
         self._untranslated_lines = {}
         self._foreign_quote_lines = set()
+        self._unit_quote_hit = False
+        self._table_src_lines = set()
         self._mixed_language_lines = set()
         # Kulvar G4: kaynak dilde cümle bulunan satırlar (Check 19 aynı
         # satırı ikinci kez saymasın).
         self._src_sentence_lines = set()
         self._src_paragraphs = None
         self._ocr_corrected_src_nums = set()
+        # A2: satırın yalnız bir kısmı kaynak dilde kaldıysa (karışık satır,
+        # Türkçe satırda kaynak dilde cümle/öbek) o kısmın sözcük sayısı;
+        # bütünlük tavanının payı (bkz. _fill_length_measures).
+        self._partial_src_words: Dict[int, int] = {}
+        # Check 2'nin dil temizliğinden geçmiş satırları (yeniden kullanım).
+        self._lang_lines: Optional[List[str]] = None
+        # B2: 29a ile kayıpsızlık kapısının ortak bağlamı (analiz başına).
+        self._loss_ctx: Optional[_LossContext] = None
 
         logger.info(
             "QC Engine: analyzing %d TR lines, %d EN lines.",
@@ -2353,6 +4560,9 @@ class QCEngine:
         self._check_untranslated_blocks(
             translated_body, tr_lines, report,
         )
+        # C3 (B-17): Check 2 tablo satırlarını dışlar; çevrilmemiş hücreler
+        # burada ayrıca tartılır.
+        self._check_untranslated_table_cells(tr_lines, en_lines, report)
         self._check_prompt_leakage(
             translated_body, tr_lines, report,
         )
@@ -2407,7 +4617,7 @@ class QCEngine:
             translated_body, tr_lines, report,
         )
         self._check_foreign_language_leakage(
-            translated_body, tr_lines, report,
+            translated_body, tr_lines, report, source_body=source_body,
         )
         self._check_antonym_guard(
             translated_body, source_body, tr_lines, en_lines, report,
@@ -2446,7 +4656,7 @@ class QCEngine:
             translated_body, source_body, tr_lines, en_lines, report,
         )
         self._check_wrong_translation(
-            translated_body, tr_lines, report,
+            translated_body, tr_lines, report, source_body,
         )
         # G2c (KARAR 25): kitap sözlüğüne göre terim tutarlılığı (UYARI).
         self._check_term_consistency(
@@ -2477,6 +4687,17 @@ class QCEngine:
         self._check_pipeline_artifacts(
             translated_body, source_body, tr_lines, en_lines, report,
         )
+        # Kulvar A2 (2026-10-17): Türkçe yüzde yazımı (kalem 5) ve Türkçe
+        # cümlede kaynak dilde kalmış öbek (kalem 3). Satır kümeleri
+        # (çevrilmemiş/karışık/kaynak dilde cümle) dolduktan sonra koşar.
+        self._check_turkish_percent(tr_lines, report)
+        self._check_source_phrases(tr_lines, report)
+        # Kulvar B2 (2026-11-11): kayıpsızlık kapısı. Bütün denetimlerden
+        # sonra koşar: hazır bulguları kayıp defterine alır, kanıtlı içerik
+        # kaybını konumuyla ekler, sayfalama artıklarını ayrı sayar.
+        self._check_content_loss(
+            translated_body, source_body, tr_lines, en_lines, report,
+        )
 
         # Manual/agent translation (Yol A): downgrade MT-feedback checks to
         # report-only so the AutoFixer never re-translates agent output with
@@ -2486,12 +4707,15 @@ class QCEngine:
                 if issue.check_name in self._MT_FEEDBACK_CHECKS:
                     issue.auto_fixable = False
 
-        # Calculate score
+        # Calculate score (A2: uzunluk ölçeği + bütünlük tavanı)
+        self._fill_length_measures(report, translated_body)
         report.score = self._calculate_score(report)
 
         logger.info(
-            "QC Engine: %d issues found, score %.0f/100.",
-            len(report.issues), report.score,
+            "QC Engine: %d issues found, score %.0f/100 (ham %.0f, ölçek %.3f, "
+            "kaynak dilde kalan %%%.2f).",
+            len(report.issues), report.score, report.raw_score,
+            report.length_scale, 100.0 * report.untranslated_share,
         )
 
         return report
@@ -2504,20 +4728,78 @@ class QCEngine:
     # Score calculation
     # ------------------------------------------------------------------
 
-    def _calculate_score(self, report: QCReport) -> float:
-        """Calculate overall quality score from issue counts.
+    def _fill_length_measures(self, report: QCReport,
+                              translated_body: str) -> None:
+        """Ölçek ve tavan girdilerini rapora yaz (A2, 2026-10-17).
 
-        Deduction formula:
-            critical: -15 each
-            high:     -8 each
-            medium:   -3 each
-            low:      -1 each
+        * ``length_words``: kaynak gövdenin doğal dil sözcüğü (matematik,
+          komut, yorum temizlenmiş; ``_SourceContext`` ile önbellekli —
+          AutoFix turlarında gövde değişse de ölçek sabit kalır). Kaynak
+          yoksa çevirinin sözcüğü.
+        * ``length_scale``: ``min(1, SCORE_REFERENCE_WORDS / length_words)``.
+        * ``untranslated_share``: Check 2'nin kaynak dilde saydığı satırların
+          (tümü) ve kısmen kaynak dilde kalan satırların (kaynak dildeki
+          kısım) sözcük toplamı / çevirinin sözcüğü.
         """
-        score = 100.0
-        score -= report.critical_count * 15
-        score -= report.high_count * 8
-        score -= report.medium_count * 3
-        score -= report.low_count * 1
+        ld = _lang_detect()
+        lines = self._lang_lines
+        if lines is None or len(lines) != translated_body.count("\n") + 1:
+            lines = _clean_for_language(translated_body).split("\n")
+        per_line = [len(ld.tokenize_words(ln)) for ln in lines]
+        tr_words = sum(per_line)
+        ctx = self._src_ctx
+        length = ctx.word_count if ctx is not None and ctx.word_count else tr_words
+        report.length_words = int(length)
+        report.length_scale = (min(1.0, SCORE_REFERENCE_WORDS / length)
+                               if length > 0 else 1.0)
+        src_words = 0
+        for idx in self._untranslated_lines:
+            if 1 <= idx <= len(per_line):
+                src_words += per_line[idx - 1]
+        for idx, n in self._partial_src_words.items():
+            if idx in self._untranslated_lines or not 1 <= idx <= len(per_line):
+                continue
+            src_words += min(n, per_line[idx - 1])
+        report.untranslated_share = (min(1.0, src_words / tr_words)
+                                     if tr_words else 0.0)
+
+    def _calculate_score(self, report: QCReport) -> float:
+        """Puan (A2, 2026-10-17; ayrıntı: modül başındaki "Puan" bölümü).
+
+        Ham puan = 100 - Σ SCORE_DEDUCTION (eski formül, aynen). Kısa
+        belgede (``length_scale == 1``) puan ham puandır. Uzun belgede
+        ölçeklenen düşümler ``length_scale`` ile çarpılır,
+        ``_is_unscaled_issue`` bulguları tam düşülür ve puan bütünlük
+        tavanını (kaynak dilde kalan pay) aşamaz. ``report.raw_score`` ve
+        (bağlıyorsa) ``report.score_ceiling`` burada doldurulur.
+        """
+        total = 0.0
+        unscaled = 0.0
+        for issue in report.issues:
+            w = SCORE_DEDUCTION.get(issue.severity, 0.0)
+            total += w
+            if _is_unscaled_issue(issue):
+                unscaled += w
+        report.raw_score = max(0.0, 100.0 - total)
+        report.score_ceiling = None
+        report.loss_ceiling = None
+        f = report.length_scale
+        if f >= 1.0:
+            score = report.raw_score
+        else:
+            score = 100.0 - (f * (total - unscaled) + unscaled)
+            ceiling = 100.0 - (SCORE_UNTRANSLATED_POINTS_PER_PERCENT
+                               * 100.0 * report.untranslated_share)
+            if ceiling < score:
+                report.score_ceiling = max(0.0, ceiling)
+                score = ceiling
+        # B2 (2026-11-11): kayıpsızlık kapısı. Gerçek içerik kaybı varsa
+        # puan, belge kısa da olsa uzun da olsa, eşiğin altında kalır.
+        if report.loss_gate_failed:
+            loss_ceiling = self._min_score - QC_LOSS_GATE_MARGIN
+            if loss_ceiling < score:
+                report.loss_ceiling = max(0.0, loss_ceiling)
+                score = loss_ceiling
         return max(0.0, score)
 
     # ------------------------------------------------------------------
@@ -2652,11 +4934,35 @@ class QCEngine:
             ))
 
         # Compare \tag{} values
-        en_tags = set(re.findall(r"\\tag\{([^}]+)\}", en_text))
-        tr_tags = set(re.findall(r"\\tag\{([^}]+)\}", tr_text))
+        # D4 (2026-11-10): harf ekli numarada ek, çeviride başka alfabeyle
+        # yazılır (kaynak "2.71б", çeviri "2.71b"); eskiden bu "eksik etiket"
+        # (CRITICAL) sayılıyordu. Harf eki olan etiketler numara köküyle ve
+        # adetle karşılaştırılır (kök başına kaç harfli etiket var).
+        def _tag_key(tag: str) -> str:
+            m = re.fullmatch(r"\s*(\d+(?:\.\d+)*)\s*[^\W\d_]{1,2}\s*", tag)
+            return m.group(1) + "+harf" if m else tag.strip()
 
-        missing_tags = en_tags - tr_tags
-        extra_tags = tr_tags - en_tags
+        en_list = re.findall(r"\\tag\{([^}]+)\}", en_text)
+        tr_list = re.findall(r"\\tag\{([^}]+)\}", tr_text)
+        en_keys = Counter(_tag_key(t) for t in en_list)
+        tr_keys = Counter(_tag_key(t) for t in tr_list)
+
+        def _eksikler(kaynak: list, fark: Counter) -> set:
+            kalan = dict(fark)
+            out = set()
+            for t in reversed(kaynak):       # harfli kökte sondaki eksiktir
+                k = _tag_key(t)
+                if kalan.get(k, 0) > 0 and t not in out:
+                    out.add(t)
+                    kalan[k] -= 1
+            return out
+
+        # Aynı etiketin yinelenmesi eskisi gibi sayılmaz (küme karşılaştırması):
+        # anahtar başına en çok bir fark, harfli köklerde adet farkı.
+        en_set = {k: (v if k.endswith("+harf") else 1) for k, v in en_keys.items()}
+        tr_set = {k: (v if k.endswith("+harf") else 1) for k, v in tr_keys.items()}
+        missing_tags = _eksikler(en_list, Counter(en_set) - Counter(tr_set))
+        extra_tags = _eksikler(tr_list, Counter(tr_set) - Counter(en_set))
 
         if missing_tags:
             report.issues.append(QCIssue(
@@ -2967,6 +5273,10 @@ class QCEngine:
         # Build a set of line indices inside tabular environments
         # Tables must stay untranslated (proje kuralı: tablo içeriği korunur)
         tabular_lines = self._find_tabular_lines(tr_lines)
+        # D5 (2026-11-10): çok satırlı görüntü matematiğinin iç satırları
+        # düzyazı değildir ("\\operatorname{tg} \\omega \\tau …" dolu satır
+        # "çevrilmemiş İngilizce paragraf" sayılıyordu).
+        math_lines = self._find_display_math_lines(tr_lines)
 
         # Kaynak-dil taraması için metin BİR KEZ temizlenir: denklem
         # ortamları ve \[ ... \] blokları çok satırlı olabildiğinden satır
@@ -2980,6 +5290,8 @@ class QCEngine:
             logger.debug("Kaynak-dil maskesi satır hizasını bozdu; "
                          "çok dilli kaynak taraması atlandı.")
             src_lines = None
+        # A2: aynı temizlik puanın sözcük sayımında yeniden kullanılır.
+        self._lang_lines = src_lines
         has_non_latin = bool(ld.NON_LATIN_CHAR_RE.search(tr_text))
 
         # Process line by line, tracking consecutive untranslated lines.
@@ -3002,6 +5314,12 @@ class QCEngine:
 
             # Skip tabular environment lines (tables stay in English)
             if line_idx in tabular_lines:
+                self._flush_english_streak(consecutive_english, report)
+                consecutive_english = []
+                continue
+
+            # D5: çok satırlı görüntü matematiğinin satırları
+            if line_idx in math_lines:
                 self._flush_english_streak(consecutive_english, report)
                 consecutive_english = []
                 continue
@@ -3090,8 +5408,14 @@ class QCEngine:
             # komutunun argümanı yine de ayrı birim olarak sınıflanır —
             # "\textit{<paragraf>}", "\caption{<altyazı>}" satırları).
             if self._is_latex_only_line(work):
+                self._unit_quote_hit = False
                 unit = (self._prose_unit_verdict(work, web_ref=had_url)
                         if units_ok else None)
+                # C3 (B-4): satırın tek düzyazısı kaynakta aynen geçen
+                # üçüncü dil alıntısıysa (``\textit{<Latince paragraf>}``)
+                # satır alıntı sayılır (Check 34 ve öbek denetimi de atlar).
+                if unit is None and self._unit_quote_hit:
+                    self._foreign_quote_lines.add(line_idx)
                 self._apply_prose_unit(unit, line_idx, stripped,
                                        consecutive_english, report)
                 continue
@@ -3174,6 +5498,8 @@ class QCEngine:
 
                 if en_ratio > 0.3 and en_words > 8:
                     self._mixed_language_lines.add(line_idx)
+                    # A2: bütünlük tavanı satırın İngilizce kısmını sayar.
+                    self._partial_src_words[line_idx] = en_words
                     # 5 Ekim 2026: önem derecesi satırdaki çevrilmemiş
                     # İngilizce cümle miktarıyla ölçeklenir (çevrilmemiş
                     # satırla aynı eşikler). Eskiden hep MEDIUM'du; yarısı
@@ -3353,6 +5679,190 @@ class QCEngine:
 
         return code_lines
 
+    _TABLE_RULE_RE = re.compile(
+        r"\\(?:toprule|midrule|bottomrule|hline|endhead|endfirsthead|"
+        r"endfoot|endlastfoot)\b"
+        r"|\\c(?:mid)?rule(?:\([^)]*\))?\{[^}]*\}")
+    _TABLE_CELL_SPLIT_RE = re.compile(r"(?<!\\)&")
+    _TABLE_ROW_END_RE = re.compile(r"\\\\(?:\s*\[[^\]]*\])?")
+
+    def _check_untranslated_table_cells(self, tr_lines: List[str],
+                                        en_lines: List[str],
+                                        report: QCReport) -> None:
+        """C3 (B-17, 2026-11-11): kaynak dilde bırakılmış tablo hücreleri.
+
+        Check 2 tablo satırlarını "tablolar korunur" diye dışlıyor; yerel
+        model yolu ve TeX yolu tabloyu çevirdiği için bütünüyle kaynak
+        dilde kalan tablo (Rusça kitapta bütün hücreler Rusça) yalnız öbek
+        uyarısı alıyordu. Hücre kararı (kaynak varsa):
+
+        * metin hücresi: matematik dışında en az bir
+          ``TABLE_CELL_MIN_WORD_CHARS`` harfli sözcük (birim simgesi ve
+          büyük harfli kısaltma hariç); Türkçeye özgü harf (ş, ğ, ı, İ)
+          taşıyan hücre çevrilmiştir;
+        * çevrilmemiş hücre: sözcük dizisi kaynakta aynen geçer VE kaynak
+          dil kanıtı vardır: Latin dışı alfabe ya da küçük harfle başlayan,
+          kaynağın tablo dışı metninde de geçen (düzyazı sözcüğü: "shape")
+          sözcük. Tek büyük harfli sözcük kanıt değildir (özel ad olabilir);
+          yalnız tablolarda geçen küçük harfli ad (dosya biçimi, program adı:
+          "zlib", "pem") da değildir. Çevirinin tablo dışı metninde aynen
+          kullandığı sözcük çevirinin bilerek koruduğu terimdir, sayılmaz.
+          Kod/tanımlayıcı hücresi (matematik dışında alt çizgi, ``\\texttt``)
+          ve harf-rakam karışık belirteç ("b8303fc1", "bzip2") metin değildir;
+        * bütün tablo: başlık satırında aynen geçen bir metin hücresi var ve
+          metin hücrelerinin en az ``TABLE_VERBATIM_SHARE`` payı (en az
+          ``TABLE_VERBATIM_MIN_CELLS``) aynen ise aynen geçen her metin
+          hücresi çevrilmemiştir.
+
+        Önem çevrilmemiş paragraf gibi: bütünüyle çevrilmemiş tablo CRITICAL
+        (ardışık blok), tek tek hücreler toplam uzunluklarına göre
+        (``UNTRANSLATED_PARAGRAPH_CHARS`` / ``UNTRANSLATED_SENTENCE_CHARS``;
+        "parabola" gibi tek sözcük MEDIUM). Sözcükler kaynak dilde
+        kalan paya girer (``_partial_src_words``). Kaynakça ve kod ortamı
+        taranmaz. Rapor-only: hücreleri yeniden çevirmek sütun yapısını
+        bozabilir, onarım çeviri zincirinin işidir.
+        """
+        ctx = self._src_ctx
+        if ctx is None or not ctx.norm_words.strip():
+            return
+        ld = _lang_detect()
+        tr_common = ld.frequent_words("tr")
+        tabular = self._find_tabular_lines(tr_lines)
+        if not tabular:
+            return
+        skip = (self._find_bibliography_lines(tr_lines)
+                | self._find_code_env_lines(tr_lines))
+
+        # Çevirinin tablo dışındaki metninde aynen kullandığı sözcük çevirinin
+        # bilerek koruduğu terimdir (ürün/kod adı, eser adı: "gzip", "Behave");
+        # hücrede de kanıt sayılmaz. Kaynağın tablo dışı metni: Latin
+        # alfabeli küçük harfli sözcüğün düzyazı sözcüğü olduğunun kanıtı.
+        def _prose_words(lines: List[str]) -> frozenset:
+            tab = self._find_tabular_lines(lines)
+            return frozenset(ld.tokenize_words(_clean_for_language("\n".join(
+                ln for n, ln in enumerate(lines, 1) if n not in tab))))
+
+        tr_kept = _prose_words(tr_lines)
+        src_prose = _prose_words(en_lines)
+
+        def _cell_verdict(cell: str) -> Optional[Tuple[bool, bool, int]]:
+            """(aynen, kanıtlı, sözcük sayısı) ya da None (metin değil)."""
+            if _TABLE_CODE_CELL_RE.search(_loss_inline_sub(cell, " ")):
+                return None
+            clean = _clean_for_language(cell)
+            # Harf-rakam karışık belirteç (özet değeri, sürüm adı) atılır.
+            clean = " ".join(w for w in clean.split()
+                             if not (any(c.isdigit() for c in w)
+                                     and any(c.isalpha() for c in w)))
+            # Çevrilmiş (Türkçe) hücre de metin hücresidir: bütün tablo
+            # payının paydasına girer (sözcük sayısı yalnız işaretlenen
+            # hücrelerde kullanılır).
+            if any(c in clean for c in "şğıİŞĞ"):
+                return (False, False, 1)
+            runs = _LETTER_RUN_RE.findall(clean)
+            evid = [w for w in runs
+                    if len(w) >= TABLE_CELL_MIN_WORD_CHARS
+                    and w.lower() not in _TABLE_UNIT_WORDS
+                    and not w.isupper()
+                    and _TABLE_VOWEL_RE.search(w)
+                    and not _TABLE_ROMAN_RE.match(w)]
+            if not evid:
+                return None
+            evid = [w for w in evid if w.lower() not in tr_kept]
+            if not evid:
+                # Bütün kanıt sözcükleri çevirinin kendi metninde de var.
+                return (False, False, 1)
+            words = ld.tokenize_words(clean)
+            verbatim = (" " + " ".join(words) + " ") in ctx.norm_words
+            strong = verbatim and any(
+                ld.NON_LATIN_CHAR_RE.search(w)
+                or (w[0].islower() and w.lower() not in tr_common
+                    and w.lower() in src_prose)
+                for w in evid)
+            return (verbatim, strong, len(words))
+
+        # Tabloları ardışık satır kümelerine ayır.
+        blocks: List[List[int]] = []
+        for n in sorted(tabular):
+            if blocks and n == blocks[-1][-1] + 1:
+                blocks[-1].append(n)
+            else:
+                blocks.append([n])
+        def _label(flagged_cells: List[Tuple]) -> str:
+            # Kaynağın dili; kısa belgede dil saptanamıyorsa hücrelerin
+            # alfabesi (Latin dışıysa), yoksa İngilizce (Check 2 ile aynı).
+            code = ctx.lang or ""
+            if not code:
+                txt = _clean_for_language(" ".join(c[1] for c in flagged_cells))
+                if ld.NON_LATIN_CHAR_RE.search(txt):
+                    v = ld.classify_script_line(txt)
+                    code = v.code if v is not None else ""
+            return "English" if code in ("", "en") else ld.language_name_en(code)
+
+        for block in blocks:
+            cells: List[Tuple[int, str, bool, bool, int]] = []
+            header_line = 0
+            for n in block:
+                if n in skip:
+                    continue
+                line = tr_lines[n - 1]
+                if line.lstrip().startswith("%"):
+                    continue
+                body = _TABULAR_BEGIN_RE.sub(" ", line)
+                body = _TABULAR_END_RE.sub(" ", body)
+                body = self._TABLE_RULE_RE.sub(" ", body)
+                body = self._TABLE_ROW_END_RE.sub(" ", body)
+                if not body.strip():
+                    continue
+                row_has_text = False
+                for cell in self._TABLE_CELL_SPLIT_RE.split(body):
+                    v = _cell_verdict(cell)
+                    if v is None:
+                        continue
+                    row_has_text = True
+                    cells.append((n, cell.strip(), v[0], v[1], v[2]))
+                if row_has_text and not header_line:
+                    header_line = n
+            if not cells:
+                continue
+            text_cells = [c for c in cells if c[4] or c[2]]
+            verb = [c for c in text_cells if c[2]]
+            whole = (len(text_cells) >= TABLE_VERBATIM_MIN_CELLS
+                     and len(verb) >= TABLE_VERBATIM_SHARE * len(text_cells)
+                     and any(c[0] == header_line for c in verb))
+            flagged = verb if whole else [c for c in cells if c[3]]
+            if not flagged:
+                continue
+            rows: Dict[int, List[str]] = {}
+            for n, cell, _v, _s, nw in flagged:
+                rows.setdefault(n, []).append(cell)
+                self._partial_src_words[n] = (
+                    self._partial_src_words.get(n, 0) + nw)
+                self._table_src_lines.add(n)
+            first = min(rows)
+            chars = sum(len(c) for cs in rows.values() for c in cs)
+            if whole:
+                sev = "critical"   # bütün tablo: çevrilmemiş blok gibi
+            elif chars >= UNTRANSLATED_PARAGRAPH_CHARS:
+                sev = "critical"
+            elif chars >= UNTRANSLATED_SENTENCE_CHARS:
+                sev = "high"
+            else:
+                sev = "medium"
+            report.issues.append(QCIssue(
+                check_name="untranslated",
+                severity=sev,
+                line_num=first,
+                message=(f"Untranslated {_label(flagged)} table content: "
+                         f"{len(flagged)} cell(s) in {len(rows)} row(s) "
+                         f"at L{first}"),
+                auto_fixable=False,
+                confidence=0.85,
+                fix_suggestion="Translate the table cells left in the "
+                               "source language",
+                context=" | ".join(rows[first])[:120],
+            ))
+
     @staticmethod
     def _find_tabular_lines(lines: List[str]) -> Set[int]:
         """Find all line numbers (1-based) inside tabular environments.
@@ -3374,6 +5884,50 @@ class QCEngine:
                 if _TABULAR_END_RE.search(stripped):
                     in_tabular = False
         return tabular_lines
+
+    _DISPLAY_MATH_OPEN_RE = re.compile(
+        r"^\\\[\s*$|^\\begin\{(equation|align|alignat|multline|gather|eqnarray"
+        r"|flalign|displaymath)(\*?)\}")
+
+    @classmethod
+    def _find_display_math_lines(cls, lines: List[str]) -> Set[int]:
+        """Çok satırlı görüntü matematiği bloklarının satır numaraları
+        (1 tabanlı; açılış ve kapanış satırları dahil).
+
+        Blok, satır başında tek başına ``\\[`` ya da ``\\begin{equation*}``
+        (align, multline, gather …) ile açılır ve eşleşen kapanışla biter.
+        Kapanışı ``_DISPLAY_MATH_MAX_LINES`` satır içinde bulunmayan açılış
+        blok sayılmaz (kapanmamış ortam belgenin kalanını yutmasın).
+        """
+        out: Set[int] = set()
+        n = len(lines)
+        i = 0
+        while i < n:
+            stripped = lines[i].strip()
+            m = cls._DISPLAY_MATH_OPEN_RE.match(stripped)
+            if not m:
+                i += 1
+                continue
+            if m.group(1):
+                close = "\\end{%s%s}" % (m.group(1), m.group(2) or "")
+            else:
+                close = "\\]"
+            if close in stripped[m.end():]:
+                i += 1                       # tek satırlık blok: eski yol
+                continue
+            end = None
+            for j in range(i + 1, min(n, i + 1 + cls._DISPLAY_MATH_MAX_LINES)):
+                if close in lines[j]:
+                    end = j
+                    break
+            if end is None:
+                i += 1
+                continue
+            out.update(range(i + 1, end + 2))
+            i = end + 1
+        return out
+
+    _DISPLAY_MATH_MAX_LINES = 60
 
     def _is_known_english_content(self, line: str) -> bool:
         """Check if a line contains content that should stay in English.
@@ -3400,6 +5954,13 @@ class QCEngine:
             r"springer|wiley|elsevier|ieee|acm|press|publisher)",
             stripped, re.IGNORECASE,
         ):
+            return True
+
+        # A2 (2026-10-17): "Soyadı Baş harf, ... (Yıl)" biçimli künye
+        # (kaynakça başlığı dönüşümde düşmüş liste ya da paragraf).
+        if (len(stripped) <= REFERENCE_MAX_CHARS
+                and (_REFERENCE_AUTHOR_INITIALS_RE.match(stripped)
+                     or _REFERENCE_READING_LIST_RE.match(stripped))):
             return True
 
         # Lines inside lstlisting/verbatim/minted (code stays English)
@@ -3514,6 +6075,8 @@ class QCEngine:
             _label = "English"
             _possibly = "Possibly untranslated sentence"
 
+        certain = any(self._untranslated_certain(item[1]) for item in streak)
+
         if len(streak) >= 2:
             # 2+ consecutive English lines = CRITICAL
             report.issues.append(QCIssue(
@@ -3530,6 +6093,7 @@ class QCEngine:
                     f"Re-translate lines {first_line}-{streak[-1][0]}"
                 ),
                 context=context_text,
+                unscaled=certain,
             ))
         else:
             # Tek satirlik streak: MT ciktisinda bir PARAGRAF genelde tek
@@ -3548,16 +6112,45 @@ class QCEngine:
             else:
                 _sev = "medium"
                 _msg = f"{_possibly} at L{first_line}"
+            if certain:
+                if _sev == "medium":
+                    _msg = f"Untranslated {_label} sentence at L{first_line}"
+                _sev = "critical"
+                _msg += " (identical to the source)"
             report.issues.append(QCIssue(
                 check_name="untranslated",
                 severity=_sev,
                 line_num=first_line,
                 message=_msg,
                 auto_fixable=True,
-                confidence=0.85,
+                confidence=0.95 if certain else 0.85,
                 fix_suggestion=f"Re-translate line {first_line}",
                 context=context_text,
+                unscaled=certain,
             ))
+
+    def _untranslated_certain(self, text: str) -> bool:
+        """Çevrilmemiş sayılan satır kesin mi: yerel model yolunda, kaynak
+        gövdede sözcüğü sözcüğüne aynen geçen bir cümle mi (ölçütler:
+        ``UNTRANSLATED_CERTAIN_*``)?"""
+        if getattr(self, "_manual_translation", False):
+            return False
+        ctx = getattr(self, "_src_ctx", None)
+        if ctx is None or not ctx.word_count:
+            return False
+        body = _LOSS_REPEAT_PREFIX_RE.sub("", text.strip())
+        if not _UNTRANSLATED_SENTENCE_END_RE.search(body):
+            return False
+        raw_words = [w for w in re.findall(r"[^\W\d_]+", body) if len(w) > 1]
+        if len(raw_words) < UNTRANSLATED_CERTAIN_MIN_WORDS:
+            return False
+        capitalized = sum(1 for w in raw_words if w[0].isupper())
+        if capitalized > UNTRANSLATED_CERTAIN_MAX_CAPITALIZED * len(raw_words):
+            return False
+        words = _lang_detect().tokenize_words(_clean_for_language(body))
+        if len(words) < UNTRANSLATED_CERTAIN_MIN_WORDS:
+            return False
+        return (" " + " ".join(words) + " ") in ctx.norm_words
 
     # ------------------------------------------------------------------
     # F2-02 (2026-09-29, kulvar Q): komut argümanlarının dil denetimi
@@ -3579,10 +6172,27 @@ class QCEngine:
     def _flagged_unit_language(self, text: str,
                                web_ref: bool = False) -> Optional[str]:
         """``_unit_language`` + özgün dilinde bırakılmış üçüncü dil alıntısı
-        muafiyeti (satır düzeyindeki ``_is_source_foreign_quote`` kuralı)."""
+        muafiyeti (satır düzeyindeki ``_is_source_foreign_quote`` ve
+        ``_is_source_latin_quote`` kuralları).
+
+        C3 (B-4, 2026-11-11): Latince alıntının dil profili yok; birim
+        sınıflandırıcısı onu İngilizce sayar ("en"). Satır düzeyinde
+        Latince muafiyeti 30 Eylül'den beri vardı, ama yalnız düzyazı
+        komutundan oluşan satır (``\\textit{<Latince paragraf>}``) bu birim
+        yolundan geçiyordu: kaynakta aynen duran Kepler/Newton alıntıları
+        "Untranslated English paragraph" CRITICAL alıyordu. Kural aynı:
+        dil tespiti (``is_latin_text``) + kaynakta birebir örtü. İngilizce
+        birim için başka alıntı muafiyeti yine YOK (bkz. Check 2'deki
+        2026-09-28 notu).
+        """
         lang = self._unit_language(text, web_ref)
-        if lang is not None and lang != "en" and \
-                self._is_source_foreign_quote(text, lang):
+        if lang is None:
+            return None
+        if lang != "en" and self._is_source_foreign_quote(text, lang):
+            self._unit_quote_hit = True
+            return None
+        if self._is_source_latin_quote(text):
+            self._unit_quote_hit = True
             return None
         return lang
 
@@ -3946,6 +6556,12 @@ class QCEngine:
                 significant_nouns.add(noun)
             # Multi-word proper nouns that appear at least twice
             elif en_text.count(noun) >= 2 and len(noun.split()) >= 2:
+                # Yasa/kuram/kurum adı öbeği çevrilir (bkz.
+                # _DESIGNATION_CONNECTOR_RE); kişi adı taneciği taşıyan öbek
+                # denetlenir.
+                if (_DESIGNATION_CONNECTOR_RE.search(noun)
+                        and not _NAME_PARTICLE_RE.search(noun)):
+                    continue
                 significant_nouns.add(noun)
 
         for noun in significant_nouns:
@@ -4177,6 +6793,93 @@ class QCEngine:
                     ),
                     context=line.strip()[:120],
                 ))
+
+        # A2 (2026-10-17): çevrilmiş/bozulmuş yer tutucu (genel desen).
+        self._check_mangled_placeholders(tr_lines, report, mangled_re)
+
+    def _check_mangled_placeholders(
+        self,
+        tr_lines: List[str],
+        report: QCReport,
+        mangled_latex_re: "re.Pattern[str]",
+    ) -> None:
+        """Çevrilmiş adlı ya da ayracı bozulmuş yer tutucu kalıntısı (kalem 4).
+
+        Desen ve kurallar: modül başındaki ``_PH_*`` tanımları. Kanonik
+        biçimlerin (``<<LATEX_N>>``, ``[[TYPE_N]]``, ``<<TYPE_N>>``, açılı
+        ayraçları düşmüş ``LATEX_N``, NER kalıntısı) eşleştiği yerler atlanır
+        (o denetimler zaten sayıyor). Kod ortamı, yorum, kod/anahtar
+        bağımsız değişkeni ve (ayraçsız biçimde) ``$…$`` matematiği taranmaz.
+        Rapor-only: içerik bilinmediği için kalıntı silinmez (silmek kaybı
+        gizler; doğru iş kaynaktan geri yüklemektir).
+        """
+        code = self._find_code_env_lines(tr_lines)
+        canonical = (_LATEX_PLACEHOLDER_RE, _UNIT_PLACEHOLDER_RE,
+                     mangled_latex_re, self._STASH_PLACEHOLDER_RE,
+                     _BARE_LATEX_PLACEHOLDER_RE, self._NER_RESIDUE_RE,
+                     _PROPER_NOUN_MARKER_RE)
+        found: List[QCIssue] = []
+        for n, line in enumerate(tr_lines, 1):
+            if n in code or not line.strip() or line.lstrip().startswith("%"):
+                continue
+            if not any(c.isdigit() for c in line):
+                continue  # hızlı eleme: her kalıntı bir sayı taşır
+            masked = _VERB_INLINE_RE.sub(
+                lambda m: " " * len(m.group(0)),
+                _PH_KEY_ARG_RE.sub(lambda m: " " * len(m.group(0)), line))
+            covered = [m.span() for pat in canonical
+                       for m in pat.finditer(masked)]
+
+            def _free(span: Tuple[int, int]) -> bool:
+                a, b = span
+                return not any(x < b and a < y for x, y in covered)
+
+            hits: List[Tuple[int, int]] = []
+            for m in _PH_BRACKETED_RE.finditer(masked):
+                name = next(g for g in (m.group("n1"), m.group("n2"),
+                                        m.group("n3"), m.group("n4"),
+                                        m.group("n5")) if g)
+                if m.group("n3") or m.group("n4"):
+                    sep = m.group("s3") if m.group("n3") else m.group("s4")
+                    if not (name.isupper() or "_" in sep):
+                        continue
+                if m.group("n5") and not name.isupper():
+                    continue
+                if _free(m.span()):
+                    hits.append(m.span())
+            no_math = _blank_math_spans(masked)
+            for m in _PH_BARE_RE.finditer(no_math):
+                name = m.group("n")
+                if not name.isupper():
+                    continue
+                known = name.casefold() in _PH_KNOWN_NAMES
+                if m.group("sep") != "_" and not known:
+                    continue
+                if not known and len(name) < _PH_BARE_MIN_LETTERS:
+                    continue  # "SPO_2" (SpO2), "ISO_9001": kısaltma
+                if _free(m.span()) and all(
+                        not (x <= m.start() < y) for x, y in hits):
+                    hits.append(m.span())
+            for a, b in sorted(hits):
+                text = line[a:b]
+                found.append(QCIssue(
+                    check_name="placeholder_orphans",
+                    severity="high",
+                    line_num=n,
+                    message=(
+                        f"Bozulmuş yer tutucu kalıntısı: '{text}' (adı "
+                        "çevrilmiş ya da ayracı bozulmuş; korunan içerik "
+                        "geri konmamış)"
+                    ),
+                    auto_fixable=False,
+                    confidence=0.9,
+                    fix_suggestion=(
+                        "Kalıntının yerine kaynaktaki içeriği (formül, birim, "
+                        "atıf) geri yükleyin"
+                    ),
+                    context=line.strip()[:120],
+                ))
+        self._emit_capped(report, found)
 
 
     # ------------------------------------------------------------------
@@ -5662,6 +8365,7 @@ class QCEngine:
         tr_text: str,
         tr_lines: List[str],
         report: QCReport,
+        source_body: str = "",
     ) -> None:
         """Detect non-English, non-Turkish foreign words in translation.
 
@@ -5679,6 +8383,10 @@ class QCEngine:
                 continue
             cjk_matches = self._CJK_RE.findall(stripped)
             for cjk_frag in cjk_matches:
+                # Kaynakta da duran dizi (Japonca terim, Çince eser adı)
+                # çevirinin parçasıdır, model artığı değildir.
+                if source_body and cjk_frag in source_body:
+                    continue
                 cjk_hits.append((line_idx, cjk_frag))
 
         if cjk_hits:
@@ -7349,6 +10057,29 @@ class QCEngine:
         r"\\includegraphics\s*(?:\[[^\]]*\])?\s*\{[^}]*\}")
 
     @staticmethod
+    def _para_display_head(para: str) -> List[str]:
+        """Paragrafın BAŞINDAKİ display matematik bloğunun satırları
+        (\\[…\\] / $$…$$; art arda gelen bloklar birlikte). Paragraf display
+        ile başlamıyorsa boş liste. Bloğun ardından gelen satırlar (çeviride
+        display'e bitişik kalan devam metni) dönmez."""
+        s = para.strip()
+        if not s.startswith(("\\[", "$$")):
+            return []
+        kept: List[str] = []
+        in_display = False
+        for line in s.split("\n"):
+            if not in_display:
+                if not line.startswith(("\\[", "$$")):
+                    break
+                in_display = True
+            kept.append(line)
+            if line.endswith("\\]") or (
+                    line.endswith("$$")
+                    and (len(kept) > 1 or line.count("$$") >= 2)):
+                in_display = False
+        return kept
+
+    @staticmethod
     def _para_anchor_key(para: str) -> Optional[str]:
         """FX3 (2026-10-05): paragraf bir ÇAPA mı (iki dilde birebir duran
         içerik)? Display matematik (\\[…\\] / $$…$$; çeviride yer tutucudan
@@ -7358,19 +10089,15 @@ class QCEngine:
         görsel komutları; çapa değilse None."""
         s = para.strip()
         if s.startswith(("\\[", "$$")):
-            kept: List[str] = []
-            in_display = False
-            for line in s.split("\n"):
-                if not in_display:
-                    if not line.startswith(("\\[", "$$")):
-                        break
-                    in_display = True
-                kept.append(line)
-                if line.endswith("\\]") or (
-                        line.endswith("$$")
-                        and (len(kept) > 1 or line.count("$$") >= 2)):
-                    in_display = False
+            kept = QCEngine._para_display_head(s)
             key = " ".join("".join(kept).split())
+            # A3 önerisi (2026-10-17, kalem 1): Yol B, model display'in
+            # ardına koyduğu noktalamayı display'in SONUNA alıyor
+            # ("x = y;" + "\\]"); kapanıştan hemen önceki tek noktalama
+            # anahtara girmez (iki yanda aynı kural), çapa eşleşmesi sürer.
+            key = _ANCHOR_TRAILING_PUNCT_RE.sub(r"\1", key)
+            key = _ANCHOR_MATH_TEXT_RE.sub(r"\1{}", key)
+            key = _ANCHOR_TRAILING_TEXT_RE.sub(r"\1", key)
             return key or None
         if "\\includegraphics" in s:
             found = QCEngine._INCLUDEGRAPHICS_RE.findall(s)
@@ -7514,6 +10241,503 @@ class QCEngine:
                 return True
         return False
 
+    # A2 (2026-10-17): 29a doğrulaması — küresel paragraf hizalaması.
+    # Yukarıdaki yerel yürüyüş uzun TeX yolu çevirilerinde kayıyordu:
+    # çevirmen yalnız numaradan oluşan bölüm başlığını ("Chapter 1"), sayfa
+    # üst bilgisini ("2 1 Introduction") siler, paragraf birleştirir; yürüyüş
+    # bir kayınca sonraki çiftler "bilgi kaybı"/"şişkinlik" görünüyordu (107
+    # sayfalık bir referans çeviride 253, 160 sayfalıkta 45, 600 sayfalıkta
+    # 470 sahte CRITICAL). Gale–Church türü uzunluk tabanlı dinamik
+    # programlama belgeyi bir kez hizalar; yürüyüşün bulgusu, hizalamada iki
+    # paragraf da UYUMLU bir boncuktaysa düşer. Hizalama yalnız bulgu
+    # düşürür, bulgu üretmez (yürüyüşün kayma telafileri aynen geçerli).
+    # Maliyetler log-oran cinsindendir (TR boyu belge oranıyla normlanır).
+    _PARA_DP_SMOOTH = 25.0       # kısa paragraf oran gürültüsünü bastıran pay (karakter)
+    _PARA_DP_PAIR_CAP = 1.5      # tek 1-1 çiftin maliyet tavanı: yalnız bir
+                                 # kötü çift, onu "açıklayan" bölünme+birleşme
+                                 # (>= 2 x _PARA_DP_MERGE) zincirinden ucuz kalır
+    _PARA_DP_MERGE = 1.0         # 2-1 / 1-2 boncuk cezası
+    _PARA_DP_INDEL = 0.3         # eşsiz paragraf taban maliyeti (+ log boy)
+    _PARA_DP_ANCHOR_BONUS = 2.0  # iki yanda birebir aynı çapa (display/şekil)
+    _PARA_DP_ANCHOR_MISMATCH = 3.0  # çapaları uyuşmayan boncuk
+    _PARA_DP_BAND_MIN = 40       # köşegen bandının en küçük yarı genişliği
+    _PARA_DP_BAND_PAD = 30       # paragraf sayısı farkının üstüne eklenen pay
+    # B2 (2026-11-11): 1-1 boncukta paragraf TÜRÜ uyuşmazlığı cezası. Salt
+    # uzunluk, düşen bir paragrafı benzer boydaki tablo ya da liste bloğuyla
+    # eşleyebiliyordu (sentetik ölçüm: silinen 215 karakterlik paragraf 110
+    # karakterlik tabloyla 1-1 eşlendi, kayıp görünmedi). Türler: başlık,
+    # liste, tablo satırları, öteki (düzyazı). Ceza eşsiz bırakmanın
+    # maliyetinden küçük tutulur: çevirmenin başlığı düz metne çevirmesi gibi
+    # tür değişiklikleri hâlâ 1-1 eşlenir.
+    _PARA_DP_KIND_MISMATCH = 1.0
+
+    @staticmethod
+    def _para_kind(para: str) -> str:
+        """Paragrafın hizalama türü: ``H`` başlık, ``L`` liste, ``T`` tablo
+        satırları, ``P`` öteki."""
+        head = para.lstrip()
+        if head.startswith("\\item"):
+            return "L"
+        if "\n" not in para and _LOSS_HEADING_RE.match(para):
+            return "H"
+        if "&" in para and ("\\\\" in para or "\\toprule" in para
+                            or "\\hline" in para or "\\midrule" in para):
+            return "T"
+        return "P"
+
+    @classmethod
+    def _para_dp_beads(cls, en_paras: List[str], tr_paras: List[str],
+                       doc_ratio: float
+                       ) -> Optional[List[Tuple[int, int, int, int, int]]]:
+        """Küresel paragraf hizalamasının boncukları (belge sırasıyla).
+
+        Her boncuk ``(kod, i0, di, j0, dj)``: kaynak paragrafları
+        ``[i0, i0+di)``, çeviri paragrafları ``[j0, j0+dj)``. Kodlar:
+        1 = 1-1, 2 = 1-0 (kaynak paragrafı eşsiz), 3 = 0-1 (çeviri paragrafı
+        eşsiz), 4 = 2-1, 5 = 1-2. Bant dışı kalırsa (olmamalı) ``None``.
+        B2 (2026-11-11): ``_para_dp_bead_ok``'tan ayrıldı; kayıpsızlık
+        kapısı aynı hizalamayı yer belirlemek için kullanır.
+        """
+        import math
+
+        n, m = len(en_paras), len(tr_paras)
+        e = [float(len(p)) for p in en_paras]
+        dr = doc_ratio if doc_ratio > 0 else 1.0
+        t = [len(p) / dr for p in tr_paras]
+        s = cls._PARA_DP_SMOOTH
+        le = [math.log(x + s) for x in e]
+        lt = [math.log(x + s) for x in t]
+        le2 = [math.log(e[i] + e[i + 1] + s) for i in range(n - 1)]
+        lt2 = [math.log(t[j] + t[j + 1] + s) for j in range(m - 1)]
+        ek = [cls._para_anchor_key(p) for p in en_paras]
+        tk = [cls._para_anchor_key(p) for p in tr_paras]
+        e_kind = [cls._para_kind(p) for p in en_paras]
+        t_kind = [cls._para_kind(p) for p in tr_paras]
+        kind_mism = cls._PARA_DP_KIND_MISMATCH
+        del_e = [cls._PARA_DP_INDEL + math.log1p(x / s)
+                 + (cls._PARA_DP_ANCHOR_MISMATCH if ek[i] else 0.0)
+                 for i, x in enumerate(e)]
+        del_t = [cls._PARA_DP_INDEL + math.log1p(x / s)
+                 + (cls._PARA_DP_ANCHOR_MISMATCH if tk[j] else 0.0)
+                 for j, x in enumerate(t)]
+        cap, merge = cls._PARA_DP_PAIR_CAP, cls._PARA_DP_MERGE
+        bonus, mism = cls._PARA_DP_ANCHOR_BONUS, cls._PARA_DP_ANCHOR_MISMATCH
+
+        def anchor_cost(a: List[Optional[str]], b: List[Optional[str]]) -> float:
+            ka = sorted(k for k in a if k)
+            kb = sorted(k for k in b if k)
+            if not ka and not kb:
+                return 0.0
+            return -bonus if ka == kb else mism
+
+        band = max(cls._PARA_DP_BAND_MIN, abs(n - m) + cls._PARA_DP_BAND_PAD)
+        slope = m / n if n else 0.0
+        lo = [max(0, int(i * slope) - band) for i in range(n + 1)]
+        hi = [min(m, int(i * slope) + band) for i in range(n + 1)]
+        inf = float("inf")
+        cost = [[inf] * (hi[i] - lo[i] + 1) for i in range(n + 1)]
+        back = [[0] * (hi[i] - lo[i] + 1) for i in range(n + 1)]
+
+        def get(i: int, j: int) -> float:
+            if i < 0 or j < lo[i] or j > hi[i]:
+                return inf
+            return cost[i][j - lo[i]]
+
+        cost[0][0 - lo[0]] = 0.0
+        # back kodları: 1 = 1-1, 2 = 1-0, 3 = 0-1, 4 = 2-1, 5 = 1-2
+        for i in range(n + 1):
+            row = cost[i]
+            brow = back[i]
+            for j in range(lo[i], hi[i] + 1):
+                if i == 0 and j == 0:
+                    continue
+                best, code = inf, 0
+                if i >= 1 and j >= 1:
+                    c = get(i - 1, j - 1)
+                    if c < inf:
+                        c += min(cap, abs(lt[j - 1] - le[i - 1])) + \
+                            anchor_cost([ek[i - 1]], [tk[j - 1]])
+                        if e_kind[i - 1] != t_kind[j - 1]:
+                            c += kind_mism
+                        if c < best:
+                            best, code = c, 1
+                if i >= 1:
+                    c = get(i - 1, j)
+                    if c < inf:
+                        c += del_e[i - 1]
+                        if c < best:
+                            best, code = c, 2
+                if j >= 1:
+                    c = get(i, j - 1)
+                    if c < inf:
+                        c += del_t[j - 1]
+                        if c < best:
+                            best, code = c, 3
+                if i >= 2 and j >= 1:
+                    c = get(i - 2, j - 1)
+                    if c < inf:
+                        c += merge + abs(lt[j - 1] - le2[i - 2]) + \
+                            anchor_cost([ek[i - 2], ek[i - 1]], [tk[j - 1]])
+                        if c < best:
+                            best, code = c, 4
+                if i >= 1 and j >= 2:
+                    c = get(i - 1, j - 2)
+                    if c < inf:
+                        c += merge + abs(lt2[j - 2] - le[i - 1]) + \
+                            anchor_cost([ek[i - 1]], [tk[j - 2], tk[j - 1]])
+                        if c < best:
+                            best, code = c, 5
+                row[j - lo[i]] = best
+                brow[j - lo[i]] = code
+
+        if get(n, m) == inf:  # bant dışı (olmamalı): hizalama yok
+            return None
+        beads: List[Tuple[int, int, int, int, int]] = []
+        steps = {1: (1, 1), 2: (1, 0), 3: (0, 1), 4: (2, 1), 5: (1, 2)}
+        i, j = n, m
+        while i > 0 or j > 0:
+            code = back[i][j - lo[i]]
+            di, dj = steps[code]
+            beads.append((code, i - di, di, j - dj, dj))
+            i, j = i - di, j - dj
+        beads.reverse()
+        return beads
+
+    @classmethod
+    def _para_dp_bead_ok(cls, en_paras: List[str], tr_paras: List[str],
+                         doc_ratio: float,
+                         beads: Optional[List[Tuple[int, int, int, int, int]]]
+                         = None) -> Tuple[List[bool], List[bool]]:
+        """Küresel hizalamada her paragrafın boncuğu uyumlu mu?
+
+        Dönüş ``(en_ok, tr_ok)`` (paragraf başına). Uyumlu boncuk: 1-1 ise
+        TR/EN oranı 29a penceresinde (0,3-3,0); 2-1/1-2 ise yürüyüşün
+        yeniden hizalama penceresinde (``_PARA_RESYNC_RATIO_*``); EN yanı
+        ``_PARA_SHORT_CHARS``'tan kısaysa (29a yargılamaz) her zaman; eşsiz
+        paragraf yalnız kısaysa. Uyumsuz kalan boncuk, ortak bir display
+        matematiğin iki yanı birlikte ölçülünce uyumluysa da uyumlu sayılır
+        (display'le bölünmüş cümle; ``_para_display_unit_ok``).
+        """
+        n, m = len(en_paras), len(tr_paras)
+        if beads is None:
+            beads = cls._para_dp_beads(en_paras, tr_paras, doc_ratio)
+        if beads is None:  # bant dışı (olmamalı): doğrulama yapılamaz
+            return [False] * n, [False] * m
+        en_ok = [True] * n
+        tr_ok = [True] * m
+        short = cls._PARA_SHORT_CHARS
+        win1 = (0.3, 3.0)
+        winm = (cls._PARA_RESYNC_RATIO_LOW, cls._PARA_RESYNC_RATIO_HIGH)
+        for code, i0, di, j0, dj in beads:
+            en_idx = list(range(i0, i0 + di))
+            tr_idx = list(range(j0, j0 + dj))
+            se = sum(len(en_paras[k]) for k in en_idx)
+            st = sum(len(tr_paras[k]) for k in tr_idx)
+            if not tr_idx:
+                ok = se < short
+            elif not en_idx:
+                ok = st < short
+            elif se < short:
+                ok = True
+            else:
+                lo_r, hi_r = win1 if code == 1 else winm
+                ok = lo_r <= st / se <= hi_r
+            for k in en_idx:
+                en_ok[k] = ok
+            for k in tr_idx:
+                tr_ok[k] = ok
+        # Display matematikle bölünmüş cümle: uyumsuz boncuk, ortak bir
+        # display'in iki yanı birlikte ölçülünce uyumluysa bulgu düşer.
+        cells: Dict[int, Optional[Tuple[Optional[str], int, int, str]]] = {}
+
+        def cell(b: int) -> Optional[Tuple[Optional[str], int, int, str]]:
+            if not 0 <= b < len(beads):
+                return None
+            if b not in cells:
+                cells[b] = cls._para_bead_cell(en_paras, tr_paras, beads[b])
+            return cells[b]
+
+        for b, (_code, i0, di, j0, dj) in enumerate(beads):
+            if all(en_ok[k] for k in range(i0, i0 + di)) and all(
+                    tr_ok[k] for k in range(j0, j0 + dj)):
+                continue
+            if (cls._para_display_unit_ok(cell, b, beads, doc_ratio)
+                    or cls._display_tokens_moved(en_paras, tr_paras, beads,
+                                                 b, doc_ratio)):
+                for k in range(i0, i0 + di):
+                    en_ok[k] = True
+                for k in range(j0, j0 + dj):
+                    tr_ok[k] = True
+        return en_ok, tr_ok
+
+    @classmethod
+    def _para_bead_cell(cls, en_paras: List[str], tr_paras: List[str],
+                        bead: Tuple[int, int, int, int, int]
+                        ) -> Optional[Tuple[Optional[str], int, int, str]]:
+        """Boncuğun display birimi hücresi: ``(display anahtarı, kaynak
+        metin boyu, çeviri metin boyu, çeviri metninin başı)``.
+
+        Anahtar ``None``: düz metin boncuğu (eşsiz paragrafta bir yan 0).
+        Anahtar dolu: iki yanın İLK paragrafı AYNI display ile başlıyor;
+        boylar display'in dışında kalan metnindir (display'e bitişik devam
+        satırları ve boncuğun öteki paragrafları). Çeviri metninin başı, o
+        metnin ilk karakteridir (metin yoksa boş).
+
+        ``None`` döner (birim kurulamaz): display yalnız bir yanda ya da iki
+        yanda farklı, boncukta ikinci bir display, şekil bloğu, başlık,
+        liste ya da tablo var. Cümleyi yalnız display matematik böler."""
+        _code, i0, di, j0, dj = bead
+        sides: List[Tuple[Optional[str], str]] = []
+        for paras in (en_paras[i0:i0 + di], tr_paras[j0:j0 + dj]):
+            lead: Optional[str] = None
+            texts: List[str] = []
+            for k, para in enumerate(paras):
+                head = cls._para_display_head(para)
+                if head:
+                    if k > 0:
+                        return None
+                    lead = cls._para_anchor_key(para)
+                    if lead is None:
+                        return None
+                    rest = "\n".join(para.strip().split("\n")[len(head):])
+                    if rest:
+                        texts.append(rest)
+                elif ("\\includegraphics" in para
+                        or cls._para_kind(para) != "P"):
+                    return None
+                else:
+                    texts.append(para)
+            sides.append((lead, "\n".join(texts)))
+        (en_key, en_text), (tr_key, tr_text) = sides
+        if en_key != tr_key:
+            return None
+        return en_key, len(en_text), len(tr_text), tr_text.lstrip()[:1]
+
+    @classmethod
+    def _para_display_unit_ok(cls, cell, bead: int,
+                              beads: List[Tuple[int, int, int, int, int]],
+                              doc_ratio: float) -> bool:
+        """*bead*, ortak bir display'in iki yanı BİRLİKTE ölçülünce uyumlu
+        bir birimin parçası mı?
+
+        Türkçede fiil cümle sonuna gider: "… is related to … by <display>
+        and …" cümlesinin çevirisi display'den önce yalnız özneyi bırakır,
+        kalanı display'den sonra gelir (ya da tersine, sonradaki tanımı öne
+        alır). İki yan ayrı ölçülünce kısa kalan parça kayıp, uzayan parça
+        şişkinlik gibi görünür; oysa çevirinin birimi cümledir.
+
+        Birim: display'den ÖNCEKİ düz metin boncuğu + display'den SONRAKİ
+        metin. Sonraki metin, display'in paragrafına bitişik devam
+        satırlarıdır; bir yanda bitişik metin yoksa ardından gelen düz metin
+        boncuğu da girer (1-1 ya da eşsiz; birleşik boncuk girmez: düşen
+        paragrafın komşusuyla birleştirilmesi birimi sulandırırdı). Kaynakta
+        ve çeviride aynı boncuklardan kurulur; karar
+        ``_display_unit_moved``'da. *cell*: boncuk numarasından
+        ``_para_bead_cell`` sonucuna (aralık dışında ``None``)."""
+        own = cell(bead)
+        if own is None:
+            return False
+        if own[0] is not None:
+            anchors = [bead]
+        else:
+            anchors = [a for a in (bead + 1, bead - 1)
+                       if (cell(a) or (None,))[0] is not None]
+        for a in anchors:
+            before = cell(a - 1)
+            if before is None or before[0] is not None:
+                continue
+            _key, en_after, tr_after, after_start = cell(a)
+            unit = {a - 1, a}
+            if en_after == 0 or tr_after == 0:
+                nxt = cell(a + 1)
+                if (nxt is not None and nxt[0] is None
+                        and beads[a + 1][0] in (1, 2, 3)):
+                    en_after += nxt[1]
+                    tr_after += nxt[2]
+                    after_start = after_start or nxt[3]
+                    unit.add(a + 1)
+            if bead in unit and cls._display_unit_moved(
+                    before[1], before[2], en_after, tr_after, after_start,
+                    bead == a - 1, doc_ratio):
+                return True
+        return False
+
+    @classmethod
+    def _display_unit_moved(cls, en_before: int, tr_before: int,
+                            en_after: int, tr_after: int, after_start: str,
+                            failing_before: bool, doc_ratio: float) -> bool:
+        """Display'in iki yanı arasında yalnız metin yer değiştirmiş mi?
+
+        Önce birim: iki yanın TOPLAM çeviri/kaynak oranı birleşik boncuğun
+        penceresinde olmalı (``_PARA_RESYNC_RATIO_*``). Display'den sonraki
+        metin gerçekten silinmiş ya da yarıda kesilmişse toplam bu pencerenin
+        altında kalır; bulgu düşmez.
+
+        Sonra metnin öbür yana geçtiğinin kanıtı (biri yeter):
+
+          * Öndeki parça kısa kalmışsa (*failing_before* ve eksik onda) ve
+            çeviride display'den sonraki metin cümleyi SÜRDÜRÜYORSA: büyük
+            harfle yeni bir cümle başlamıyor (*after_start*). Türkçenin
+            olağan dizilişi budur (fiil sonda); display'den sonra yeni cümle
+            başlıyorsa öndeki cümle tamamlanmamıştır, kayıp görünür kalır.
+          * İki yan da tek başına belge oranının ``_PARA_SHIFT_TOLERANCE``
+            bandının dışında ve ters yönlerde: biri kısa, öbürü onu taşıyacak
+            kadar uzun (yerel yürüyüşün çapa kayması kuralı). Olağan boydaki
+            komşu telafi sayılmaz: display'den SONRAKİ metin kısalmış, öndeki
+            paragraf beklenen boydaysa uzun bir ön paragraf eksiği
+            sulandıramaz.
+
+        Öbür yanın birkaç karakterlik fazlası kanıt sayılmaz: olağan çeviri
+        uzunluk oynaması küçük bir eksiğin yarısını rastlantıyla karşılar."""
+        en_sum = en_before + en_after
+        if doc_ratio <= 0 or en_sum <= 0:
+            return False
+        if not (cls._PARA_RESYNC_RATIO_LOW <= (tr_before + tr_after) / en_sum
+                <= cls._PARA_RESYNC_RATIO_HIGH):
+            return False
+        tol = cls._PARA_SHIFT_TOLERANCE
+        low_b = tr_before < en_before * doc_ratio / tol
+        high_b = tr_before > en_before * doc_ratio * tol
+        low_a = tr_after < en_after * doc_ratio / tol
+        high_a = tr_after > en_after * doc_ratio * tol
+        if (failing_before and low_b and tr_after > 0
+                and not (after_start.isalpha() and after_start.isupper())):
+            return True
+        return (low_b and high_a) or (high_b and low_a)
+
+    @classmethod
+    def _para_same_display(cls, en_para: str, tr_para: str) -> bool:
+        """İki paragraf da yalnız AYNI display formülden mi oluşuyor?
+        Çeviride display, uzun formülün taşmaması için bir denklem ortamına
+        (``multline*``) alınabilir; ortamın ``\\begin``/``\\end`` satırları
+        paragrafa girmediği için o yanda paragraf formülün gövdesidir.
+        Gövde, satır kırılımı (``\\\\``) ve hizalama (``&``) dışında aynıysa
+        aynı formüldür."""
+        head = cls._para_display_head(en_para)
+        if not head or "\n".join(head) != en_para.strip():
+            return False
+        blocks = _loss_display_blocks(en_para)
+        if len(blocks) != 1:
+            return False
+        tr_head = cls._para_display_head(tr_para)
+        if tr_head:
+            return ("\n".join(tr_head) == tr_para.strip()
+                    and cls._para_anchor_key(tr_para)
+                    == cls._para_anchor_key(en_para))
+
+        def _layout_free(key: str) -> str:
+            return key.replace("\\\\", "").replace("&", "")
+
+        return bool(blocks[0][2]) and _layout_free(blocks[0][2]) \
+            == _layout_free(_loss_math_key(tr_para))
+
+    @classmethod
+    def _display_tokens_moved(cls, en_paras: List[str], tr_paras: List[str],
+                              beads: List[Tuple[int, int, int, int, int]],
+                              bead: int, doc_ratio: float) -> bool:
+        """Bire bir düz metin boncuğunun boy sapması, içeriğin bitişik bir
+        display formülün öbür yanındaki paragrafa taşınmasıyla mı açıklanıyor?
+
+        Türkçe söz dizimi display'den sonraki yan cümleyi display'den önceki
+        paragrafa (ya da tersine) taşır. Taşınan parça kısa, komşu paragraf
+        uzunsa komşu tek başına bandın dışına çıkmaz; boya dayalı kurallar
+        (``_display_unit_moved``, ``_anchor_boundary_shift``) bunu
+        göremez. Burada kanıt İÇERİKTEN gelir (belirteçler:
+        ``_LOSS_SHIFT_NAME_MIN`` notu). Hepsi gerekir:
+
+          * display boncuğu iki yanda aynı formül (``_para_same_display``),
+            öbür yandaki boncuk bire bir düz metin;
+          * iki düz metin çiftinin birleşik oranı belge oranının
+            ``_PARA_SHIFT_TOLERANCE`` bandında (içerik toplamda yerinde);
+          * kısa kalan paragrafta: kaynağının çeviride eksik kalan BÜTÜN
+            belirteçleri öbür yandaki çeviri paragrafında, o paragrafın kendi
+            kaynağındakinden o kadar fazla duruyor;
+          * uzayan paragrafta: kaynağına göre fazla taşıdığı belirteçlerin
+            (formül ve sayılar ile öbür yanın kaynağındaki adlar) hepsi öbür
+            yanın kaynağında o kadar geçiyor.
+
+        Belirteç yoksa (salt düz metin) kanıt yoktur: eski kurallar geçerli.
+        """
+        if doc_ratio <= 0 or not 0 <= bead < len(beads):
+            return False
+        code, i0, _di, j0, _dj = beads[bead]
+        if code != 1:
+            return False
+        x_en, x_tr = en_paras[i0], tr_paras[j0]
+        if cls._para_anchor_key(x_en) or cls._para_anchor_key(x_tr):
+            return False
+        short = len(x_tr) < len(x_en) * doc_ratio
+        tol = cls._PARA_SHIFT_TOLERANCE
+        for step in (-1, 1):
+            a, n = bead + step, bead + 2 * step
+            if not 0 <= n < len(beads):
+                continue
+            a_code, a_i, _a_di, a_j, _a_dj = beads[a]
+            n_code, n_i, _n_di, n_j, _n_dj = beads[n]
+            if a_code != 1 or n_code != 1:
+                continue
+            if not cls._para_same_display(en_paras[a_i], tr_paras[a_j]):
+                continue
+            y_en, y_tr = en_paras[n_i], tr_paras[n_j]
+            if cls._para_anchor_key(y_en) or cls._para_anchor_key(y_tr):
+                continue
+            rel = ((len(x_tr) + len(y_tr))
+                   / max(len(x_en) + len(y_en), 1)) / doc_ratio
+            if not 1 / tol <= rel <= tol:
+                continue
+            x_en_p, x_tr_p = _loss_shift_profile(x_en), _loss_shift_profile(x_tr)
+            y_en_p, y_tr_p = _loss_shift_profile(y_en), _loss_shift_profile(y_tr)
+            if short:
+                need = {}
+                for tok, cnt in _loss_shift_tokens(x_en).items():
+                    gap = cnt - _loss_shift_count(x_tr_p, tok)
+                    if gap > 0:
+                        need[tok] = gap
+                if need and all(
+                        _loss_shift_count(y_tr_p, tok)
+                        - _loss_shift_count(y_en_p, tok) >= gap
+                        for tok, gap in need.items()):
+                    return True
+            else:
+                gain = {}
+                for tok in (set(_loss_shift_tokens(x_tr, names=False))
+                            | set(_loss_shift_tokens(y_en))):
+                    extra = (_loss_shift_count(x_tr_p, tok)
+                             - _loss_shift_count(x_en_p, tok))
+                    if extra > 0:
+                        gain[tok] = extra
+                if gain and all(_loss_shift_count(y_en_p, tok) >= extra
+                                for tok, extra in gain.items()):
+                    return True
+        return False
+
+    def _para_issue_relocate(self, issue: QCIssue, ctx: _LossContext,
+                             c_ei: int, c_tj: int) -> None:
+        """Yürüyüş kaymışsa 29a bulgusunun kaynak yanını küresel hizalamadan
+        düzelt. Yürüyüş çeviri paragrafını yanlış kaynak paragrafıyla (ör.
+        bir önceki display ile) karşılaştırmış olabilir; küresel hizalama
+        aynı çeviri paragrafını bire bir başka bir kaynak paragrafına
+        bağlıyor ve o çift de AYNI yönde pencerenin dışındaysa bulgunun
+        kaynak satırı, kaynak metni ve boyları o çiftten yazılır."""
+        code, i0, _di, j0, _dj = ctx.beads[ctx._tr_bead[c_tj]]
+        if code != 1 or i0 == c_ei or j0 != c_tj:
+            return
+        en_len = len(ctx.en_texts[i0])
+        tr_len = len(ctx.tr_texts[c_tj])
+        if en_len < self._PARA_SHORT_CHARS:
+            return
+        ratio = tr_len / en_len
+        if issue.message.startswith(_MSG_29A_LOSS) and ratio < 0.3:
+            issue.message = (f"{_MSG_29A_LOSS} {c_tj + 1} is {ratio:.1%} of "
+                             f"EN length ({tr_len} vs {en_len} chars)")
+        elif issue.message.startswith(_MSG_29A_BLOAT) and ratio > 3.0:
+            issue.message = (f"{_MSG_29A_BLOAT} {c_tj + 1} is {ratio:.1f}x "
+                             f"EN length ({tr_len} vs {en_len} chars)")
+        else:
+            return
+        issue.source_line = ctx.en[i0][1]
+        issue.source_excerpt = ctx.en_texts[i0]
+
     def _check_hallucination(
         self,
         tr_text: str,
@@ -7538,38 +10762,17 @@ class QCEngine:
         # kaynakta karşılığı olmayan meşru ektir; "halüsinasyon" / "bilgi
         # kaybı" oranını bozuyordu. Yol B'de (MT) not zaten sızıntıdır.
         # (Yalnız 29a; 29b/29c özgün satırlarla çalışır.)
-        len_tr_lines = tr_lines
-        if getattr(self, "_manual_translation", False):
-            _notes_free = strip_translator_notes(tr_text)
-            if _notes_free is not tr_text:
-                len_tr_lines = _notes_free.split("\n")
-        if en_lines and len_tr_lines:
-            # Split into paragraphs (groups of non-empty lines)
-            def _get_paragraphs(lines: List[str]) -> List[str]:
-                paragraphs: List[str] = []
-                current: List[str] = []
-                for line in lines:
-                    stripped = line.strip()
-                    if not stripped:
-                        if current:
-                            paragraphs.append("\n".join(current))
-                            current = []
-                    else:
-                        # Skip pure LaTeX structural lines for comparison
-                        if stripped.startswith("\\begin") or stripped.startswith("\\end"):
-                            continue
-                        if stripped.startswith("%"):
-                            continue
-                        current.append(stripped)
-                if current:
-                    paragraphs.append("\n".join(current))
-                return paragraphs
-
-            en_paras = _get_paragraphs(en_lines)
-            tr_paras = _get_paragraphs(len_tr_lines)
+        if en_lines and tr_lines:
+            # B2 (2026-11-11): paragraflar, belge oranı ve küresel hizalama
+            # kayıpsızlık kapısıyla ORTAK bağlamdan gelir (paragraf tanımı
+            # aynı: boş satır ayırır, \\begin/\\end ve yorum satırı girmez;
+            # TeX yolunda çevirmen notları soyulur). Bağlam satır
+            # numaralarını da taşır: bulgu artık yerini söyler.
+            _ctx = self._loss_build_context(en_lines, tr_text, tr_lines)
+            en_paras = _ctx.en_texts
+            tr_paras = _ctx.tr_texts
             # Belge genel TR/EN uzunluk oranı (sınır kayması testi, kulvar Q).
-            _doc_ratio = (sum(len(p) for p in tr_paras)
-                          / max(sum(len(p) for p in en_paras), 1))
+            _doc_ratio = _ctx.doc_ratio
 
             # F8 (2026-07-28): salt indeks hizalaması, MT'nin iki paragrafı
             # birleştirmesi (çok yaygın) sonraki TÜM çiftleri kaydırıp
@@ -7591,6 +10794,9 @@ class QCEngine:
             en_keys = [self._para_anchor_key(p) for p in en_paras]
             tr_keys = [self._para_anchor_key(p) for p in tr_paras]
 
+            # A2: yürüyüşün aday bulguları (ei, tj, bulgu); döngüden sonra
+            # küresel hizalamayla doğrulanır.
+            para_cands: List[Tuple[int, int, QCIssue]] = []
             ei = tj = 0
             while ei < len(en_paras) and tj < len(tr_paras):
                 # FX3: çapada yerel kaymayı (kısa devam / eriyen kısa parça)
@@ -7675,13 +10881,17 @@ class QCEngine:
                     tj += 1
                     continue
 
+                # B2: bulgu yerini taşır (çeviri paragrafının ilk satırı,
+                # kaynak paragrafının satırı ve metni).
+                _tr_line = _ctx.orig_tr_line(_ctx.tr[tj][1])
+                _en_line = _ctx.en[ei][1]
                 if ratio < 0.3:
-                    report.issues.append(QCIssue(
+                    para_cands.append((ei, tj, QCIssue(
                         check_name="hallucination",
                         severity="critical",
-                        line_num=1,  # paragraph-level, not line-level
+                        line_num=_tr_line,
                         message=(
-                            f"Information loss: TR paragraph {tj + 1} "
+                            f"{_MSG_29A_LOSS} {tj + 1} "
                             f"is {ratio:.1%} of EN length "
                             f"({tr_len} vs {en_len} chars)"
                         ),
@@ -7689,14 +10899,16 @@ class QCEngine:
                         confidence=0.8,
                         fix_suggestion="Re-translate this paragraph",
                         context=tr_paras[tj][:120],
-                    ))
+                        source_line=_en_line,
+                        source_excerpt=en_paras[ei],
+                    )))
                 else:
-                    report.issues.append(QCIssue(
+                    para_cands.append((ei, tj, QCIssue(
                         check_name="hallucination",
                         severity="critical",
-                        line_num=1,
+                        line_num=_tr_line,
                         message=(
-                            f"Possible hallucination/repetition: TR paragraph "
+                            f"{_MSG_29A_BLOAT} "
                             f"{tj + 1} is {ratio:.1f}x EN length "
                             f"({tr_len} vs {en_len} chars)"
                         ),
@@ -7704,9 +10916,22 @@ class QCEngine:
                         confidence=0.8,
                         fix_suggestion="Check for repetition loops",
                         context=tr_paras[tj][:120],
-                    ))
+                        source_line=_en_line,
+                        source_excerpt=en_paras[ei],
+                    )))
                 ei += 1
                 tj += 1
+
+            # A2 (2026-10-17): yürüyüşün bulguları küresel hizalamayla
+            # doğrulanır; iki paragraf da hizalamada uyumlu boncuktaysa
+            # yürüyüş kaymıştır, bulgu düşer (bkz. _para_dp_bead_ok).
+            if para_cands:
+                en_ok, tr_ok = self._para_dp_bead_ok(
+                    en_paras, tr_paras, _doc_ratio, beads=_ctx.beads)
+                for c_ei, c_tj, c_issue in para_cands:
+                    if not (en_ok[c_ei] and tr_ok[c_tj]):
+                        self._para_issue_relocate(c_issue, _ctx, c_ei, c_tj)
+                        report.issues.append(c_issue)
 
         # 29b. MT repetition loop detection
         for line_idx, line in enumerate(tr_lines):
@@ -7731,7 +10956,7 @@ class QCEngine:
                     severity="critical",
                     line_num=line_idx + 1,
                     message=(
-                        f"MT repetition loop detected: "
+                        f"{_MSG_29B_LOOP}: "
                         f"'{repeated_phrase[:50]}' repeated 3+ times"
                     ),
                     auto_fixable=True,
@@ -8184,12 +11409,33 @@ class QCEngine:
         # auto_fixable, corrupted valid Yol B output.  Only domain-general
         # errors remain above.
     ]
+    # Sabit desenlerin kaynak koşulu: (kaynak terim deseni, kaynakta
+    # bulunmalı mı). "bilgisayar ağı" yalnız kaynak "neural network" diyorsa
+    # yanlıştır ("computer network"ün doğru karşılığıdır); "reçine" yalnız
+    # kaynakta reçineden söz edilmiyorsa uydurmadır.
+    _KNOWN_WRONG_SOURCE_TERMS: Dict[str, Tuple[str, bool]] = {
+        r"bilgisayar\s+a\u011f[ıi]": (r"(?<![a-z])neural\s+net", True),
+        r"(?:sak\u0131z|ak\u00e7aa\u011fa\u00e7)\s+(?:a\u011fac\u0131\s+)?re\u00e7ine":
+            (r"(?<![a-z])resin", False),
+    }
+
+    @staticmethod
+    def _source_has_term(source_lower: str, en_term: str) -> bool:
+        """Kaynak gövdede *en_term* geçiyor mu? Sözcük başından eşlenir,
+        çekim ve türetme ekleri serbesttir ("token" -> "tokens",
+        "tokenized"); sözcükler arası boşluk ve satır sonu fark etmez."""
+        words = re.findall(r"[^\W_]+", (en_term or "").lower())
+        if not words:
+            return False
+        pattern = r"(?<![^\W_])" + r"[\W_]+".join(re.escape(w) for w in words)
+        return re.search(pattern, source_lower) is not None
 
     def _check_wrong_translation(
         self,
         tr_text: str,
         tr_lines: List[str],
         report: QCReport,
+        en_text: str = "",
     ) -> None:
         """Check 32: Detect known wrong translations and glossary violations.
 
@@ -8203,7 +11449,14 @@ class QCEngine:
         karşılığı açıkça seçmişse ("token -> jeton (token)") o karşılığı
         "yanlış" sayan genel kural bu kitapta uygulanmaz; seçilmeyen yanlış
         karşılıklar bulunmaya devam eder (``_kitap_secimleri``).
+
+        Kaynak koşulu: tablodaki Türkçe ifade yalnız BELİRLİ bir kaynak
+        terimin yanlış karşılığıdır ("simge" yalnız "token" için yanlış;
+        "symbol"ün doğru karşılığıdır). Kaynak gövde verildiyse bulgu ancak
+        o kaynak terim kaynakta geçiyorsa yazılır; kaynak verilmediyse
+        (kaynaksız denetim) eski davranış sürer.
         """
+        source_lower = en_text.lower() if en_text and en_text.strip() else ""
         masked_tr = self._mask_protected_content(tr_text)
         masked_tr_lower = masked_tr.lower()
         masked_lines = masked_tr.split("\n")
@@ -8243,6 +11496,9 @@ class QCEngine:
                 continue
 
             already_reported_wrong.add(wrong_lower)
+            if source_lower and not self._source_has_term(source_lower,
+                                                          en_term):
+                continue   # kaynak bu terimi kullanmıyor: çeviri yanlış değil
             if secimler is not None and secimler.secili_mi(wrong_lower):
                 muaf.append(wrong_lower)
                 continue
@@ -8271,6 +11527,12 @@ class QCEngine:
                 compiled = re.compile(regex_pat, re.IGNORECASE)
             except re.error:
                 continue
+
+            condition = self._KNOWN_WRONG_SOURCE_TERMS.get(regex_pat)
+            if source_lower and condition is not None:
+                in_source = re.search(condition[0], source_lower) is not None
+                if in_source != condition[1]:
+                    continue   # kaynak bu çeviriyi yanlış kılmıyor
 
             for line_idx, line in enumerate(masked_lines):
                 m = compiled.search(line)
@@ -9684,6 +12946,9 @@ class QCEngine:
                            "birebir yok: model cümleyi kaynak dilde uydurmuş "
                            f"ya da yeniden yazmış: '{sent_txt[:80]}'")
                 self._src_sentence_lines.add(idx)
+                # A2: bütünlük tavanı cümlenin sözcüklerini sayar.
+                self._partial_src_words[idx] = max(
+                    self._partial_src_words.get(idx, 0), len(words))
                 found.append(QCIssue(
                     check_name="source_language_sentence",
                     severity=severity,
@@ -9963,6 +13228,599 @@ class QCEngine:
                 ))
         self._emit_capped(report, bare)
 
+    # ------------------------------------------------------------------
+    # Kulvar A2 (2026-10-17): Türkçe yüzde yazımı (kalem 5)
+    # ------------------------------------------------------------------
+    # TDK: yüzde işareti sayıdan ÖNCE ve bitişik yazılır ("%37", "%10-20",
+    # "%37,5"). Kaynak dillerin sırası ("37 %", "37%") Türkçe metinde yazım
+    # yanlışıdır (bir yerel model çıktısında "37 \%" ve "5 \%"; kaynak
+    # Almancaydı). Önem LOW: sayı ve anlam korunur, yalnız yazım kuralı;
+    # düzeltme belirlenimcidir (öneri: A2/oneri.patch, autofix). LaTeX
+    # gövdesinde basılan yüzde işareti "\%"tir (çıplak "%" yorum başlatır).
+    # Bulgu adı "turkish_naturalness" (arayüz etiketi "Türkçe doğallık";
+    # yeni bir ad ui/branding.py'de etiket isterdi); ileti "Türkçe yüzde
+    # yazımı" ile başlar.
+    _TR_PERCENT_AFTER_RE = re.compile(
+        r"(?<![\w.,\\])(?P<num>\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?)"
+        r"(?:[ \t]|~|\\,|\\ |\\;)*\\%")
+
+    def _check_turkish_percent(
+        self,
+        tr_lines: List[str],
+        report: QCReport,
+    ) -> None:
+        """Sayıdan sonra gelen yüzde işareti (satır başına bir bulgu).
+
+        Kod ortamı, yorum, kod bağımsız değişkeni (``\\texttt``…), ``$…$``
+        matematiği, kaynakça ve Check 2'nin kaynak dilde saydığı satırlar
+        taranmaz (kaynak dilde kalmış satır zaten o denetimin bulgusu).
+        """
+        skip = (self._find_code_env_lines(tr_lines)
+                | self._find_bibliography_lines(tr_lines))
+        found: List[QCIssue] = []
+        for n, line in enumerate(tr_lines, 1):
+            if (n in skip or n in self._untranslated_lines
+                    or "\\%" not in line or line.lstrip().startswith("%")):
+                continue
+            text = _blank_math_spans(_VERB_INLINE_RE.sub(
+                lambda m: " " * len(m.group(0)),
+                _CODE_LIKE_ARG_RE.sub(lambda m: " " * len(m.group(0)), line)))
+            hits = [(m.group(0), m.group("num"))
+                    for m in self._TR_PERCENT_AFTER_RE.finditer(text)]
+            if not hits:
+                continue
+            shown = ", ".join(f"'{h}' -> '\\%{num.replace(' ', '')}'"
+                              for h, num in hits[:4])
+            more = f" (+{len(hits) - 4})" if len(hits) > 4 else ""
+            found.append(QCIssue(
+                check_name="turkish_naturalness",
+                severity="low",
+                line_num=n,
+                message=(f"Türkçe yüzde yazımı: {len(hits)} yerde işaret "
+                         f"sayıdan sonra: {shown}{more}"),
+                auto_fixable=False,
+                confidence=0.95,
+                fix_suggestion="Yüzde işaretini sayının önüne bitişik yazın "
+                               "(\\%37)",
+                context=line.strip()[:120],
+            ))
+        self._emit_capped(report, found)
+
+    # ------------------------------------------------------------------
+    # Kulvar A2 (2026-10-17): Türkçe cümlede kaynak dilde kalmış öbek (kalem 3)
+    # ------------------------------------------------------------------
+    # Okuma bulgusu: "Ohm's Gesetz", "Biot-Zahl", "ρ in kg/m³", "abscissa"
+    # Türkçe cümlenin içinde kaldı; satır sınıflandırıcıları (Check 2/19,
+    # G4 cümle denetimi) cümleden küçük birimi görmüyor. Her işaret kaynağa
+    # (ya da kitap sözlüğüne) dayanır, dil tahmini gerekmez:
+    #   * sözlük: kitap sözlüğündeki kaynak terim çeviride AYNEN duruyor ve
+    #     sözlüğün Türkçe karşılığı onu içermiyor (bilerek kaynak dilde
+    #     bırakılan "jeton (token)" türü muaf);
+    #   * işlev sözcüğü: kaynak dillerin işlev sözcüğü (Türkçe eş yazımlılar
+    #     hariç) bir komşusuyla birlikte kaynakta BİREBİR geçiyor ("in kg",
+    #     "the loss"); iki komşusu büyük harfli özel ad öbeği ("Institut für
+    #     Physik") ve Latince kalıplar ("in situ", "et al.") muaf;
+    #   * İngilizce iyelik eki: "Ohm's" (Türkçe yazımda "'s" eki yok);
+    #   * yazım: kaynakta aynen geçen küçük harfli sözcükte Türkçeye yabancı
+    #     en az iki yazım işareti ("abscissa": sc + ss);
+    #   * Kiril: kaynakta aynen geçen küçük harfli Kiril sözcük (Rusça kaynak;
+    #     büyük harfli kısaltma "ЖРД" muaf).
+    # Taranmayanlar: eser adı/alıntı (\textit, \emph, tırnak), parantez içi
+    # açıklama ("kayıp fonksiyonu (loss function)"), matematik, kod, künye,
+    # kaynakça ve öteki denetimlerin kaynak dilde saydığı satırlar.
+    # Önem MEDIUM (satır başına bir bulgu): anlam çoğunlukla korunur ama
+    # okurun gördüğü bir çeviri kusurudur. Bulgu adı "mixed_language_line"
+    # (arayüz etiketi "Karışık dilli satır"; ileti "Türkçe cümlede kaynak
+    # dilde kalmış öbek" ile başlar, Check 2'nin karışık satırından ayrılır;
+    # yeni ad ui/branding.py'de etiket isterdi). Rapor-only: AutoFix ve
+    # Phase 5.8 dokunmaz. Yanlış alarm korpusta ölçüldü (A2/RAPOR.md).
+    _SRC_PHRASE_TR_HOMOGRAPHS = frozenset({
+        # Türkçede de sözcük olan kaynak dil işlev sözcükleri.
+        "on", "an", "et", "al", "er", "der", "dem", "hat", "nur", "mit",
+        "un", "pas", "sur", "il", "el", "son", "para", "hasta", "sin", "su",
+        "ne", "de", "da", "en", "mi", "ya", "o", "ha", "es", "is", "as",
+        "at", "it", "his", "her", "but", "can", "has", "la", "se", "no",
+        "do", "so", "ve", "ile", "bir", "bu", "ki", "e", "a", "i", "u", "y",
+    })
+    # Ad ekleri: ardından büyük harfli sözcük gelirse özel ad ("von Neumann").
+    _SRC_PHRASE_NAME_PARTICLES = frozenset({
+        "von", "van", "der", "den", "de", "di", "da", "du", "del", "della",
+        "dos", "das", "le", "la", "ten", "ter", "zu", "zum", "zur", "al",
+    })
+    _SRC_PHRASE_LATIN = frozenset({
+        "in situ", "in vivo", "in vitro", "in silico", "in vacuo",
+        "in toto", "in extenso", "per se", "per capita", "per cent",
+        "de facto", "de jure", "de novo", "et al", "ad hoc", "inter alia",
+        "pro rata", "ex ante", "ex post", "status quo", "vice versa",
+    })
+    # Yazım işaretleri (her biri bir puan; Türkçe sözcük için olağan değil).
+    _SRC_PHRASE_ORTHO_RE = re.compile(
+        r"[qwx]|th|ph|ck|tz|sc|ss|ae|ou|ee|oo|tion\b|sion\b|ness\b|ing\b")
+    _SRC_PHRASE_ACCENT_RE = re.compile(r"[äßéèêëàòóùúñœæåøãõ]")
+    _SRC_PHRASE_ORTHO_MIN = 2
+    _SRC_PHRASE_MIN_LETTERS = 5
+    # İyelik eki; ardından tire gelen birleşik özel ad ("Jone's-Fall-Street")
+    # sayılmaz.
+    _SRC_PHRASE_POSSESSIVE_RE = re.compile(
+        r"(?<![\w\\])([^\W\d_]{2,})['’]s(?![\w\-])")
+    # Bağımsız değişkeni taranmayan (parantez dengeli silinen) komutlar: eser
+    # adı/alıntı biçimleri ve kod/belirteç komutları.
+    _SRC_PHRASE_BALANCED_CMD_RE = re.compile(
+        r"\\(?:textit|emph|textsl|enquote|textsc|texttt|url|path|nolinkurl"
+        r"|lstinline|href)\*?\s*(?=\{)")
+    _SRC_PHRASE_TTFAMILY_RE = re.compile(r"\\(?:ttfamily|tt)(?![A-Za-z])")
+    _SRC_PHRASE_QUOTE_RE = re.compile(r"“[^”]*”|\"[^\"]*\"|«[^»]*»|„[^“”]*[“”]")
+    _SRC_PHRASE_PAREN_RE = re.compile(r"\(([^()]*)\)")
+    _SRC_PHRASE_WORD_RE = re.compile(r"[^\W\d_]+")
+    # Kesme işaretli Türkçe ek sözcüğe bağlı kalır ("Euler'in" tek belirteç;
+    # "in" işlev sözcüğü sanılmaz).
+    _SRC_PHRASE_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
+    # Kaynakta en az bu kadar ardışık sözcükle AYNEN geçen dizi alıntıdır
+    # (üçüncü dilde bırakılmış alıntı, özgün dizesi korunmuş dize); öbek
+    # bulgusu sayılmaz. Kısa kalıntılar ("in kg", "the loss") 2-3 sözcüktür.
+    _SRC_PHRASE_QUOTE_MIN_RUN = 5
+    # Kaynak terimin hemen ardından Türkçe açıklama parantezi: "trajectory
+    # equation (yörünge denklemi)" — çevirmenin bilinçli biçimi.
+    _SRC_PHRASE_GLOSS_AFTER_RE = re.compile(
+        r"[^\W\d_'’\-]*(?:[\s\-]+[^\W\d_]+){0,4}\s*\(([^()]{1,80})\)")
+    _SRC_PHRASE_TR_LETTER_RE = re.compile(r"[çğıöşüÇĞİÖŞÜ]")
+    _SRC_PHRASE_CYR_RE = re.compile(r"[а-яё]{3,}")
+    _SRC_PHRASE_GLOSS_WINDOW = 60   # sözlük teriminin yanında Türkçe karşılık aranan pay
+    # Bağımsız değişkeni düzyazı olan komutlar; ötekilerin (\\begin{equation},
+    # \\textcolor{red}, \\vspace{2mm}…) bağımsız değişkeni taranmaz.
+    _SRC_PHRASE_PROSE_CMDS = frozenset(
+        PROSE_UNIT_COMMANDS | PROSE_INLINE_COMMANDS | {
+            "chapter", "section", "subsection", "subsubsection", "paragraph",
+            "subparagraph", "part", "textbf", "underline", "mbox", "fbox",
+            "item",
+        })
+    _SRC_PHRASE_CMD_ARG_RE = re.compile(
+        r"\\([A-Za-z@]+)\*?\s*(?:\[[^\]]*\]\s*)?\{[^{}]*\}")
+
+    @classmethod
+    def _source_function_words(cls) -> frozenset:
+        """Kaynak dillerin (en, de, fr, es, it, pt) işlev sözcükleri; Türkçe
+        listede ve eş yazımlılar kümesinde olanlar çıkarılır."""
+        cached = getattr(cls, "_src_fw_cache", None)
+        if cached is not None:
+            return cached
+        ld = _lang_detect()
+        words = set()
+        for lang in ("en", "de", "fr", "es", "it", "pt"):
+            words |= set(ld.frequent_words(lang))
+        words -= set(ld.frequent_words("tr"))
+        words -= cls._SRC_PHRASE_TR_HOMOGRAPHS
+        out = frozenset(w for w in words if ld.is_signal_word(w))
+        cls._src_fw_cache = out
+        return out
+
+    @classmethod
+    def _mask_phrase_line(cls, line: str) -> str:
+        """Satırı öbek taraması için maskele (konumlar korunur): yorum,
+        ``$…$``, kod/anahtar bağımsız değişkeni, eser adı/alıntı komutunun
+        bağımsız değişkeni, tırnak, Türkçeye özgü harf içermeyen parantez
+        (açıklama), komut adları ve ayraçlar boşluk olur."""
+        def blank(m: "re.Match[str]") -> str:
+            return " " * len(m.group(0))
+
+        t = re.sub(r"(?<!\\)%.*$", blank, line)
+        t = _blank_math_spans(t)
+        t = _PH_KEY_ARG_RE.sub(blank, t)
+        t = _CODE_LIKE_ARG_RE.sub(blank, t)
+        t = _VERB_INLINE_RE.sub(blank, t)
+        chars = list(t)
+        # Eser adı/alıntı ve kod komutlarının bağımsız değişkeni parantez
+        # dengeli silinir (kod belirtecinde "\allowbreak{}" iç içe ayraçtır).
+        for m in cls._SRC_PHRASE_BALANCED_CMD_RE.finditer(t):
+            grp = _read_brace_group(t, m.end())
+            end = grp[1] if grp is not None else len(t)
+            for k in range(m.start(), end):
+                chars[k] = " "
+        # Daktilo yazı bildirimi ("{\ttfamily …}", "\ttfamily …"): satır sonuna
+        # kadar kod sayılır.
+        tt = cls._SRC_PHRASE_TTFAMILY_RE.search(t)
+        if tt is not None:
+            for k in range(tt.start(), len(chars)):
+                chars[k] = " "
+        t = "".join(chars)
+        t = cls._SRC_PHRASE_CMD_ARG_RE.sub(
+            lambda m: (m.group(0) if m.group(1) in cls._SRC_PHRASE_PROSE_CMDS
+                       else blank(m)), t)
+        t = cls._SRC_PHRASE_QUOTE_RE.sub(blank, t)
+        tr_only = _lang_detect().TURKISH_ONLY_RE
+        t = cls._SRC_PHRASE_PAREN_RE.sub(
+            lambda m: m.group(0) if tr_only.search(m.group(1)) else blank(m), t)
+        t = _BARE_CMD_NAME_RE.sub(blank, t)
+        return t.replace("{", " ").replace("}", " ")
+
+    def _phrase_glossary_re(self):
+        """Kitap sözlüğünün (kaynak terim, Türkçe karşılık) desenleri; terimi
+        karşılığında geçen girdi (bilerek kaynak dilde bırakılmış) hariç."""
+        sozluk = getattr(self, "_kitap_sozlugu", None)
+        key = id(sozluk)
+        cached = getattr(self, "_phrase_gl_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        pats = []
+        for g in (getattr(sozluk, "girdiler", None) or []):
+            k = (getattr(g, "kaynak", "") or "").strip()
+            h = (getattr(g, "hedef", "") or "").strip()
+            if len(k) < 3 or not h or k.casefold() in h.casefold():
+                continue
+            if not any(c.isalpha() for c in k):
+                continue
+            pats.append((re.compile(r"(?<![\w\-])" + re.escape(k)
+                                    + r"(?![\w\-])", re.IGNORECASE),
+                         h.casefold()))
+        self._phrase_gl_cache = (key, pats)
+        return pats
+
+    def _phrase_exempt(self, line: str, masked: str,
+                       hits: List[Tuple[int, int]], norm: str,
+                       ld) -> List[Tuple[int, int]]:
+        """Öbek adaylarından meşru olanları çıkar (kalem 3):
+
+        * satır Latince alıntıysa (``is_latin_text``) hiçbiri sayılmaz;
+        * kaynakta en az ``_SRC_PHRASE_QUOTE_MIN_RUN`` ardışık sözcükle aynen
+          geçen dizinin içindeki aday alıntıdır;
+        * hemen ardından Türkçe açıklama parantezi gelen aday ("trajectory
+          equation (yörünge denklemi)") çevirmenin bilinçli biçimidir.
+        """
+        runs_tok = [(m.group(0).lower(), m.start(), m.end())
+                    for m in _LETTER_RUN_RE.finditer(masked)]
+        if is_latin_text([w for w, _a, _b in runs_tok]):
+            return []
+        q = self._SRC_PHRASE_QUOTE_MIN_RUN
+        quoted: List[Tuple[int, int]] = []
+        if norm and len(runs_tok) >= q:
+            for i in range(len(runs_tok) - q + 1):
+                win = " " + " ".join(w for w, _a, _b in runs_tok[i:i + q]) + " "
+                if win in norm:
+                    quoted.append((runs_tok[i][1], runs_tok[i + q - 1][2]))
+        tr_words = ld.frequent_words("tr")
+        out: List[Tuple[int, int]] = []
+        for a, b in hits:
+            if any(x <= a and b <= y for x, y in quoted):
+                continue
+            g = self._SRC_PHRASE_GLOSS_AFTER_RE.match(line, b)
+            if g is not None:
+                inner = g.group(1)
+                if (self._SRC_PHRASE_TR_LETTER_RE.search(inner)
+                        or any(w in tr_words
+                               for w in ld.tokenize_words(inner))):
+                    continue
+            out.append((a, b))
+        return out
+
+    # B2: baskın dilde birebir dizi (kural 6). En az bu kadar ardışık sözcük;
+    # dizide en az bir kaynak dil işlev sözcüğü; cümle başı dışında en çok
+    # bir büyük harfli sözcük (çoğu büyük harfli dizi eser ya da kurum
+    # adıdır: "Institut für Physik").
+    _SRC_RUN_MIN_WORDS = 3   # _SourceContext.trigrams() bu boya göre kurulur
+    _SRC_RUN_MAX_CAPITALIZED = 1
+    _SRC_RUN_DE_MIN_FUNCTION_WORDS = 2
+
+    @staticmethod
+    def _line_has_turkish(toks: List[Tuple[str, int, int]],
+                          spans: List[Tuple[int, int]],
+                          lang: Optional[str]) -> bool:
+        """Satırda, *spans* dışındaki sözcükler arasında Türkçe kanıtı var
+        mı? Ölçüt retranslator ile ortak (``_word_is_turkish``: Türkçeye
+        özgü harf, Türkçe işlev sözcüğü, kesme işaretli ya da biçim eki).
+        Tek kanıt sözcüğü yeter: gerçek Hy-MT2 çıktısında altyazı metni
+        kaynak dilde kalmış, satırın tek Türkçe sözcüğü etiketti
+        ("Şekil 1.4: Building a conic section.")."""
+        from latex_pipeline.retranslator import _word_is_turkish
+        for w, a, b in toks:
+            if any(x <= a and b <= y for x, y in spans):
+                continue
+            if _word_is_turkish(w, lang or "en"):
+                return True
+        return False
+
+    def _source_run_language(self, norm: str, ld) -> Optional[str]:
+        """Kaynak sözcüklerinde işlev sözcüğü en çok eşleşen Latin alfabeli
+        dil (kaynak başına bir kez hesaplanır); hiç eşleşme yoksa None."""
+        cached = getattr(self, "_src_run_lang", None)
+        if cached is not None and cached[0] == len(norm):
+            return cached[1]
+        words = norm.split()
+        best: Optional[str] = None
+        best_n = 0
+        for code in ("en", "de", "fr", "es", "it", "pt"):
+            fw = ld.frequent_words(code)
+            hits = sum(1 for w in words if w in fw)
+            if hits > best_n:
+                best, best_n = code, hits
+        self._src_run_lang = (len(norm), best)
+        return best
+
+    def _source_runs(self, masked: str, toks: List[Tuple[str, int, int]],
+                     norm: str, lang: Optional[str], ld,
+                     skip_articles: bool = False,
+                     trigrams: Optional[frozenset] = None
+                     ) -> List[Tuple[int, int]]:
+        """Satırdaki, kaynağın baskın dilinde ve kaynakta BİREBİR geçen
+        ardışık sözcük dizileri (konumlar). Baskın dil bilinmiyorsa ya da
+        Latin alfabeli altı dilden biri değilse boş."""
+        latin = ("en", "de", "fr", "es", "it", "pt")
+        if lang is None:
+            # Kısa belgede baskın dil güvenle saptanamaz (kitap düzeyi eşik):
+            # işlev sözcüğü en çok eşleşen Latin alfabeli dil kullanılır.
+            lang = self._source_run_language(norm, ld)
+        if lang not in latin:
+            return []   # Kiril vb.: kural 5'in işi
+        fw = ld.frequent_words(lang)
+        fw = fw - ld.frequent_words("tr") | (fw & self._SRC_PHRASE_TR_HOMOGRAPHS)
+        if skip_articles:
+            # Check 34'ün artikel bulgusu olan satır: "the" ikinci kez
+            # sayılmaz (kural 3 ile aynı).
+            fw = fw - {"the", "a", "an"}
+        # Kaynağın içindeki YABANCI dil alıntısı (İtalyanca kitapta Fransızca
+        # söz) çevrilmemiş metin değildir: dizide baskın dilin işlev
+        # sözcükleri, öteki dillerinkinden az olmamalı.
+        others = ([ld.frequent_words(c) for c in latin if c != lang]
+                  if lang in latin else [])
+        # Almancada adlar büyük harfle yazılır: büyük harf sınırı uygulanmaz,
+        # onun yerine dizide en az iki işlev sözcüğü aranır ("der Widerstand
+        # der Schicht"; "Institut für Physik" tek işlev sözcüklü addır).
+        german = lang == "de"
+        n = self._SRC_RUN_MIN_WORDS
+        if trigrams is None:
+            words_all = norm.split()
+            trigrams = frozenset(zip(words_all, words_all[1:], words_all[2:]))
+        out: List[Tuple[int, int]] = []
+        k = 0
+        while k + n <= len(toks):
+            # Yalnız boşlukla ayrılmış ardışık belirteçler (tire, rakam,
+            # noktalama diziyi böler).
+            end = k
+            while (end + 1 < len(toks)
+                   and not masked[toks[end][2]:toks[end + 1][1]].strip()
+                   and masked[toks[end][2]:toks[end + 1][1]]):
+                end += 1
+            best = 0
+            if end - k + 1 >= n:
+                first = tuple(w.lower() for w, _a, _b in toks[k:k + n])
+                # Önce kaynak üçlüleri kümesi (O(1)); dizi ancak varsa
+                # birer sözcük uzatılır (uzun dizide alt dizgi araması).
+                if first in trigrams:
+                    best = n
+                    while k + best <= end:
+                        words = [w.lower() for w, _a, _b
+                                 in toks[k:k + best + 1]]
+                        if f" {' '.join(words)} " not in norm:
+                            break
+                        best += 1
+            if best < n:
+                k += 1
+                continue
+            run = toks[k:k + best]
+            lowers = [w.lower() for w, _a, _b in run]
+            caps = sum(1 for idx, (w, a, _b) in enumerate(run)
+                       if w[:1].isupper() and not (
+                           idx == 0 and masked[:a].rstrip()[-1:]
+                           in ("", ".", "!", "?", ":")))
+            n_fw = sum(1 for w in lowers if w in fw)
+            if others and n_fw < max(
+                    sum(1 for w in lowers if w in other) for other in others):
+                k += best
+                continue
+            if german:
+                shape_ok = n_fw >= self._SRC_RUN_DE_MIN_FUNCTION_WORDS
+            else:
+                shape_ok = caps <= self._SRC_RUN_MAX_CAPITALIZED
+            if (n_fw >= 1 and shape_ok
+                    and not any(ld.TURKISH_ONLY_RE.search(w) for w in lowers)
+                    and not any(f" {pair} " in f" {' '.join(lowers)} "
+                                for pair in self._SRC_PHRASE_LATIN)):
+                out.append((run[0][1], run[-1][2]))
+            k += best
+        return out
+
+    def _check_source_phrases(
+        self,
+        tr_lines: List[str],
+        report: QCReport,
+    ) -> None:
+        """Türkçe satırın içinde kaynak dilde kalmış öbek (kalem 3; kurallar
+        yukarıdaki açıklamada). Satır başına bir bulgu, MEDIUM, rapor-only."""
+        ctx = self._src_ctx
+        gl = self._phrase_glossary_re()
+        if ctx is None and not gl:
+            # Kaynak da sözlük de yok: yalnız iyelik eki aranabilirdi; kaynaksız
+            # çağrılarda (birim testleri, autofix ara analizi) sessiz kalır.
+            return
+        # Kod, yorum ve çok satırlı matematik (equation/align/\\[ … \\])
+        # satırları (_g4_skip_lines) ve kaynakça taranmaz.
+        skip = (self._g4_skip_lines(tr_lines)
+                | self._find_bibliography_lines(tr_lines))
+        skip |= set(self._untranslated_lines)
+        skip |= self._mixed_language_lines | self._src_sentence_lines
+        skip |= self._foreign_quote_lines
+        skip |= self._table_src_lines
+        ld = _lang_detect()
+        fw = self._source_function_words()
+        art_lines = {i.line_num for i in report.issues
+                     if i.check_name == "turkish_naturalness"
+                     and "artikel" in i.message}
+        norm = ctx.norm_words if ctx is not None else ""
+        runs = ctx.letter_runs if ctx is not None else frozenset()
+        found: List[QCIssue] = []
+        # Başka dilden sözcük (4b): kaynakta büyük/küçük harf fark etmeksizin
+        # geçen diziler ve kitap sözlüğünün Türkçe karşılıkları (tembel).
+        other_lang = (ctx is not None
+                      and not getattr(self, "_manual_translation", False))
+        known_fold: Optional[Set[str]] = None
+        found_other: List[QCIssue] = []
+        for n, line in enumerate(tr_lines, 1):
+            st = line.strip()
+            if n in skip or not st or st.startswith("%"):
+                continue
+            if (ld.looks_like_citation(st) or _looks_like_reference(st)
+                    or self._is_known_english_content(st)):
+                continue
+            # Çevirmen notu (dipnot ya da parantez) bilinçli üst metindir:
+            # grafikteki kaynak dil etiketlerini açıklar ("read-bearing
+            # messages: okunmuş mesajlar"); notsuz satırla çalışılır.
+            if "notu" in line.lower():
+                line = strip_translator_notes(line)
+            masked = self._mask_phrase_line(line)
+            hits: List[Tuple[int, int]] = []   # satırdaki konumlar
+            # 1) kitap sözlüğü terimi
+            for pat, hedef in gl:
+                for m in pat.finditer(masked):
+                    if m.group(0).isupper() and not pat.pattern.isupper():
+                        continue  # "FLAG", "TOKEN": tanımlayıcı/kısaltma
+                    a = max(0, m.start() - self._SRC_PHRASE_GLOSS_WINDOW)
+                    b = m.end() + self._SRC_PHRASE_GLOSS_WINDOW
+                    if hedef in line[a:b].casefold():
+                        continue  # yanında Türkçe karşılığı var (açıklama)
+                    hits.append(m.span())
+            # 2) İngilizce iyelik eki
+            for m in self._SRC_PHRASE_POSSESSIVE_RE.finditer(masked):
+                nxt_w = self._SRC_PHRASE_WORD_RE.match(
+                    masked[m.end():].lstrip())
+                if norm and nxt_w is not None and (
+                        f" {m.group(1).lower()} s {nxt_w.group(0).lower()} "
+                        in norm):
+                    continue  # kaynakta aynen: özel ad ("King's College")
+                hits.append(m.span())
+            # Kesme işaretinden sonra başlayan belirteç (sayıya gelen Türkçe
+            # ek: "1'in") sözcük değildir.
+            toks = [(m.group(0), m.start(), m.end())
+                    for m in self._SRC_PHRASE_TOKEN_RE.finditer(masked)
+                    if m.start() == 0 or masked[m.start() - 1] not in "'’"]
+            if ctx is not None:
+                # 3) işlev sözcüklü öbek, kaynakta birebir
+                for k, (w, a, b) in enumerate(toks):
+                    lw = w.lower()
+                    if lw not in fw:
+                        continue
+                    if lw in ("the", "a", "an") and n in art_lines:
+                        continue
+                    prev = toks[k - 1] if k > 0 else None
+                    nxt = toks[k + 1] if k + 1 < len(toks) else None
+                    if w[:1].isupper() and masked[:a].rstrip()[-1:] not in (
+                            "", ".", "!", "?", ":"):
+                        continue  # cümle ortasında büyük harf: ad ("Das", "Le Bon")
+                    if nxt and nxt[0][:1].isupper() and (
+                            lw in self._SRC_PHRASE_NAME_PARTICLES
+                            or (prev and prev[0][:1].isupper())):
+                        continue  # özel ad öbeği ("von Neumann", "Institut für Physik")
+                    for pair in ((prev, (w, a, b)), ((w, a, b), nxt)):
+                        if pair[0] is None or pair[1] is None:
+                            continue
+                        gap = masked[pair[0][2]:pair[1][1]]
+                        if gap.strip() or not gap:
+                            continue  # tire, rakam, noktalama: öbek değil
+                        bigram = f"{pair[0][0].lower()} {pair[1][0].lower()}"
+                        if bigram in self._SRC_PHRASE_LATIN:
+                            break
+                        if f" {bigram} " in norm:
+                            hits.append((pair[0][1], pair[1][2]))
+                            break
+                # 4) Türkçeye yabancı yazımlı, kaynakta aynen geçen sözcük.
+                # Yalnız yerel model yolunda: TeX yolunda çevirmen terimde
+                # otoritedir (bilerek bırakılan "pooling", "width" gibi
+                # jargon; korpusta 160 sayfalık referansta ~20 satır).
+                for w, a, b in ([] if getattr(self, "_manual_translation",
+                                              False) else toks):
+                    core = re.split(r"['’]", w, maxsplit=1)[0]
+                    if (len(core) < self._SRC_PHRASE_MIN_LETTERS
+                            or not core.islower()
+                            or ld.TURKISH_ONLY_RE.search(core)
+                            or core not in runs):
+                        continue
+                    score = (len(self._SRC_PHRASE_ORTHO_RE.findall(core))
+                             + 2 * len(self._SRC_PHRASE_ACCENT_RE.findall(core)))
+                    if score >= self._SRC_PHRASE_ORTHO_MIN:
+                        hits.append((a, a + len(core)))
+                # 5) Kiril sözcük (kaynakta aynen)
+                for m in self._SRC_PHRASE_CYR_RE.finditer(masked):
+                    if m.group(0) in runs:
+                        hits.append(m.span())
+            # 4b) Başka dilden sözcük: Türkçe yazımla yazılmamış (Türk
+            # alfabesinde olmayan harf taşıyan, küçük harfli) ve kaynakta HİÇ
+            # geçmeyen sözcük ne çeviridir ne de kaynak dilde kalmış öbek;
+            # model araya üçüncü bir dilden sözcük koymuştur (Almanca
+            # "wobei" yerine Felemenkçe "waarbij"). Yalnız yerel model
+            # yolunda; düşük önemde, ayrı bulgu.
+            others: List[str] = []
+            if other_lang:
+                for w, _a, _b in toks:
+                    core = re.split(r"['’]", w, maxsplit=1)[0]
+                    if not ld.is_non_turkish_word(core):
+                        continue
+                    if known_fold is None:
+                        known_fold = {r.casefold() for r in runs}
+                        for g in (getattr(getattr(self, "_kitap_sozlugu", None),
+                                          "girdiler", None) or []):
+                            known_fold.update(_LETTER_RUN_RE.findall(
+                                (getattr(g, "hedef", "") or "").casefold()))
+                    if core not in known_fold and core not in others:
+                        others.append(core)
+            # 6) B2 (2026-11-11): kaynağın BASKIN dilinde, kaynakta birebir
+            # geçen ardışık sözcük dizisi ("la couche limite", "dépend du
+            # nombre", "der Widerstand der Schicht"). Kural 3 Türkçe eş
+            # yazımlı işlev sözcüklerini ("la", "de", "en", "der") hiç
+            # saymadığı için Fransızca/İspanyolca/İtalyanca/Almanca öbekleri
+            # kaçırıyordu; birebir dizinin İÇİNDE bu sözcükler güvenle
+            # sayılır. Kaynağın baskın dilindeki dizi alıntı değil,
+            # çevrilmemiş metindir (alıntı muafiyeti uygulanmaz).
+            strong: List[Tuple[int, int]] = []
+            if ctx is not None and norm:
+                strong = self._source_runs(masked, toks, norm, ctx.lang, ld,
+                                           skip_articles=n in art_lines,
+                                           trigrams=ctx.trigrams())
+                if strong and not self._line_has_turkish(toks, strong,
+                                                         ctx.lang):
+                    # Dizinin dışında Türkçe sözcük yok: satır Türkçe cümle
+                    # değil, kaynaktaki yabancı dil alıntısının devamıdır
+                    # (bütünüyle kaynak dilde kalan satır Check 2'nin işi).
+                    strong = []
+            if others and not hits and not strong:
+                shown = ", ".join(f"'{w}'" for w in others[:5])
+                found_other.append(QCIssue(
+                    check_name="mixed_language_line",
+                    severity="low",
+                    line_num=n,
+                    message=("Türkçe cümlede Türkçe olmayan sözcük "
+                             f"(kaynakta da geçmiyor): {shown}"),
+                    auto_fixable=False,
+                    confidence=0.7,
+                    fix_suggestion="Sözcüğün Türkçe karşılığını yazın",
+                    context=st[:120],
+                ))
+            if not hits and not strong:
+                continue
+            hits = self._phrase_exempt(line, masked, hits, norm, ld)
+            if strong:
+                hits = self._phrase_exempt(line, masked, hits + strong, "", ld)
+            if not hits:
+                continue
+            hits = [line[a:b] for a, b in sorted(set(hits))]
+            uniq = list(dict.fromkeys(hits))
+            n_words = sum(len(self._SRC_PHRASE_WORD_RE.findall(h)) for h in uniq)
+            self._partial_src_words[n] = max(
+                self._partial_src_words.get(n, 0), n_words)
+            shown = ", ".join(f"'{h}'" for h in uniq[:5])
+            more = f" (+{len(uniq) - 5})" if len(uniq) > 5 else ""
+            found.append(QCIssue(
+                check_name="mixed_language_line",
+                severity="medium",
+                line_num=n,
+                message=(f"Türkçe cümlede kaynak dilde kalmış öbek: "
+                         f"{shown}{more}"),
+                auto_fixable=False,
+                confidence=0.85,
+                fix_suggestion="Öbeği Türkçeye çevirin (terimse kitap "
+                               "sözlüğündeki karşılığı kullanın)",
+                context=st[:120],
+            ))
+        self._emit_capped(report, found)
+        self._emit_capped(report, found_other)
+
     @staticmethod
     def _unescaped_ampersand_lines(tr_lines: List[str]) -> List[int]:
         """Hizalama ortamı (tabular, align, array, matris…) dışında kaçışsız
@@ -10008,6 +13866,1832 @@ class QCEngine:
             if hit:
                 out.append(n)
         return out
+
+    # ------------------------------------------------------------------
+    # Kayıpsızlık kapısı (2026-11-11)
+    # ------------------------------------------------------------------
+    # Tasarım ve ölçüm: modül başındaki "Kayıpsızlık kapısı" bölümü
+    # (sabitlerin gerekçesi orada).
+
+    def _loss_build_context(self, en_lines: List[str], tr_text: str,
+                            tr_lines: List[str]) -> _LossContext:
+        """29a ve kapının ortak bağlamı. TeX yolunda çevirmen notları
+        uzunluk ve sayım hesabına girmez (kaynakta karşılığı olmayan meşru
+        ek); satır numaraları özgün çeviriye geri eşlenir."""
+        ctx_lines = tr_lines
+        line_map: Optional[List[int]] = None
+        if getattr(self, "_manual_translation", False):
+            notes_free = strip_translator_notes(tr_text)
+            if notes_free is not tr_text:
+                ctx_lines = notes_free.split("\n")
+                if len(ctx_lines) != len(tr_lines):
+                    line_map = self._loss_line_map(ctx_lines, tr_lines)
+        ctx = _LossContext(en_lines, ctx_lines, line_map)
+        self._loss_ctx = ctx
+        return ctx
+
+    def paragraf_kayiplari(self, kaynak: str, ceviri: str,
+                           belge_orani: Optional[float] = None
+                           ) -> List[QCIssue]:
+        """Tek bir kaynak/çeviri paragraf çifti için kayıpsızlık kapısı
+        (yerel model yolunun kuralları; belgeyi yeniden analiz etmeden).
+
+        Kayıp onarımının kabul denetimi: yeniden çevrilen paragrafın
+        kaynağıyla birlikte bu denetimi geçmesi (eski kaybın gitmesi ve yeni
+        kayıp ya da ekleme doğmaması) gerekir. Belge düzeyindeki denetimin
+        aynı yardımcıları koşar; komşu paragraf penceresi yoktur (çift kendi
+        başına değerlendirilir, bu yüzden belge denetiminden sıkıdır).
+        Uzunluk kanıtı *belge_orani* (çevirinin kaynağa göre belge
+        genelindeki boy oranı; :func:`belge_orani`) ile ölçülür; verilmezse
+        çiftin kendi oranı alınır ve uzunluk kanıtı fiilen devre dışı kalır.
+        Döner: kayıp bulguları (boş = kayıp yok).
+        """
+        if not kaynak or not kaynak.strip():
+            return []
+        en_lines = kaynak.split("\n")
+        tr_lines = (ceviri or "").split("\n")
+        ctx = _LossContext(en_lines, tr_lines)
+        if belge_orani is not None and belge_orani > 0:
+            ctx.doc_ratio = belge_orani
+        report = QCReport()
+        self._loss_model_artifacts(report, ctx, tr_lines)
+        for issue in report.issues:
+            kind = LOSS_FROM_CHECK.get(issue.check_name)
+            if kind and issue.severity in ("critical", "high"):
+                issue.loss_kind = kind
+        self._loss_counted(ctx, report, kaynak, ceviri or "")
+        self._loss_display(ctx, report, kaynak)
+        self._loss_inline(ctx, report)
+        self._loss_structure(ctx, report)
+        self._loss_paragraph_tokens(ctx, report)
+        self._loss_paragraph_length(ctx, report)
+        return [i for i in report.issues if i.loss_kind]
+
+    @staticmethod
+    def _loss_line_map(stripped: List[str], original: List[str]) -> List[int]:
+        """Notları soyulmuş satır -> özgün satır numarası (1 tabanlı)."""
+        import difflib
+
+        out = list(range(1, len(stripped) + 1))
+        sm = difflib.SequenceMatcher(a=stripped, b=original, autojunk=False)
+        for _tag, i1, i2, j1, j2 in sm.get_opcodes():
+            span = max(j2 - j1, 1)
+            for i in range(i1, i2):
+                out[i] = j1 + min(i - i1, span - 1) + 1
+        return out
+
+    @staticmethod
+    def _loss_set_spans(issue: QCIssue, ctx: _LossContext,
+                        bead: int) -> None:
+        """Bulgunun kaynak ve çeviri aralığını boncuktan yaz (hizalamanın
+        kendisinden; satır tahmini yok)."""
+        beads = ctx.beads
+        if not 0 <= bead < len(beads):
+            return
+        _code, i0, di, j0, dj = beads[bead]
+        if di:
+            issue.source_span = (ctx.en[i0][1], ctx.en[i0 + di - 1][2])
+        if dj:
+            issue.target_span = (ctx.orig_tr_line(ctx.tr[j0][1]),
+                                 ctx.orig_tr_line(ctx.tr[j0 + dj - 1][2]))
+
+    def _loss_add(self, report: QCReport, ctx: Optional[_LossContext],
+                  kind: str, tr_line: int, en_line: int, message: str,
+                  excerpt: str = "") -> QCIssue:
+        """Kayıp defterine bir bulgu ekle (ölçeklenmez, kapıyı düşürür)."""
+        issue = QCIssue(
+            check_name=LOSS_CHECK_NAME,
+            severity="critical",
+            line_num=max(1, tr_line),
+            message=message,
+            auto_fixable=False,
+            confidence=0.9,
+            fix_suggestion=("Kaynaktaki içeriği çeviride aynı yere geri "
+                            "ekleyin" if kind != LOSS_ADDED else
+                            "Kaynakta olmayan metni çeviriden çıkarın"),
+            context=" ".join(excerpt.split())[:120],
+            loss_kind=kind,
+            source_line=max(0, en_line),
+            source_excerpt=excerpt,
+        )
+        if ctx is not None and en_line > 0 and ctx.en:
+            self._loss_set_spans(issue, ctx, ctx.bead_of_en_line(en_line))
+        report.issues.append(issue)
+        return issue
+
+    @staticmethod
+    def _loss_en_excerpt(ctx: _LossContext, line: int, span: int = 1) -> str:
+        """Kaynak satır(lar)ının metni (rapor için)."""
+        lines = ctx.en_lines[max(0, line - 1):line - 1 + span]
+        return " ".join(ln.strip() for ln in lines if ln.strip())
+
+    def _check_content_loss(
+        self,
+        tr_text: str,
+        en_text: str,
+        tr_lines: List[str],
+        en_lines: List[str],
+        report: QCReport,
+    ) -> None:
+        """Kayıpsızlık kapısı: kanıtı olan içerik kaybını ve eklenen içeriği
+        kayıp defterine yazar; sayfalama artıklarını ayrı sayar.
+
+        Bütün öteki denetimlerden SONRA koşar (hazır bulguları deftere alır).
+        Kaynak verilmediyse yalnız kaynağa gerek duymayan kayıplar (yer
+        tutucu kalıntısı, model çıktısı artığı, yineleme döngüsü) sayılır.
+        """
+        manual = getattr(self, "_manual_translation", False)
+        ctx: Optional[_LossContext] = None
+        has_source = bool(en_text and en_text.strip())
+        if has_source:
+            ctx = getattr(self, "_loss_ctx", None)
+            if ctx is None or ctx.en_lines is not en_lines:
+                ctx = self._loss_build_context(en_lines, tr_text, tr_lines)
+
+        # 1) Hazır bulgular: yer tutucu kalıntısı, istem/model çıktısı artığı.
+        self._loss_model_artifacts(report, ctx, tr_lines)
+        if ctx is not None:
+            # Kaynağın hizalanan yerinde de AYNEN geçen söz (model üzerine
+            # yazılmış bir kitabın "Translate the following" alıntısı) istem
+            # sızıntısı değildir: bulgu düşer.
+            report.issues[:] = [
+                i for i in report.issues
+                if not (i.check_name == "prompt_leakage"
+                        and self._loss_leak_in_source(i, ctx))]
+        for issue in report.issues:
+            kind = LOSS_FROM_CHECK.get(issue.check_name)
+            if (kind and not issue.loss_kind
+                    and issue.severity in ("critical", "high")):
+                issue.loss_kind = kind
+        self._loss_mark_repetition(report, ctx)
+
+        if ctx is not None:
+            try:
+                self._loss_figures(ctx, report)
+                self._loss_counted(ctx, report, en_text, tr_text)
+                self._loss_table_content(ctx, report)
+                self._loss_code_content(ctx, report)
+                self._loss_headings(ctx, report, en_text)
+                self._loss_display(ctx, report, en_text)
+                if not manual:
+                    self._loss_display_changed(ctx, report)
+                    # Yerel model yolu: boru hattı paragraf yapısını bire bir
+                    # korur ve matematiği yer tutucudan AYNEN geri yazar;
+                    # 29a'nın doğrulanmış bulgusu ve eksik satır içi formül
+                    # kesin kayıptır.
+                    self._loss_mark_29a(report)
+                    self._loss_inline(ctx, report)
+                    # C3: biçim komutu ve parantez içi açıklama da çevirmen
+                    # iskeletiyle korunur; TeX yolunda çevirmen vurguyu ve
+                    # ara sözü serbestçe yeniden kurar (kalibrasyonda 13
+                    # referansta 60+ yanlış aday), orada sayılmaz.
+                    self._loss_structure(ctx, report)
+                self._loss_paragraph_tokens(ctx, report)
+                self._loss_paragraph_length(ctx, report)
+                # Öbür yön: çeviride olup kaynakta olmayan içerik.
+                tr_prose = self._loss_prose_lines(ctx.tr_lines)
+                added = self._loss_repeated_lines(ctx, report, tr_prose)
+                self._loss_added_units(ctx, report, tr_prose, added)
+                self._loss_added_numbers(ctx, report, en_text, tr_prose,
+                                         added)
+                self._loss_residue(ctx, report)
+            except Exception as exc:  # kapalı kal: sessizce geçirme
+                # Kayıpsızlık denetimi tamamlanamadıysa "kayıp yok" denemez.
+                # Hata günlüğe yazılır ve kapı düşer (boru hattının "QC
+                # koşmadıysa çıkış 3" ilkesiyle aynı).
+                logger.error("Kayıpsızlık denetimi tamamlanamadı: %s", exc,
+                             exc_info=True)
+                self._loss_add(
+                    report, ctx, LOSS_PARAGRAPH, 1, 0,
+                    "Kayıpsızlık denetimi tamamlanamadı (iç hata: "
+                    f"{type(exc).__name__}); kapı değerlendirilemedi")
+
+        # Hazır bulgulardan kapıya girenlerin (yer tutucu, istem sızıntısı,
+        # 29a, yineleme) yeri: kaynak satırı ya da çeviri satırının boncuğu.
+        # Çeviri satırı yalnız satır eşlemesi yokken (yerel model yolu)
+        # bağlamın numarasıyla aynıdır.
+        if ctx is not None and ctx.en and ctx.tr:
+            try:
+                for issue in report.issues:
+                    if not issue.loss_kind or issue.target_span != (0, 0):
+                        continue
+                    if issue.source_line > 0:
+                        self._loss_set_spans(
+                            issue, ctx, ctx.bead_of_en_line(issue.source_line))
+                    elif ctx._tr_line_map is None and issue.line_num > 0:
+                        self._loss_set_spans(
+                            issue, ctx, ctx.bead_of_tr_line(issue.line_num))
+            except Exception as exc:  # yer bilgisi isteğe bağlı: analiz sürer
+                logger.debug("Kayıp yeri yazılamadı: %s", exc)
+
+        # Bölüm (çevirideki en yakın başlık) ve yinelenen bulgu ayıklama.
+        seen: Set[Tuple[str, int, int]] = set()
+        kept: List[QCIssue] = []
+        chapter_ctx = ctx if ctx is not None else _LossContext([], tr_lines)
+        for issue in report.issues:
+            if issue.loss_kind:
+                key = (issue.loss_kind, issue.line_num, issue.source_line)
+                if issue.check_name == LOSS_CHECK_NAME and key in seen:
+                    continue
+                seen.add(key)
+                if not issue.chapter:
+                    issue.chapter = chapter_ctx.chapter_at(issue.line_num,
+                                                           tr_lines)
+            kept.append(issue)
+        report.issues[:] = kept
+
+    # -- eklenen içerik: model çıktısı artıkları (Ek 1) --------------------
+
+    def _loss_model_artifacts(self, report: QCReport,
+                              ctx: Optional[_LossContext],
+                              tr_lines: List[str]) -> None:
+        """Genel sohbet modellerinin çeviriye eklediği, kaynakta olmayan
+        metin: ön söz, düşünme metni/sohbet şablonu, kod çiti, ret, açıklama
+        notu. Desenler modele göre değil kaynağa göre değerlendirilir:
+        kaynağın hizalanan yerinde aynı desen varsa bulgu yazılmaz. Bulgu
+        adı ``prompt_leakage`` (kapıya ``LOSS_ADDED`` olarak girer),
+        rapor-only: silmek içeriği de götürebilir, temizlik çeviri
+        zincirinin işidir."""
+        manual = getattr(self, "_manual_translation", False)
+        flagged = {i.line_num for i in report.issues
+                   if i.check_name == "prompt_leakage"}
+        code_lines = self._find_code_env_lines(tr_lines)
+
+        def _source_has(pattern: "re.Pattern", tr_line: int) -> bool:
+            if ctx is None or not ctx.en:
+                return False
+            bead = ctx.bead_of_tr_line(tr_line)
+            lo = max(0, bead - 1)
+            hi = min(len(ctx.beads) - 1, bead + 1)
+            return any(pattern.search(ln)
+                       for b in range(lo, hi + 1)
+                       for ln in ctx.en_text_of_bead(b).split("\n"))
+
+        def _emit(n: int, label: str, line: str) -> None:
+            flagged.add(n)
+            report.issues.append(QCIssue(
+                check_name="prompt_leakage",
+                severity="critical",
+                line_num=n,
+                message=(f"Model çıktısı artığı ({label}): kaynakta olmayan "
+                         "metin çeviriye eklenmiş"),
+                auto_fixable=False,
+                confidence=0.9,
+                fix_suggestion="Kaynakta olmayan metni çeviriden çıkarın",
+                context=line.strip()[:120],
+            ))
+
+        for n, line in enumerate(tr_lines, 1):
+            stripped = line.strip()
+            if (not stripped or stripped.startswith("%") or n in flagged
+                    or n in code_lines):
+                continue
+            for label, pattern in _MODEL_ARTIFACT_PATTERNS:
+                if not pattern.search(stripped):
+                    continue
+                if _source_has(pattern, n):
+                    continue
+                _emit(n, label, line)
+                break
+            else:
+                if manual or ctx is None or not _MODEL_NOTE_RE.match(stripped):
+                    continue
+                if _source_has(_SOURCE_NOTE_RE, n):
+                    continue
+                bead = ctx.bead_of_tr_line(n)
+                code, i0, di, j0, dj = ctx.beads[bead]
+                en_len = sum(len(ctx.en_texts[i]) for i in range(i0, i0 + di))
+                tr_len = sum(len(ctx.tr_texts[j]) for j in range(j0, j0 + dj))
+                ratio = ctx.doc_ratio if ctx.doc_ratio > 0 else 1.0
+                if code == 3 or tr_len >= _MODEL_NOTE_MIN_RATIO * en_len * ratio:
+                    _emit(n, "açıklama notu", line)
+
+    _LEAK_MESSAGE_RE = re.compile(
+        r'^MT system prompt leak detected(?P<rx> \(regex\))?: "(?P<pat>.*)"$',
+        re.DOTALL)
+
+    def _loss_leak_in_source(self, issue: QCIssue, ctx: _LossContext) -> bool:
+        """İstem sızıntısı bulgusunun kalıbı, kaynağın hizalanan yerinde
+        (± 1 boncuk) de geçiyor mu?"""
+        m = self._LEAK_MESSAGE_RE.match(issue.message)
+        if not m or not ctx.en:
+            return False
+        try:
+            pattern = (re.compile(m.group("pat")) if m.group("rx")
+                       else re.compile(re.escape(m.group("pat")),
+                                       re.IGNORECASE))
+        except re.error:
+            return False
+        bead = ctx.bead_of_tr_line(issue.line_num)
+        lo = max(0, bead - 1)
+        hi = min(len(ctx.beads) - 1, bead + 1)
+        return any(pattern.search(ctx.en_text_of_bead(b))
+                   for b in range(lo, hi + 1))
+
+    # -- eklenen içerik: yineleme döngüsü ---------------------------------
+
+    def _loss_mark_repetition(self, report: QCReport,
+                              ctx: Optional[_LossContext]) -> None:
+        """29b yineleme döngüsü (aynı öbek art arda 3+ kez) kaynakta yoksa
+        eklenen içeriktir. Kaynağın hizalanan yerinde de aynı türden döngü
+        varsa (nakarat, yinelenen tablo satırı) kapıya girmez."""
+        for issue in report.issues:
+            if (issue.check_name != "hallucination" or issue.loss_kind
+                    or not issue.message.startswith(_MSG_29B_LOOP)):
+                continue
+            if ctx is not None and ctx.en:
+                bead = ctx.bead_of_tr_line(issue.line_num)
+                lo = max(0, bead - 1)
+                hi = min(len(ctx.beads) - 1, bead + 1)
+                mirrored = False
+                for b in range(lo, hi + 1):
+                    src = ctx.en_text_of_bead(b)
+                    if any(may_have_repetition_loop(ln)
+                           and self._REPETITION_LOOP_RE.search(ln)
+                           for ln in src.split("\n")):
+                        mirrored = True
+                        break
+                if mirrored:
+                    continue
+            issue.loss_kind = LOSS_ADDED
+
+    def _loss_mark_29a(self, report: QCReport) -> None:
+        """29a'nın küresel hizalamayla doğrulanmış bulguları (yalnız yerel
+        model yolu): kısalmış paragraf = kayıp, şişmiş paragraf = eklenen
+        içerik."""
+        for issue in report.issues:
+            if issue.check_name != "hallucination" or issue.loss_kind:
+                continue
+            if issue.message.startswith(_MSG_29A_LOSS):
+                issue.loss_kind = LOSS_PARAGRAPH
+            elif issue.message.startswith(_MSG_29A_BLOAT):
+                issue.loss_kind = LOSS_ADDED
+
+    # -- şekil -------------------------------------------------------------
+
+    def _loss_figures(self, ctx: _LossContext, report: QCReport) -> None:
+        """Kaynaktaki her görsel (``\\includegraphics`` dosya adı) çeviride
+        de olmalı; dosya adı dilden bağımsızdır."""
+        def _name(path: str) -> str:
+            return path.strip().rsplit("/", 1)[-1]
+
+        tr_count: Counter = Counter()
+        for line in ctx.tr_lines:
+            if "\\includegraphics" in line and not line.lstrip().startswith("%"):
+                for path in _LOSS_GRAPHICS_RE.findall(line):
+                    tr_count[_name(path)] += 1
+        seen: Counter = Counter()
+        for n, line in enumerate(ctx.en_lines, 1):
+            if "\\includegraphics" not in line or line.lstrip().startswith("%"):
+                continue
+            for path in _LOSS_GRAPHICS_RE.findall(line):
+                name = _name(path)
+                seen[name] += 1
+                if seen[name] <= tr_count[name]:
+                    continue
+                bead = ctx.bead_of_en_line(n)
+                self._loss_add(
+                    report, ctx, LOSS_FIGURE, ctx.tr_line_of_bead(bead), n,
+                    f"Şekil düşmüş: kaynaktaki görsel çeviride yok ({name})",
+                    self._loss_en_excerpt(ctx, n))
+
+    # -- tablo, dipnot, altyazı, liste maddesi -----------------------------
+
+    def _loss_counted(self, ctx: _LossContext, report: QCReport,
+                      en_text: str, tr_text: str) -> None:
+        """Sayılabilir yapı öğeleri: çeviride kaynaktakinden AZ ise eksik
+        öğeler birikimli farkla yerleştirilir (``locate_deficits``)."""
+        def _footnotes(lines: List[str]) -> List[int]:
+            out: List[int] = []
+            for n, line in enumerate(lines, 1):
+                if "\\footnote" not in line or line.lstrip().startswith("%"):
+                    continue
+                hits = (len(_FOOTNOTE_OPEN_RE.findall(line))
+                        - len(TRANSLATOR_NOTE_FOOTNOTE_OPEN_RE.findall(line)))
+                out.extend([n] * max(0, hits))
+            return out
+
+        # Dipnot metni gövdeye gömülmüşse içerik yerindedir (biçim kaybı;
+        # _check_footnote_count MEDIUM verir), kapıya girmez.
+        def _traces(text: str) -> int:
+            return (len(_INLINE_NOTE_RE.findall(text))
+                    + sum(1 for ln in text.split("\n")
+                          if _FOOTNOTE_DEF_LINE_RE.match(ln)))
+
+        kinds = (
+            (LOSS_TABLE, _loss_element_lines(ctx.en_lines, _LOSS_TABULAR_RE),
+             _loss_element_lines(ctx.tr_lines, _LOSS_TABULAR_RE),
+             "Tablo düşmüş"),
+            (LOSS_FOOTNOTE, _footnotes(ctx.en_lines), _footnotes(ctx.tr_lines),
+             "Dipnot düşmüş"),
+            (LOSS_CAPTION, _loss_element_lines(ctx.en_lines, _LOSS_CAPTION_RE),
+             _loss_element_lines(ctx.tr_lines, _LOSS_CAPTION_RE),
+             "Altyazı düşmüş"),
+            (LOSS_LIST_ITEM, _loss_element_lines(ctx.en_lines, _LOSS_ITEM_RE),
+             _loss_element_lines(ctx.tr_lines, _LOSS_ITEM_RE),
+             "Liste maddesi düşmüş"),
+        )
+        for kind, en_elems, tr_elems, label in kinds:
+            deficit = len(en_elems) - len(tr_elems)
+            if deficit > 0 and kind != LOSS_TABLE:
+                # Kaynakta yinelenen parça (sayfa sonunda bölünen maddenin
+                # yarım kopyası) öğe değildir: çevirmen birleştirir.
+                en_elems = [n for n in en_elems
+                            if not self._loss_source_duplicate(ctx, n)]
+                deficit = len(en_elems) - len(tr_elems)
+            if kind == LOSS_FOOTNOTE and deficit > 0:
+                deficit -= max(0, _traces(tr_text) - _traces(en_text))
+            if deficit <= 0:
+                continue
+            for en_line, bead in ctx.locate_deficits(en_elems, tr_elems,
+                                                     deficit):
+                if kind == LOSS_TABLE:
+                    residue = self._loss_continued_table(ctx, en_line)
+                    if residue:
+                        report.pagination_residue.append(QCResidue(
+                            residue, en_line,
+                            self._loss_en_excerpt(ctx, en_line, 3)))
+                        continue
+                self._loss_add(
+                    report, ctx, kind, ctx.tr_line_of_bead(bead), en_line,
+                    f"{label}: kaynakta {len(en_elems)}, çeviride "
+                    f"{len(tr_elems)}",
+                    self._loss_en_excerpt(ctx, en_line,
+                                          3 if kind == LOSS_TABLE else 1))
+
+    # Kaynakta yinelenen parça: düşen öğenin metni en az bu kadar karakterse
+    # ve ± bu kadar satır içindeki başka bir kaynak satırının başında aynen
+    # geçiyorsa (sayfa sonunda bölünen maddenin yarım kopyası) çevirmen iki
+    # parçayı birleştirmiştir; içerik düşmemiştir.
+    _LOSS_DUP_MIN_CHARS = 15
+    _LOSS_DUP_MAX_LINES = 12
+
+    @classmethod
+    def _loss_source_duplicate(cls, ctx: _LossContext, en_line: int) -> bool:
+        """*en_line*'daki öğenin metni, yakınındaki başka bir kaynak
+        satırının başında aynen yineleniyor mu?"""
+        def _norm(line: str) -> str:
+            text = re.sub(r"^\s*\\item\s*(?:\[[^\]]*\])?", "", line)
+            return " ".join(text.split())
+
+        lines = ctx.en_lines
+        probe = _norm(lines[en_line - 1])
+        if len(probe) < cls._LOSS_DUP_MIN_CHARS or probe.startswith("\\"):
+            return False
+        lo = max(0, en_line - 1 - cls._LOSS_DUP_MAX_LINES)
+        hi = min(len(lines), en_line + cls._LOSS_DUP_MAX_LINES)
+        for k in range(lo, hi):
+            if k == en_line - 1:
+                continue
+            other = _norm(lines[k])
+            if len(other) > len(probe) and other.startswith(probe):
+                return True
+        return False
+
+    @staticmethod
+    def _loss_continued_table(ctx: _LossContext, en_line: int) -> str:
+        """Kaynakta *en_line*'da açılan tablo, bir öncekinin devamı mı?
+        "devamı" etiketi ya da öncekiyle aynı başlık satırı varsa çevirmen
+        iki parçayı birleştirmiştir: sayfalama artığı (tür) döner, değilse
+        boş dizgi."""
+        lines = ctx.en_lines
+        # Etiket: tablonun hemen üstündeki birkaç dolu satırda "devamı".
+        seen = 0
+        for k in range(en_line - 2, max(-1, en_line - 12), -1):
+            text = lines[k].strip()
+            if not text:
+                continue
+            seen += 1
+            if (len(text) <= _RESIDUE_CONTINUED_MAX_CHARS
+                    and _RESIDUE_CONTINUED_RE.search(text)):
+                return RESIDUE_CONTINUED
+            if seen >= 4:
+                break
+
+        def _first_row(start: int) -> str:
+            for k in range(start, min(len(lines), start + 8)):
+                text = lines[k].strip()
+                if "&" in text:
+                    return " ".join(text.split())
+            return ""
+
+        head = _first_row(en_line)   # tablonun ilk hücreli satırı
+        if not head:
+            return ""
+        # Yinelenen başlık: önceki tablo BİTİŞİKSE (arada yalnız birkaç kısa
+        # satır: sayfa numarası, üst bilgi) ve ilk satırı aynıysa. Başka
+        # bölümdeki aynı başlıklı tablo devam değildir.
+        between = 0
+        for k in range(en_line - 2, -1, -1):
+            text = lines[k].strip()
+            if _LOSS_TABULAR_RE.search(text):
+                return RESIDUE_TABLE_HEADER if _first_row(k + 1) == head else ""
+            if "\\end{tabular" in text or "\\end{longtable" in text:
+                # önceki tablonun sonu: başlığını bulmak için yukarı devam
+                between = -10 ** 6
+                continue
+            if text and not text.startswith(("\\begin", "\\end", "\\centering",
+                                             "%")):
+                between += len(text)
+                if between > _RESIDUE_TABLE_GAP_CHARS:
+                    return ""
+        return ""
+
+    # -- tablo satırı ve hücresi --------------------------------------------
+
+    @staticmethod
+    def _loss_table_pairs(en_tabs: List[_LossTable], tr_tabs: List[_LossTable]
+                          ) -> List[Tuple[int, int]]:
+        """Kaynak ve çeviri tablolarını eşle: sayıları aynıysa sırayla;
+        değilse (tablo düşmüş, çevirmen iki parçayı birleştirmiş ya da tabloyu
+        bölmüş) yalnız biçimi (sütun, satır sayısı) birebir aynı olan ve aynı
+        sırada duranlar eşlenir. Eşlenmeyen tablo karşılaştırılmaz: düşen
+        tabloyu ortam sayımı bildirir."""
+        if len(en_tabs) == len(tr_tabs):
+            return [(k, k) for k in range(len(en_tabs))]
+        import difflib
+
+        def _shape(table: _LossTable) -> Tuple[int, ...]:
+            return tuple(_LossTable.span(cells) for _n, cells in table.rows)
+
+        sm = difflib.SequenceMatcher(a=[_shape(t) for t in en_tabs],
+                                     b=[_shape(t) for t in tr_tabs],
+                                     autojunk=False)
+        pairs: List[Tuple[int, int]] = []
+        for tag, i1, i2, j1, _j2 in sm.get_opcodes():
+            if tag == "equal":
+                pairs.extend((i1 + k, j1 + k) for k in range(i2 - i1))
+        return pairs
+
+    @staticmethod
+    def _loss_table_residue(table: _LossTable) -> List[Tuple[int, str]]:
+        """Tablonun sayfalama artığı olabilecek satırları: ``[(satır sırası,
+        tür), ...]``. Tablonun ilk satırının (başlık) aşağıda aynen
+        yinelenmesi ve tek dolu hücresi kısa bir "devamı" etiketi olan satır."""
+        def _norm(cells: List[str]) -> Tuple[str, ...]:
+            return tuple("".join(c.split()).casefold() for c in cells)
+
+        out: List[Tuple[int, str]] = []
+        if not table.rows:
+            return out
+        head = _norm(table.rows[0][1])
+        for k, (_line, cells) in enumerate(table.rows):
+            filled = [c for c in cells if _LossTable.filled(c)]
+            if k and len(filled) >= 2 and _norm(cells) == head:
+                out.append((k, RESIDUE_TABLE_HEADER))
+            elif (len(filled) == 1
+                    and len(filled[0]) <= _RESIDUE_CONTINUED_MAX_CHARS
+                    and _RESIDUE_CONTINUED_RE.search(filled[0])):
+                out.append((k, RESIDUE_CONTINUED))
+        return out
+
+    @staticmethod
+    def _loss_number_sigs(text: str) -> Set[str]:
+        """Metindeki ayırt edici sayıların imzaları: en az
+        ``_LOSS_NUMBER_MIN_DIGITS`` basamak; ondalık ve binlik ayraç atılır
+        (çevirmen ayracı değiştirse de imza aynı kalır)."""
+        out: Set[str] = set()
+        for m in _LOSS_NUMBER_RE.finditer(text):
+            sig = re.sub(r"[.,]", "", m.group(0))
+            if len(sig) >= _LOSS_NUMBER_MIN_DIGITS:
+                out.add(sig)
+        return out
+
+    @staticmethod
+    def _loss_sigs_found(sigs: Set[str], targets: List[_LossTable]) -> bool:
+        """*sigs* imzalarından en az biri *targets* tablolarında geçiyor mu?
+        Gruplama farkı ("8 930" ile "8930") bitişik rakam akışında aranır."""
+        for target in targets:
+            have, digits = target.numbers()
+            if any(t in have
+                   or (len(t) >= _LOSS_NUMBER_STREAM_MIN and t in digits)
+                   for t in sigs):
+                return True
+        return False
+
+    @classmethod
+    def _loss_table_rows_absent(cls, table: _LossTable,
+                                targets: List[_LossTable]) -> List[int]:
+        """*table*'ın, ayırt edici sayılarının HİÇBİRİ *targets* tablolarında
+        geçmeyen satırlarının sıraları (sayısı olmayan satır aday değildir)."""
+        out: List[int] = []
+        for k, (_line, cells) in enumerate(table.rows):
+            sigs = cls._loss_number_sigs(" ".join(cells))
+            if sigs and not cls._loss_sigs_found(sigs, targets):
+                out.append(k)
+        return out
+
+    @classmethod
+    def _loss_table_cell_emptied(cls, en_tab: _LossTable, tr_tab: _LossTable,
+                                 near: List[_LossTable], row: int,
+                                 col: int) -> bool:
+        """Elle çeviri kipinde boşalmış hücre kayıp mı? Çevirmen alt satıra
+        taşmış hücre metnini üst satırda birleştirip alttaki hücreyi boş
+        bırakabilir; yalnız bununla açıklanamayan boşalma sayılır:
+
+        (a) hücre ayırt edici bir sayı taşıyordu ve o sayı çevirideki tabloda
+            (komşu tablolarda da) yok; ya da
+        (b) hücre bir etiket (en az ``_LOSS_TABLE_LABEL_MIN_LETTERS`` harf),
+            satır bir veri kaydı (ayırt edici sayılarından biri çevirinin AYNI
+            satırında duruyor) ve üstündeki kaynak satırı, bu satırın dolu
+            olduğu her sütunda dolu: üst satır yarım kalmış bir kaydın başı
+            değil, hücrenin metni oraya katılmış olamaz.
+        Çağıran ayrıca tablonun "temiz" olduğunu (boşalanlar dışındaki her
+        hücrenin rakamları aynı: çevirmen tabloyu kaynak PDF'ten onarmamış)
+        doğrular; onarılmış tabloda boşalan hücre tarama artığı olabilir."""
+        en_cells = en_tab.rows[row][1]
+        own = cls._loss_number_sigs(en_cells[col])
+        if own:
+            return not cls._loss_sigs_found(own, near)
+        row_sigs = cls._loss_number_sigs(" ".join(en_cells))
+        if not row_sigs or sum(
+                ch.isalpha() for ch in en_cells[col]
+        ) < _LOSS_TABLE_LABEL_MIN_LETTERS:
+            return False
+        tr_text = " ".join(tr_tab.rows[row][1])
+        tr_digits = re.sub(r"\D", "", tr_text)
+        tr_sigs = cls._loss_number_sigs(tr_text)
+        if not any(t in tr_sigs
+                   or (len(t) >= _LOSS_NUMBER_STREAM_MIN and t in tr_digits)
+                   for t in row_sigs):
+            return False
+        if row > 0:
+            above = en_tab.rows[row - 1][1]
+            if len(above) != len(en_cells) or any(
+                    _LossTable.filled(c) and not _LossTable.filled(a)
+                    for c, a in zip(en_cells, above)):
+                return False
+        return True
+
+    @staticmethod
+    def _loss_table_untouched(en_tab: _LossTable, tr_tab: _LossTable) -> bool:
+        """Çevirmen tabloya yapısal olarak dokunmamış mı (elle çeviri kipi)?
+        Satır ve hücre sayıları aynı ve boşalan hücreler dışındaki her hücrenin
+        rakamları kaynaktakiyle aynı olmalı. Taramadan bozuk gelen tabloyu
+        kaynak PDF'ten onaran çevirmen rakamları da düzeltir; öyle bir tabloda
+        boşalan hücre kayıp kanıtı değildir."""
+        if len(en_tab.rows) != len(tr_tab.rows):
+            return False
+        for (_el, en_cells), (_tl, tr_cells) in zip(en_tab.rows, tr_tab.rows):
+            if len(en_cells) != len(tr_cells):
+                return False
+            for a, b in zip(en_cells, tr_cells):
+                if _LossTable.filled(a) and not _LossTable.filled(b):
+                    continue
+                if re.sub(r"\D", "", a) != re.sub(r"\D", "", b):
+                    return False
+        return True
+
+    def _loss_table_content(self, ctx: _LossContext,
+                            report: QCReport) -> None:
+        """Tablonun İÇİNDEN düşen satır ve hücre (iki yol). Ortam sayısı
+        aynı kaldığı için ``_loss_counted`` bunu görmez.
+
+        Yerel model yolunda tablo iskeleti korunur ve hücreler tek tek
+        çevrilir: eşlenen tabloda satır sayısının azalması, bir satırın daha
+        az sütun kaplaması ya da dolu bir hücrenin boşalması kesin kayıptır.
+
+        Elle çeviri kipinde çevirmen taramadan bozuk gelmiş tabloyu yeniden
+        kurabilir (bölünmüş hücre metnini birleştirir, alt satıra taşmış
+        hücreyi ya da başlığı üst satıra katar, tarama artığı hücreyi
+        boşaltır; ölçülen referanslarda hepsi var). Orada yalnız yeniden
+        kurmayla açıklanamayan kanıt sayılır:
+          * satır sayısı azalmış VE kaynak satırın ayırt edici sayılarının
+            hiçbiri çevirideki tabloda (komşu tablolarda da) yok;
+          * tabloya yapısal olarak dokunulmamış (``_loss_table_untouched``)
+            ve boşalan hücre ``_loss_table_cell_emptied`` kanıtını taşıyor.
+        Sayı taşımayan satırın düşmesi elle çeviri kipinde ayırt edilemez
+        (taşmış satırın birleştirilmesiyle aynı görünür); sayılmaz.
+        Devam eden tablonun yinelenen başlık satırı ve "devamı" etiketi
+        sayfalama artığıdır (ayrı sayılır, kayıp değildir)."""
+        en_tabs = _loss_tables("\n".join(ctx.en_lines))
+        if not en_tabs:
+            return
+        tr_tabs = _loss_tables("\n".join(ctx.tr_lines))
+        if not tr_tabs:
+            return
+        manual = getattr(self, "_manual_translation", False)
+
+        def _rows_text(table: _LossTable, picks: List[int]) -> str:
+            return " ".join(
+                self._loss_en_excerpt(ctx, table.rows[k][0])
+                for k in picks[:_LOSS_STRUCTURE_SHOW])
+
+        for ei, ti in self._loss_table_pairs(en_tabs, tr_tabs):
+            en_tab, tr_tab = en_tabs[ei], tr_tabs[ti]
+            if not en_tab.rows:
+                continue
+            near = [tr_tabs[j] for j in (ti - 1, ti, ti + 1)
+                    if 0 <= j < len(tr_tabs)]
+            residue, deficit, absent, narrowed, emptied = (
+                self._loss_table_compare(en_tab, tr_tab, near, manual))
+            for k, kind in residue:
+                line = en_tab.rows[k][0]
+                report.pagination_residue.append(QCResidue(
+                    kind, line, self._loss_en_excerpt(ctx, line)))
+            tr_line = ctx.orig_tr_line(tr_tab.first)
+            if deficit > 0:
+                en_line = en_tab.rows[absent[0]][0] if absent else en_tab.first
+                self._loss_add(
+                    report, ctx, LOSS_TABLE, tr_line, en_line,
+                    f"Tablo satırı düşmüş ({deficit} satır): kaynaktaki "
+                    f"tabloda {len(en_tab.rows)}, çeviride "
+                    f"{len(tr_tab.rows)} satır",
+                    _rows_text(en_tab, absent) if absent
+                    else self._loss_en_excerpt(ctx, en_tab.first, 3))
+                continue
+            if not narrowed and not emptied:
+                continue
+            picks = sorted(set(narrowed) | set(emptied))
+            what = []
+            if narrowed:
+                what.append(f"{len(narrowed)} satırda hücre eksik")
+            if emptied:
+                what.append(f"{len(emptied)} hücre boşalmış")
+            self._loss_add(
+                report, ctx, LOSS_TABLE, tr_line, en_tab.rows[picks[0]][0],
+                "Tablo hücresi düşmüş: " + ", ".join(what)
+                + " (kaynakta dolu olan hücre çeviride yok ya da boş)",
+                _rows_text(en_tab, picks))
+
+    def _loss_table_compare(
+        self, en_tab: _LossTable, tr_tab: _LossTable,
+        near: List[_LossTable], manual: bool,
+    ) -> Tuple[List[Tuple[int, str]], int, List[int], List[int], List[int]]:
+        """Eşlenen tablo çiftinin karşılaştırması (kurallar:
+        ``_loss_table_content``). Döner ``(artık, açık, yok, dar, boş)``:
+        sayfalama artığı satırları ``[(satır sırası, tür)]``, kayıp sayılan
+        satır açığı, sayı kanıtıyla düşmüş görünen satır sıraları, daha az
+        sütun kaplayan satır sıraları ve hücresi boşalmış satır sıraları."""
+        n_en, n_tr = len(en_tab.rows), len(tr_tab.rows)
+        residue: List[Tuple[int, str]] = []
+        deficit = n_en - n_tr
+        if deficit > 0:
+            # Sayfalama artığı: kaynakta yinelenen başlık / "devamı" satırı
+            # çeviridekinden fazlaysa fark kadarı içerik değildir.
+            en_res = self._loss_table_residue(en_tab)
+            gap = min(deficit, max(0, len(en_res) - len(
+                self._loss_table_residue(tr_tab))))
+            if gap:
+                residue = en_res[len(en_res) - gap:]
+            deficit -= gap
+        if deficit > 0:
+            absent = self._loss_table_rows_absent(en_tab, near)[:deficit]
+            if manual:
+                deficit = len(absent)   # yalnız sayı kanıtı olan satır
+            return residue, deficit, absent, [], []
+        narrowed: List[int] = []
+        emptied: List[int] = []
+        if n_en != n_tr:
+            # çeviride fazla satır: satırlar bire bir eşlenemez
+            return residue, 0, [], narrowed, emptied
+        if manual and not self._loss_table_untouched(en_tab, tr_tab):
+            # çevirmen tabloyu yeniden kurmuş ya da onarmış
+            return residue, 0, [], narrowed, emptied
+        for k, ((_el, en_cells), (_tl, tr_cells)) in enumerate(
+                zip(en_tab.rows, tr_tab.rows)):
+            if _LossTable.span(tr_cells) < _LossTable.span(en_cells):
+                narrowed.append(k)
+                continue
+            if len(en_cells) != len(tr_cells):
+                continue
+            for c, (a, b) in enumerate(zip(en_cells, tr_cells)):
+                if not _LossTable.filled(a) or _LossTable.filled(b):
+                    continue
+                if not manual or self._loss_table_cell_emptied(
+                        en_tab, tr_tab, near, k, c):
+                    emptied.append(k)
+        return residue, 0, [], narrowed, emptied
+
+    def _loss_sanitize(self, text: str) -> Optional[str]:
+        """*text*'i (kaynaktan bir display bloğu) boru hattının çeviriye
+        uyguladığı sanitizer adımından geçir. Çeviri yanı bu adımdan geçmiş,
+        kaynak geçmemiştir; matematiğin yeniden biçimlenmesini içerik
+        farkından ayırmak için kaynak blok da aynı adımdan geçirilip yeniden
+        karşılaştırılır. Adım çalışmazsa None (bulgu olduğu gibi kalır).
+        Tablo ve düzyazı için KULLANILMAZ: orada sanitizer'ın sildiği metin
+        de kayıptır, kaynağı aynı adımdan geçirmek onu gizlerdi."""
+        try:
+            sanitizer = getattr(self, "_loss_sanitizer", None)
+            if sanitizer is None:
+                from latex_pipeline.sanitizer import LatexSanitizer
+                sanitizer = LatexSanitizer(
+                    manual_translation=False,
+                    user_defined_envs=set(self._user_defined_envs))
+                self._loss_sanitizer = sanitizer
+            cleaned, _report = sanitizer.sanitize(text)
+            return cleaned
+        except Exception as exc:  # yardımcı adım: yokluğu bulguyu gizlemez
+            logger.debug("Kaynak blok sanitizer'dan geçirilemedi: %s", exc)
+            return None
+
+    # -- kod bloğu -----------------------------------------------------------
+
+    def _loss_code_content(self, ctx: _LossContext, report: QCReport) -> None:
+        """Düşen kod bloğu ve kod bloğunun içinden düşen satır (iki yol).
+
+        Blok sayısı azaldıysa eksik bloklar birikimli farkla yerleştirilir.
+        Sayı aynıysa bloklar sırayla eşlenir; çeviride satırı azalan blokta
+        kanıt aranır: çevirinin satırları kaynakta harfi harfine duruyorsa
+        (kod çevrilmemiş: ``_LOSS_CODE_VERBATIM_SHARE``) ve kaynakta olup
+        çeviride olmayan satır, çeviride olup kaynakta olmayandan (çevrilmiş
+        yorum, yeniden bölünmüş satır) fazlaysa fark kadar satır düşmüştür.
+        Kod bloğuna sızmış sayfa numarası satırı sayfalama artığıdır."""
+        en_blocks = _loss_code_blocks("\n".join(ctx.en_lines))
+        if not en_blocks:
+            return
+        tr_blocks = _loss_code_blocks("\n".join(ctx.tr_lines))
+        deficit = len(en_blocks) - len(tr_blocks)
+        if deficit > 0:
+            for en_line, bead in ctx.locate_deficits(
+                    [b[0] for b in en_blocks], [b[0] for b in tr_blocks],
+                    deficit):
+                self._loss_add(
+                    report, ctx, LOSS_CODE, ctx.tr_line_of_bead(bead), en_line,
+                    f"Kod bloğu düşmüş: kaynakta {len(en_blocks)}, çeviride "
+                    f"{len(tr_blocks)}",
+                    self._loss_en_excerpt(ctx, en_line, 3))
+            return
+        if deficit < 0:
+            return   # çeviride fazla blok: bloklar bire bir eşlenemez
+        for (en_line, en_code), (tr_line, tr_code) in zip(en_blocks, tr_blocks):
+            if len(tr_code) >= len(en_code):
+                continue
+            en_count, tr_count = Counter(en_code), Counter(tr_code)
+            kept = sum((en_count & tr_count).values())
+            if kept < _LOSS_CODE_VERBATIM_SHARE * len(tr_code):
+                continue   # çevrilmiş / yeniden bölünmüş metin: kanıt yok
+            missing = en_count - tr_count
+            # Kod bloğuna sızmış sayfa numarası (yalnız sayıdan oluşan satır)
+            # içerik değildir: sayfalama artığı olarak ayrı sayılır.
+            pages = [ln for ln in missing if _RESIDUE_PAGE_NUMBER_RE.match(ln)]
+            for ln in pages:
+                report.pagination_residue.extend(
+                    QCResidue(RESIDUE_PAGE_NUMBER, en_line, ln)
+                    for _ in range(missing[ln]))
+                del missing[ln]
+            lost = sum(missing.values()) - sum((tr_count - en_count).values())
+            if lost <= 0:
+                continue
+            self._loss_add(
+                report, ctx, LOSS_CODE, ctx.orig_tr_line(tr_line), en_line,
+                f"Kod bloğundan satır düşmüş ({lost} satır): kaynakta "
+                f"{len(en_code)}, çeviride {len(tr_code)} satır",
+                " / ".join(list(missing)[:_LOSS_STRUCTURE_SHOW]))
+
+    # -- eklenen ve yinelenen içerik -----------------------------------------
+
+    def _loss_prose_lines(self, lines: List[str]) -> Dict[int, str]:
+        """Düzyazı satırları ve liste maddeleri: ``{satır no: metin}``
+        (madde işareti ve numarası atılmış). Tablo, kod ve display matematik
+        satırları, yorumlar ve komutla başlayan satırlar (başlık, altyazı,
+        görsel) düzyazı değildir."""
+        skip = (self._find_tabular_lines(lines)
+                | self._find_code_env_lines(lines)
+                | self._find_display_math_lines(lines))
+        out: Dict[int, str] = {}
+        for n, line in enumerate(lines, 1):
+            text = line.strip()
+            if not text or n in skip or text.startswith("%"):
+                continue
+            text = _LOSS_REPEAT_PREFIX_RE.sub("", text)
+            if not text or text.startswith("\\") or text.startswith(("$$", "&")):
+                continue
+            out[n] = text
+        return out
+
+    @staticmethod
+    def _loss_adjacent_repeats(prose: Dict[int, str],
+                               min_chars: int = _LOSS_REPEAT_MIN_CHARS
+                               ) -> List[Tuple[int, int]]:
+        """Yakın aralıkla (``_LOSS_REPEAT_WINDOW`` düzyazı satırı) yinelenen
+        satırlar: ``[(ilk geçiş, yineleme), ...]``."""
+        recent: List[Tuple[int, str]] = []
+        out: List[Tuple[int, int]] = []
+        for n in sorted(prose):
+            key = _LOSS_REPEAT_KEY_RE.sub("", prose[n]).casefold()
+            if len(key) < min_chars:
+                continue
+            for first, other in recent:
+                if other == key:
+                    out.append((first, n))
+                    break
+            recent.append((n, key))
+            if len(recent) > _LOSS_REPEAT_WINDOW:
+                recent.pop(0)
+        return out
+
+    def _loss_repeated_lines(self, ctx: _LossContext, report: QCReport,
+                             tr_prose: Dict[int, str]) -> Set[int]:
+        """Çeviride iki kez yazılmış paragraf ya da liste maddesi (iki yol).
+        Kaynağın hizalanan yerinin yakınında (± ``_LOSS_MATH_LOCATE_RADIUS``
+        boncuk; kaynakça gibi uzun listelerde hizalama birkaç boncuk kayar)
+        da yakın aralıklı bir yineleme varsa (kaynakçada aynı künyenin iki
+        kez geçmesi, nakarat) çeviri kaynağı yansıtıyordur; her kaynak
+        yinelemesi tek bir çeviri yinelemesini karşılar. Döner: yineleme
+        olarak bildirilen çeviri satırları."""
+        reported: Set[int] = set()
+        repeats = self._loss_adjacent_repeats(tr_prose)
+        if not repeats:
+            return reported
+        en_repeats = self._loss_adjacent_repeats(
+            self._loss_prose_lines(ctx.en_lines), _LOSS_REPEAT_MIN_CHARS // 2)
+        mirrored = [ctx.bead_of_en_line(n) for _first, n in en_repeats]
+        beads = ctx.beads
+        for first, again in repeats:
+            bead = ctx.bead_of_tr_line(again)
+            near = [other for other in mirrored
+                    if abs(bead - other) <= _LOSS_MATH_LOCATE_RADIUS]
+            if near:
+                mirrored.remove(min(near, key=lambda o: abs(bead - o)))
+                continue
+            reported.update((first, again))
+            _code, i0, di, _j0, _dj = beads[bead]
+            self._loss_add(
+                report, ctx, LOSS_ADDED, ctx.orig_tr_line(again),
+                ctx.en[i0][1] if di else 0,
+                "Yinelenen içerik: çeviride aynı metin iki kez yazılmış "
+                f"(satır {ctx.orig_tr_line(first)} ve "
+                f"{ctx.orig_tr_line(again)}); kaynakta yineleme yok — "
+                + " ".join(tr_prose[again].split())[:80],
+                ctx.en_text_of_bead(bead) if di else "")
+        return reported
+
+    def _loss_added_units(self, ctx: _LossContext, report: QCReport,
+                          tr_prose: Dict[int, str], taken: Set[int]) -> None:
+        """Kaynakta karşılığı olmayan çeviri paragrafı (yalnız yerel model
+        yolu; gerekçe ve eşikler: "eklenen ve yinelenen içerik" notu)."""
+        if getattr(self, "_manual_translation", False):
+            return
+        _pairs, extras = ctx.line_units()
+        if not extras:
+            return
+        lines = ctx.tr_lines
+
+        def _display_neighbour(n: int) -> bool:
+            for step in (-1, 1):
+                k = n - 1 + step
+                while 0 <= k < len(lines) and not lines[k].strip():
+                    k += step
+                if 0 <= k < len(lines) and _LOSS_DISPLAY_LINE_RE.search(lines[k]):
+                    return True
+            return False
+
+        for tr_line, _text, en_hint, split in extras:
+            if tr_line in taken:
+                continue
+            text = tr_prose.get(tr_line, "")
+            if (len(text) < _LOSS_ADDED_UNIT_MIN_CHARS
+                    or len(_LOSS_WORD_RE.findall(text))
+                    < _LOSS_ADDED_UNIT_MIN_WORDS
+                    or _display_neighbour(tr_line)):
+                continue
+            line = ctx.orig_tr_line(tr_line)
+            if any(i.loss_kind == LOSS_ADDED and i.line_num == line
+                   for i in report.issues):
+                continue   # model artığı ya da uzunluk fazlası olarak yazılmış
+            taken.add(tr_line)
+            # Yer: bölünmüş eşlemede (1-2) kaynak paragrafı bellidir; eşi
+            # olmayan paragrafın kaynak aralığı yoktur (yakın kaynak satırı
+            # yalnız rapora yazılır, onarım komşu paragrafa yönelmesin).
+            self._loss_add(
+                report, ctx, LOSS_ADDED, line, en_hint if split else 0,
+                "Kaynakta karşılığı olmayan paragraf eklenmiş "
+                f"({len(text)} karakter): "
+                + " ".join(text.split())[:80],
+                self._loss_en_excerpt(ctx, en_hint) if en_hint else "")
+
+    def _loss_added_numbers(self, ctx: _LossContext, report: QCReport,
+                            en_text: str, tr_prose: Dict[int, str],
+                            taken: Set[int]) -> None:
+        """Kaynakta hiç geçmeyen sayı taşıyan ve cümle sayısı artmış satır
+        (gerekçe: "eklenen ve yinelenen içerik" notu)."""
+        pairs, _extras = ctx.line_units()
+        source_digits: Optional[str] = None
+        for en_line, tr_line, en_unit, _tr_unit in pairs:
+            text = tr_prose.get(tr_line)
+            if (text is None or tr_line in taken
+                    or not _LOSS_THREE_DIGITS_RE.search(text)):
+                continue
+            tokens = _loss_number_tokens(
+                _LOSS_ADDED_NUMBER_FORMAT_RE.sub(" ", text))
+            if not tokens:
+                continue
+            if source_digits is None:
+                source_digits = re.sub(r"[.,\s]", "", en_text)
+            new = sorted(t for t in tokens if t not in source_digits)
+            if not new:
+                continue
+            if _loss_sentence_count(text) <= _loss_sentence_count(en_unit):
+                continue
+            taken.add(tr_line)
+            self._loss_add(
+                report, ctx, LOSS_ADDED, ctx.orig_tr_line(tr_line), en_line,
+                "Kaynakta olmayan cümle eklenmiş: satırda kaynağın hiçbir "
+                f"yerinde geçmeyen sayı var ({', '.join(new[:4])}) ve cümle "
+                "sayısı kaynaktakinden fazla",
+                en_unit)
+
+    # -- başlık ------------------------------------------------------------
+
+    def _loss_headings(self, ctx: _LossContext, report: QCReport,
+                       en_text: str) -> None:
+        """Başlık sayısı azaldıysa eksik başlıkları yerleştir ve ayır:
+        yalnız numaradan oluşan bölüm etiketi ve üst bilgiden başlığa
+        dönmüş yineleme sayfalama artığıdır; çeviride düz paragraf olarak
+        duran başlık (biçim değişmiş, içerik yerinde) kayıp değildir;
+        çeviride karşılığı olmayan başlık kayıptır."""
+        en_heads = [n for n, ln in enumerate(ctx.en_lines, 1)
+                    if "\\" in ln and _LOSS_HEADING_RE.match(ln)]
+        tr_heads = [n for n, ln in enumerate(ctx.tr_lines, 1)
+                    if "\\" in ln and _LOSS_HEADING_RE.match(ln)]
+        deficit = len(en_heads) - len(tr_heads)
+        if deficit <= 0:
+            return
+        titles = {n: _loss_heading_title(ctx.en_lines[n - 1]) for n in en_heads}
+        norms = {n: _loss_title_norm(t) for n, t in titles.items()}
+        # Sanitizer'ın bölüm etiketi kuralının sildiği başlıklar (tek kaynak).
+        label_titles: Counter = Counter()
+        try:
+            parity = _chapter_label_parity(en_text)
+            if parity != en_text:
+                after = Counter(
+                    _loss_heading_title(ln) for ln in parity.split("\n")
+                    if "\\" in ln and _LOSS_HEADING_RE.match(ln))
+                label_titles = Counter(titles.values()) - after
+        except Exception:  # etiket kuralı yardımcıdır; yokluğu kaybı gizlemez
+            label_titles = Counter()
+        order = {n: k for k, n in enumerate(en_heads)}
+
+        def _plain(title: str) -> str:
+            return " ".join(re.sub(r"[{}]", " ", title).split())
+
+        def _is_label(line: int) -> bool:
+            title = titles[line]
+            return bool(label_titles.get(title)
+                        or _RESIDUE_LABEL_RE.match(_plain(title)))
+
+        # Önce etiket açığı: yalnız numaradan oluşan bölüm etiketleri
+        # ("Chapter 2") kaynakta çeviridekinden fazlaysa fark kadarı
+        # sayfalama artığıdır (çevirmen ya da sanitizer etiketi asıl başlıkla
+        # birleştirmiştir; numarayı LaTeX basar). Kalan açık yerleştirilir.
+        en_labels = [n for n in en_heads if _is_label(n)]
+        tr_label_n = sum(
+            1 for n in tr_heads
+            if _RESIDUE_LABEL_RE.match(
+                _plain(_loss_heading_title(ctx.tr_lines[n - 1]))))
+        label_gap = min(deficit, max(0, len(en_labels) - tr_label_n))
+        for label in en_labels[:label_gap]:
+            report.pagination_residue.append(QCResidue(
+                RESIDUE_CHAPTER_LABEL, label,
+                ctx.en_lines[label - 1].strip()))
+        deficit -= label_gap
+        if deficit <= 0:
+            return
+        manual = getattr(self, "_manual_translation", False)
+        real_heads = [n for n in en_heads if n not in set(en_labels[:label_gap])]
+        for en_line, bead in ctx.locate_deficits(real_heads, tr_heads, deficit):
+            k = order[en_line]
+            dup = False
+            for other in en_heads[max(0, k - 1):k + 2]:
+                if (other != en_line and norms[other]
+                        and norms[other] == norms[en_line]
+                        and abs(other - en_line)
+                        <= _RESIDUE_DUP_HEADING_MAX_LINES):
+                    dup = True
+            if dup:
+                report.pagination_residue.append(QCResidue(
+                    RESIDUE_RUNNING_HEADER, en_line,
+                    ctx.en_lines[en_line - 1].strip()))
+                continue
+            if self._loss_heading_kept_as_text(ctx, en_line):
+                # Başlık çeviride ayrı, kısa bir düz paragraf olarak duruyor:
+                # başlık komutu kalkmış, metin yerinde (biçim; kayıp değil).
+                continue
+            if manual and ctx.beads[bead][0] != 2:
+                # TeX yolunda çevirmen başlığı düz metne çevirebilir ya da
+                # komşu paragrafla birleştirebilir ve hizalama başlık gibi
+                # kısa paragrafta kayabilir: yalnız çeviride HİÇ karşılığı
+                # olmayan (eşsiz) başlık kanıtlı kayıptır. Yerel model
+                # yolunda başlık komutu boru hattınca korunur; sayım açığı
+                # yeterli kanıttır.
+                continue
+            self._loss_add(
+                report, ctx, LOSS_HEADING, ctx.tr_line_of_bead(bead), en_line,
+                f"Başlık düşmüş: kaynakta {len(en_heads)}, çeviride "
+                f"{len(tr_heads)} başlık",
+                ctx.en_lines[en_line - 1].strip())
+
+    @staticmethod
+    def _loss_heading_kept_as_text(ctx: _LossContext, en_line: int) -> bool:
+        """Kaynaktaki başlık (*en_line*) çeviride başlık komutu olmadan,
+        AYRI ve KISA bir paragraf olarak duruyor mu? Hizalamada başlığın
+        paragrafı tek başına (1-1) başlık olmayan, başlık boyuyla orantılı
+        (en çok ``_LOSS_HEADING_TEXT_MAX_RATIO`` katı) bir çeviri paragrafıyla
+        eşleşmiş olmalı. Başlık ardındaki paragrafla birlikte tek çeviri
+        paragrafına eşlendiyse (2-1) ya da eşsizse başlık düşmüştür."""
+        k = ctx._para_index(ctx._en_first, ctx.en, en_line)
+        if k < 0:
+            return False
+        code, _i0, _di, j0, dj = ctx.beads[ctx._en_bead[k]]
+        if code != 1 or dj != 1 or "\n" in ctx.en_texts[k]:
+            return False
+        partner = ctx.tr_texts[j0]
+        if any(_LOSS_HEADING_RE.match(part) for part in partner.split("\n")):
+            return False
+        limit = (_LOSS_HEADING_TEXT_MAX_RATIO * len(ctx.en_texts[k])
+                 + _LOSS_HEADING_TEXT_SLACK)
+        return 0 < len(partner) <= limit
+
+    # -- display formül ----------------------------------------------------
+
+    def _loss_display(self, ctx: _LossContext, report: QCReport,
+                      en_text: str) -> None:
+        """Display formül kaybı: (a) sayıya çökmüş formül (çevirideki blok,
+        kaynaktaki bloğun bir parçası tek tam sayıya dönmüş hâli), (b) blok
+        sayısı azalmış ve düşen bloğun içeriği çeviride yakınında hiçbir
+        matematikte yok (düşmüş ya da düz metne dönmüş)."""
+        en_blocks = _loss_display_blocks("\n".join(ctx.en_lines))
+        if not en_blocks:
+            return
+        tr_blocks = _loss_display_blocks("\n".join(ctx.tr_lines))
+        tr_keys = Counter(blk[2] for blk in tr_blocks)
+        en_keys = Counter(blk[2] for blk in en_blocks)
+        # Çeviride birebir karşılığı olmayan kaynak blokları.
+        seen: Counter = Counter()
+        unmatched: List[Tuple[int, int, str]] = []
+        for first, last, key, _raw in en_blocks:
+            seen[key] += 1
+            if seen[key] > tr_keys[key]:
+                unmatched.append((first, last, key))
+        collapsed: Set[int] = set()   # kaynak ilk satırları
+        if unmatched:
+            seen_tr: Counter = Counter()
+            for first, _last, key, raw in tr_blocks:
+                seen_tr[key] += 1
+                if seen_tr[key] <= en_keys[key]:
+                    continue   # kaynakta aynen var
+                hit = self._loss_collapsed_source(raw, unmatched, collapsed)
+                if hit is None:
+                    continue
+                src_first, src_last, _src_key = hit
+                collapsed.add(src_first)
+                self._loss_add(
+                    report, ctx, LOSS_FORMULA, ctx.orig_tr_line(first),
+                    src_first,
+                    "Formül sayıya dönmüş: çevirideki denklem, kaynaktaki "
+                    "denklemin bir parçası tek sayıya çökmüş hâli",
+                    self._loss_en_excerpt(ctx, src_first,
+                                          src_last - src_first + 1))
+        deficit = len(en_blocks) - len(tr_blocks)
+        if deficit <= 0:
+            return
+        # Blok sayısı azalmış: adaylar, çeviride birebir karşılığı OLMAYAN
+        # kaynak bloklarıdır (birebir duran blok düşmemiştir). Adayın
+        # içeriği çevirideki hizalı yerin matematiğinde duruyorsa (başka
+        # blokla birleşmiş, satır içine alınmış, onarılmış) kayıp değildir.
+        # Bildirilen kayıp sayısı sayım açığını aşamaz; en az örtüşen önce.
+        # Açığın YERİ birikimli farkla bulunur (``locate_deficits``); o yerin
+        # ± ``_LOSS_MATH_LOCATE_RADIUS`` boncuğundaki adaylardan çeviride en
+        # az örtüşeni düşen bloktur. Örtüşmesi eşiğin üstündeyse açık bir
+        # birleştirmedir (iki blok tek blok olmuş), kayıp yazılmaz.
+        en_lines_k = [blk[0] for blk in en_blocks]
+        tr_lines_k = [blk[0] for blk in tr_blocks]
+        cands = [(ctx.bead_of_en_line(first), first, last, key)
+                 for first, last, key in unmatched if first not in collapsed]
+        used: Set[int] = set()
+        for _en_line, bead in ctx.locate_deficits(en_lines_k, tr_lines_k,
+                                                  deficit):
+            best: Optional[Tuple[float, int, int, int]] = None
+            for c_bead, first, last, key in cands:
+                if first in used or abs(c_bead - bead) > _LOSS_MATH_LOCATE_RADIUS:
+                    continue
+                stream = self._loss_unclaimed_math(ctx, c_bead, key)
+                cover = self._loss_math_coverage(key, stream)
+                if best is None or cover < best[0]:
+                    best = (cover, first, last, c_bead)
+            if best is None or best[0] >= _LOSS_MATH_COVERAGE:
+                continue
+            _cover, first, last, c_bead = best
+            used.add(first)
+            self._loss_add(
+                report, ctx, LOSS_FORMULA, ctx.tr_line_of_bead(c_bead), first,
+                "Formül düşmüş ya da düz metne dönmüş: kaynaktaki denklem "
+                "çeviride yakınında hiçbir matematikte yok",
+                self._loss_en_excerpt(ctx, first, last - first + 1))
+
+    def _loss_display_changed(self, ctx: _LossContext,
+                              report: QCReport) -> None:
+        """İçeriği değişen display denklem (yalnız yerel model yolu; gerekçe
+        ve anahtar: "içeriği değişen display denklem" notu).
+
+        Kaynak ve çeviri blokları anahtar dizileri üzerinden sırayla eşlenir.
+        Anahtarı aynı olan blok değişmemiştir. Aynı sayıda bloktan oluşan
+        "değişmiş" aralıklarda bloklar bire bir karşılaştırılır; yeterince
+        benzeyen (aynı denklem) ama anahtarı farklı çift, kaynak blok
+        sanitizer'dan geçirildiğinde de eşitlenmiyorsa denklem değişmiştir.
+        Blok sayısı farklı aralıklar (düşen, bölünen, birleşen blok)
+        ``_loss_display``'in işidir."""
+        import difflib
+
+        en_spans = _loss_display_spans("\n".join(ctx.en_lines))
+        if not en_spans:
+            return
+        tr_spans = _loss_display_spans("\n".join(ctx.tr_lines))
+        if not tr_spans:
+            return
+        en_keys = [_loss_display_canon(body) for _n, _full, body in en_spans]
+        tr_keys = [_loss_display_canon(body) for _n, _full, body in tr_spans]
+        if en_keys == tr_keys:
+            return
+        known = {i.source_line for i in report.issues
+                 if i.loss_kind == LOSS_FORMULA}
+        sm = difflib.SequenceMatcher(a=en_keys, b=tr_keys, autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag != "replace" or i2 - i1 != j2 - j1:
+                continue
+            for a, b in zip(range(i1, i2), range(j1, j2)):
+                en_key, tr_key = en_keys[a], tr_keys[b]
+                en_line, en_full, _body = en_spans[a]
+                if en_line in known or not en_key or not tr_key:
+                    continue
+                if difflib.SequenceMatcher(
+                        None, en_key, tr_key,
+                        autojunk=False).ratio() < _LOSS_EQ_SAME_RATIO:
+                    continue
+                # Çeviri yanı sanitizer'dan geçmiştir; kaynak bloğu da aynı
+                # adımdan geçirince eşitleniyorsa fark boru hattınındır.
+                cleaned = self._loss_sanitize(en_full)
+                if cleaned and "".join(
+                        _loss_display_canon(x[2])
+                        for x in _loss_display_spans(cleaned)) == tr_key:
+                    continue
+                diff = difflib.SequenceMatcher(None, en_key, tr_key,
+                                               autojunk=False)
+                parts = [f"{en_key[x1:x2] or '∅'} -> {tr_key[y1:y2] or '∅'}"
+                         for op, x1, x2, y1, y2 in diff.get_opcodes()
+                         if op != "equal"]
+                self._loss_add(
+                    report, ctx, LOSS_FORMULA,
+                    ctx.orig_tr_line(tr_spans[b][0]), en_line,
+                    "Denklem değişmiş: çevirideki display denklem "
+                    "kaynaktakinden farklı ("
+                    + "; ".join(p[:40] for p in parts[:3]) + ")",
+                    " ".join(en_full.split()))
+
+    @staticmethod
+    def _loss_collapsed_source(
+        tr_key: str, unmatched: List[Tuple[int, int, str]],
+        taken: Set[int],
+    ) -> Optional[Tuple[int, int, str]]:
+        """*tr_key* (çevirideki bloğun HAM metni), eşleşmemiş bir kaynak
+        bloğunun parçaları tam sayıya çökmüş hâli mi? Öyleyse o kaynak
+        bloğu döner.
+
+        Çevirideki metin, tek başına duran tam sayılarından bölünür:
+        ``ÖN + sayı + ARA + sayı + ... + SON``. Kaynak anahtarı aynı sabit
+        parçaları aynı sırayla taşımalı; sayıların yerindeki kaynak parçası
+        ya aynı sayıdır (değişmemiş) ya da gerçek matematiktir (komut
+        içerir), ve en az biri yeterince uzun gerçek matematiktir. Yazı tipi
+        komutları ve ayraçlar karşılaştırmaya girmez ("\\mathbf{\\Sigma}" ile
+        "\\Sigma" aynıdır).
+        """
+        ints = list(_LOSS_COLLAPSE_INT_RE.finditer(tr_key))
+        if not ints or len(ints) > _LOSS_COLLAPSE_MAX_INTS:
+            return None
+        literals: List[str] = []
+        numbers: List[str] = []
+        pos = 0
+        for m in ints:
+            literals.append(_loss_collapse_skeleton(tr_key[pos:m.start()]))
+            numbers.append(m.group(1))
+            pos = m.end()
+        literals.append(_loss_collapse_skeleton(tr_key[pos:]))
+        if not any(literals):
+            return None   # yalnız sayıdan oluşan blok: dayanak yok
+        pattern = re.compile(
+            "(.+?)".join(re.escape(lit) for lit in literals), re.DOTALL)
+        fixed = sum(len(lit) for lit in literals)
+        for cand in unmatched:
+            first, _last, key = cand
+            if first in taken:
+                continue
+            skel = _loss_collapse_skeleton(key)
+            if len(skel) < fixed + _LOSS_COLLAPSE_MIN_SOURCE:
+                continue
+            fm = pattern.fullmatch(skel)
+            if fm is None:
+                continue
+            real = False
+            ok = True
+            for number, middle in zip(numbers, fm.groups()):
+                if middle == number:
+                    continue
+                if "\\" not in middle:
+                    ok = False
+                    break
+                if len(middle) >= _LOSS_COLLAPSE_MIN_SOURCE:
+                    real = True
+            if ok and real:
+                return cand
+        return None
+
+    @staticmethod
+    def _loss_unclaimed_math(ctx: _LossContext, bead: int, key: str) -> str:
+        """*bead* ± ``_LOSS_MATH_WINDOW`` penceresinde, çevirideki matematik
+        parçalarından kaynakta birebir karşılığı OLMAYANLAR (birleşik akış).
+
+        Düşen bir formülün içeriği ancak böyle bir parçada durabilir: başka
+        blokla birleşmiş, satır içine alınmış ya da onarılmış hâli. Kaynakta
+        aynen duran komşu formül (türetmenin bir önceki adımı) düşen formüle
+        benzese de onun karşılığı değildir; sayılırsa kayıp gizlenir
+        (sentetik ölçüm: silinen 10 formülün 2'si benzer komşu yüzünden
+        "korunmuş" görünüyordu)."""
+        def _parts(text: str) -> List[str]:
+            keys = [blk[2].replace("{}", "")
+                    for blk in _loss_display_blocks(text)]
+            keys.extend(_loss_inline_tokens(_LOSS_DISPLAY_RE.sub(" ", text)))
+            return keys
+
+        claimed = Counter(_parts(ctx.en_raw_window(bead, _LOSS_MATH_WINDOW)))
+        claimed[key.replace("{}", "")] -= 1   # adayın kendisi karşılık arıyor
+        free: List[str] = []
+        for part in _parts(ctx.tr_raw_window(bead, _LOSS_MATH_WINDOW)):
+            if claimed[part] > 0:
+                claimed[part] -= 1
+            else:
+                free.append(part)
+        return "\x00".join(free)
+
+    @staticmethod
+    def _loss_math_coverage(key: str, stream: str) -> float:
+        """*key*'in (kaynak formül anahtarı) çevirideki matematik akışında
+        duran payı (0..1): aynen ya da başka blokla birleşmiş duruyorsa 1;
+        az değişmişse ortak parçaların (en az ``_LOSS_MATH_MATCH_MIN``
+        karakter) toplamının anahtar boyuna oranı."""
+        import difflib
+
+        key = key.replace("{}", "")
+        if not key or key in stream:
+            return 1.0
+        if len(key) < 2 * _LOSS_MATH_MATCH_MIN or not stream:
+            return 0.0
+        sm = difflib.SequenceMatcher(None, key, stream, autojunk=False)
+        covered = sum(blk.size for blk in sm.get_matching_blocks()
+                      if blk.size >= _LOSS_MATH_MATCH_MIN)
+        return covered / len(key)
+
+    # -- satır içi formül ve atıf (yalnız yerel model yolu) ----------------
+
+    def _loss_structure(self, ctx: _LossContext, report: QCReport) -> None:
+        """C3 (2026-11-11): paragraftaki biçim komutu ya da parantez içi
+        açıklama çeviride düşmüş mü?
+
+        Olgu (saklı bir yerel model koşusu): tanım paragrafında kaynakta üç
+        ``(\\textit{…})`` açıklaması, çeviride iki; yeniden çeviri eksik adayı
+        kabul etmişti ve kapı "kayıp bulunmadı" diyordu. Kural: hizalı
+        boncukta italik, kalın ya da parantez sayısı
+        kaynaktakinin altındaysa ve ± ``_LOSS_STRUCTURE_WINDOW`` boncukluk
+        pencerede de kapanmıyorsa (taşınmamışsa) kayıptır. Fazlası serbest.
+        Sayım dilden bağımsızdır (komut ve ayraç); kısaltma italiği ve
+        rakamlı parantez sayılmaz (``retranslator.latex_yapi_ogeleri``).
+        """
+        from latex_pipeline.retranslator import (
+            YAPI_ITALIK, YAPI_KALIN, YAPI_PARANTEZ, latex_yapi_ogeleri)
+
+        kinds = (YAPI_ITALIK, YAPI_KALIN, YAPI_PARANTEZ, _LOSS_LONG_PAREN)
+        beads = ctx.beads
+        en_counts: Dict[int, Counter] = {}
+        tr_counts: Dict[int, Counter] = {}
+
+        def _count(side: Dict[int, Counter], b: int, tr_side: bool) -> Counter:
+            if b not in side:
+                _c, i0, di, j0, dj = beads[b]
+                texts = (ctx.tr_texts[j0:j0 + dj] if tr_side
+                         else ctx.en_texts[i0:i0 + di])
+                counts = latex_yapi_sayimi_iki_yan("\n\n".join(texts))
+                side[b] = Counter({t: n for t, n in counts.items()
+                                   if t in kinds})
+            return side[b]
+
+        def _window(side: Dict[int, Counter], lo: int, hi: int,
+                    tr_side: bool) -> Counter:
+            total: Counter = Counter()
+            for b in range(lo, hi + 1):
+                total.update(_count(side, b, tr_side))
+            return total
+
+        for bead, (code, i0, di, j0, dj) in enumerate(beads):
+            if code == 2 or not di or not dj:
+                continue   # eşsiz paragraf: paragraf denetiminin işi
+            src = "\n\n".join(ctx.en_texts[i0:i0 + di])
+            if "(" not in src and "\\text" not in src and "\\emph" not in src:
+                continue
+            own_en = _count(en_counts, bead, False)
+            if not own_en:
+                continue
+            deficit = latex_yapi_eksigi_sayim(own_en,
+                                              _count(tr_counts, bead, True))
+            if not deficit:
+                continue
+            lo = max(0, bead - _LOSS_STRUCTURE_WINDOW)
+            hi = min(len(beads) - 1, bead + _LOSS_STRUCTURE_WINDOW)
+            window = latex_yapi_eksigi_sayim(
+                _window(en_counts, lo, hi, False),
+                _window(tr_counts, lo, hi, True))
+            missing: Dict[str, int] = {
+                kind: min(need, window[kind])
+                for kind, need in deficit.items() if window[kind] > 0}
+            # Cümleye katılan açıklama: içerik pencerede parantez dışında da
+            # duruyorsa eksik değildir (sayım iki yanda aynı pencerede).
+            _loss_paren_deficit_evidence(
+                missing, src,
+                "\n\n".join(t for b in range(lo, hi + 1)
+                            for t in ctx.en_texts[beads[b][1]:
+                                                  beads[b][1] + beads[b][2]]),
+                "\n\n".join(t for b in range(lo, hi + 1)
+                            for t in ctx.tr_texts[beads[b][3]:
+                                                  beads[b][3] + beads[b][4]]))
+            if not missing:
+                continue
+            # Parantezin içindeki italik ayrıca gösterilmez.
+            shown_items: List[str] = []
+            for t, p in latex_yapi_ogeleri(src):
+                if t in missing and not any(p in q for q in shown_items):
+                    shown_items.append(p)
+            shown_items = shown_items[:_LOSS_STRUCTURE_SHOW]
+            what = ", ".join(f"{k} {n}" for k, n in sorted(missing.items()))
+            self._loss_add(
+                report, ctx, LOSS_STRUCTURE, ctx.tr_line_of_bead(bead),
+                ctx.en[i0][1],
+                f"Biçim komutu ya da parantez içi açıklama çeviride yok "
+                f"({what}); kaynaktakiler: {' '.join(shown_items)}",
+                excerpt=src)
+
+    def _loss_inline(self, ctx: _LossContext, report: QCReport) -> None:
+        """Yerel model yolunda satır içi matematik ve atıf/başvuru komutları
+        yer tutucuyla korunur ve AYNEN geri yazılır. Kaynak paragrafındaki
+        bir formül ya da atıf çevirideki hizalı paragrafta eksikse ve eksik,
+        komşu paragraflarla birlikte sayıldığında da kapanmıyorsa (metin
+        formülün öbür yanına taşınmamış) yer tutucu silinmiştir: gövdede iz
+        bırakmayan kayıp."""
+        import difflib
+
+        beads = ctx.beads
+        en_streams: Dict[int, str] = {}
+        tr_streams: Dict[int, str] = {}
+
+        def _en_stream(b: int) -> str:
+            if b not in en_streams:
+                en_streams[b] = _loss_math_stream(ctx.en_raw_window(b, 0))
+            return en_streams[b]
+
+        def _tr_stream(b: int) -> str:
+            if b not in tr_streams:
+                tr_streams[b] = _loss_math_stream(ctx.tr_raw_window(b, 0))
+            return tr_streams[b]
+
+        for bead, (code, i0, di, j0, dj) in enumerate(beads):
+            if code == 2 or not di:
+                continue   # eşsiz paragraf: paragraf denetiminin işi
+            src = "\n".join(ctx.en_texts[i0:i0 + di])
+            if "$" not in src and "\\" not in src:
+                continue
+            tokens = [t for t in _loss_inline_tokens(
+                _LOSS_DISPLAY_RE.sub(" ", src))
+                if len(t) >= _LOSS_INLINE_MIN_CHARS]
+            refs = ["".join(k.split()) for k in _LOSS_REF_RE.findall(src)]
+            if not tokens and not refs:
+                continue
+            lo = max(0, bead - _LOSS_INLINE_WINDOW)
+            hi = min(len(beads) - 1, bead + _LOSS_INLINE_WINDOW)
+            missing: List[str] = []
+            if tokens:
+                own = _tr_stream(bead)
+                tr_tokens: Optional[List[str]] = None
+                for tok, need in Counter(tokens).items():
+                    if own.count(tok) >= need:
+                        continue
+                    # Pencere dengesi: kaynak ve çeviri aynı boncuklarda
+                    # sayılır (taşınan formül komşu boncukta fazlalık olur).
+                    en_n = sum(_en_stream(b).count(tok)
+                               for b in range(lo, hi + 1))
+                    tr_n = sum(_tr_stream(b).count(tok)
+                               for b in range(lo, hi + 1))
+                    if tr_n >= en_n:
+                        continue
+                    # Az değişmiş (onarılmış) formül: yalnız yeterince uzun
+                    # belirteçte ve kaynak penceresinde aynen GEÇMEYEN bir
+                    # çeviri formülüyle ("$h_4$" ile "$w_4$" benzerdir ama
+                    # ikisi de kaynakta vardır: onarım değil, eksik).
+                    if len(tok) >= _LOSS_INLINE_FUZZY_MIN_CHARS:
+                        if tr_tokens is None:
+                            en_all = "\x00".join(
+                                _en_stream(b) for b in range(lo, hi + 1))
+                            tr_tokens = [
+                                u for b in range(lo, hi + 1)
+                                for u in _tr_stream(b).split("\x00")
+                                if u and u not in en_all]
+                        if any(abs(len(u) - len(tok)) <= len(tok) // 2
+                               and difflib.SequenceMatcher(
+                                   None, tok, u, autojunk=False).ratio()
+                               >= _LOSS_INLINE_FUZZY for u in tr_tokens):
+                            continue
+                    missing.append(f"${tok}$")
+            if refs:
+                def _flat(b: int, tr_side: bool) -> str:
+                    _c, a0, da, b0, db = beads[b]
+                    parts = (ctx.tr_texts[b0:b0 + db] if tr_side
+                             else ctx.en_texts[a0:a0 + da])
+                    return "".join("".join(parts).split())
+
+                for ref, _need in Counter(refs).items():
+                    probe = "{" + ref + "}"
+                    en_n = sum(_flat(b, False).count(probe)
+                               for b in range(lo, hi + 1))
+                    tr_n = sum(_flat(b, True).count(probe)
+                               for b in range(lo, hi + 1))
+                    if ref and tr_n < en_n:
+                        missing.append(probe)
+            if not missing:
+                continue
+            en_line = ctx.en[i0][1]
+            shown = ", ".join(missing[:4]) + (" ..." if len(missing) > 4 else "")
+            self._loss_add(
+                report, ctx, LOSS_FORMULA, ctx.tr_line_of_bead(bead), en_line,
+                f"Satır içi formül ya da atıf çeviride yok ({len(missing)} "
+                f"adet): {shown}",
+                ctx.en_texts[i0])
+
+    # -- paragraf: uzunluk kanıtı (yalnız yerel model yolu) -----------------
+
+    def _loss_paragraph_length(self, ctx: _LossContext,
+                               report: QCReport) -> None:
+        """Yarıda kesilmiş ya da düşmüş paragraf: uzunluk kanıtı (gerekçe ve
+        eşikler: ``_LOSS_LEN_*``; TeX yolunda sıkı ayar
+        ``_LOSS_LEN_MANUAL_*``). Yerel model yolunda öbür yüzü de sayılır:
+        kaynağına göre belirgin uzun paragraf eklenen içeriktir. Çapa
+        blokları (formül, şekil) ve denklem gövdeleri kendi denetimlerine
+        bırakılır; aynı kaynak paragrafı için yazılmış kayıp ikinci kez
+        yazılmaz."""
+        manual = getattr(self, "_manual_translation", False)
+        if manual:
+            max_ratio = _LOSS_LEN_MANUAL_MAX_RATIO
+            min_short = _LOSS_LEN_MANUAL_MIN_SHORTFALL
+            uncomp = _LOSS_LEN_MANUAL_UNCOMPENSATED
+            radius = _LOSS_LEN_MANUAL_WINDOW
+        else:
+            max_ratio = _LOSS_LEN_MAX_RATIO
+            min_short = _LOSS_LEN_MIN_SHORTFALL
+            uncomp = _LOSS_LEN_UNCOMPENSATED
+            radius = _LOSS_LEN_WINDOW
+        beads = ctx.beads
+        ratio = ctx.doc_ratio if ctx.doc_ratio > 0 else 1.0
+        en_len = [sum(len(ctx.en_texts[i]) for i in range(i0, i0 + di))
+                  for _c, i0, di, _j0, _dj in beads]
+        tr_len = [sum(len(ctx.tr_texts[j]) for j in range(j0, j0 + dj))
+                  for _c, _i0, _di, j0, dj in beads]
+        math_lines = self._find_display_math_lines(ctx.en_lines)
+        tab_lines = self._find_tabular_lines(ctx.en_lines) if manual else set()
+        known = {i.source_line for i in report.issues
+                 if i.loss_kind == LOSS_PARAGRAPH}
+        para_tokens: Optional[List[Set[str]]] = None
+        for bead, (_code, i0, di, j0, dj) in enumerate(beads):
+            if not di:
+                continue
+            expected = en_len[bead] * ratio
+            shortfall = expected - tr_len[bead]
+            lo = max(0, bead - radius)
+            hi = min(len(beads) - 1, bead + radius)
+            window_missing = (sum(en_len[lo:hi + 1]) * ratio
+                              - sum(tr_len[lo:hi + 1]))
+            # Öbür yüz (yalnız yerel model yolu): kaynağına göre belirgin
+            # UZUN çeviri paragrafı (beklenenin 1/max_ratio katı; fazlalık
+            # komşularda kapanmıyor) kaynakta olmayan metin taşır.
+            surplus = -shortfall
+            if (not manual and surplus >= min_short
+                    and tr_len[bead] * max_ratio >= expected
+                    and -window_missing >= uncomp * surplus
+                    and not any(self._para_anchor_key(ctx.tr_texts[j])
+                                for j in range(j0, j0 + dj))
+                    # Display'in öbür yanından taşınmış içerik (belirteç
+                    # kanıtı) eklenen içerik değildir.
+                    and not self._display_tokens_moved(
+                        ctx.en_texts, ctx.tr_texts, beads, bead, ratio)):
+                tr_line = ctx.tr_line_of_bead(bead)
+                if not any(i.loss_kind == LOSS_ADDED and i.line_num == tr_line
+                           for i in report.issues):
+                    self._loss_add(
+                        report, ctx, LOSS_ADDED, tr_line, ctx.en[i0][1],
+                        f"Kaynakta olmayan metin eklenmiş: beklenen yaklaşık "
+                        f"{expected:.0f} karakter yerine {tr_len[bead]} "
+                        "karakter (fazlalık komşu paragraflarda da "
+                        "karşılanmıyor)",
+                        "\n\n".join(ctx.en_texts[i0:i0 + di]))
+                continue
+            # Cümle sayısı da düşmüşse (ikinci, bağımsız kanıt) eksik eşiği
+            # TeX yolunda da yerel yolunki kadardır.
+            sent_cut = self._loss_sentences_cut(ctx, bead, tr_len[bead],
+                                                expected)
+            if shortfall < (min(min_short, _LOSS_LEN_MIN_SHORTFALL)
+                            if sent_cut else min_short):
+                continue
+            # (a) Yarıda kesilmiş ya da bütünüyle düşmüş: çeviri beklenenin
+            # en çok max_ratio'su. (b) Birleşik boncukta (iki kaynak paragrafı
+            # tek çeviri paragrafına eşlenmiş) üyelerden biri bütünüyle
+            # düşmüş: çeviri, ÖTEKİ üyenin beklenen boyuna uyuyor. Düşen
+            # paragraf komşusundan kısaysa oran (a)'ya girmez; hizalama onu
+            # komşusuyla (çoğu kez bir formül ya da başlıkla) birleştirir.
+            # Çapa blokları (formül, şekil) ve denklem gövdeleri düşen üye
+            # olamaz: onların kaybını kendi denetimleri sayar.
+            def _is_anchor(i: int) -> bool:
+                return bool(self._para_anchor_key(ctx.en_texts[i])
+                            or ctx.en[i][1] in math_lines)
+
+            dropped: List[int] = []     # düşen (ya da kesilen) kaynak üyeleri
+            if di >= 2 and dj >= 1:
+                for i in range(i0, i0 + di):
+                    member = len(ctx.en_texts[i]) * ratio
+                    rest = expected - member
+                    if (member >= min_short and not _is_anchor(i)
+                            and abs(tr_len[bead] - rest)
+                            <= _LOSS_LEN_MEMBER_TOLERANCE * max(rest, 1.0)):
+                        dropped = [i]
+                        break
+            if not dropped:
+                if tr_len[bead] > max_ratio * expected and not sent_cut:
+                    continue
+                dropped = [i for i in range(i0, i0 + di) if not _is_anchor(i)]
+                if len(dropped) != di:
+                    continue   # çapalı boncukta hangi üyenin eksik olduğu belirsiz
+            # Telafi: eksik komşularda kapanıyorsa metin taşınmıştır. İki
+            # ölçü: pencerenin net eksiği küçük (yaygın telafi) ya da
+            # penceredeki tek bir boncuk (ya da bitişik iki boncuk) eksiğin
+            # en az yarısı kadar FAZLA metin taşıyor (metin oraya taşınmış).
+            if window_missing < uncomp * shortfall:
+                continue
+            surplus = [tr_len[b] - en_len[b] * ratio if b != bead else 0.0
+                       for b in range(lo, hi + 1)]
+            best_surplus = max(
+                max(surplus, default=0.0),
+                max((surplus[k] + surplus[k + 1]
+                     for k in range(len(surplus) - 1)), default=0.0))
+            if best_surplus >= _LOSS_LEN_MOVED_SHARE * shortfall:
+                continue
+            i0, di = dropped[0], len(dropped)
+            en_line = ctx.en[i0][1]
+            if en_line in known:
+                continue
+            source = "\n\n".join(ctx.en_texts[i0:i0 + di])
+            if manual:
+                if any(n in tab_lines for i in range(i0, i0 + di)
+                       for n in range(ctx.en[i][1], ctx.en[i][2] + 1)):
+                    continue
+                words = _LOSS_WORD_RE.findall(source.casefold())
+                if (len(words) < _LOSS_LEN_MIN_WORDS
+                        or len(set(words)) / len(words)
+                        < _LOSS_LEN_MIN_DIVERSITY):
+                    continue   # yinelenen OCR çöpü ya da sayı dizisi
+            # Sayıları çevirinin başka bir paragrafında bir arada duruyorsa
+            # içerik yer değiştirmiştir (hizalama oraya ulaşamadı).
+            tokens = _loss_number_tokens(source)
+            if len(tokens) >= 2:
+                if para_tokens is None:
+                    para_tokens = [_loss_number_tokens(t) for t in ctx.tr_texts]
+                need = max(2, math.ceil(len(tokens) * _LOSS_TOKEN_MOVED_RATIO))
+                if any(len(tokens & other) >= need for other in para_tokens):
+                    continue
+            self._loss_add(
+                report, ctx, LOSS_PARAGRAPH, ctx.tr_line_of_bead(bead),
+                en_line,
+                f"Paragraf yarıda kesilmiş ya da düşmüş: beklenen yaklaşık "
+                f"{expected:.0f} karakterin {tr_len[bead]} karakteri var "
+                f"(eksik komşu paragraflarda da yok)",
+                source)
+
+    @staticmethod
+    def _loss_sentences_cut(ctx: _LossContext, bead: int, tr_len: int,
+                            expected: float) -> bool:
+        """Cümle sayısı kanıtı (``_LOSS_LEN_SENT_*``): bire bir hizalanmış
+        paragrafta çeviri beklenenin en çok ``_LOSS_LEN_SENT_MAX_RATIO``'su
+        VE cümle sayısı kaynaktakinin en çok ``_LOSS_LEN_SENT_SHARE``'i mi?
+        Paragrafın yalnız ilk cümleleri çevrilmiştir."""
+        code, i0, _di, j0, _dj = ctx.beads[bead]
+        if code != 1 or tr_len > _LOSS_LEN_SENT_MAX_RATIO * expected:
+            return False
+        en_count = _loss_sentence_count(ctx.en_texts[i0])
+        if en_count < _LOSS_LEN_SENT_MIN:
+            return False
+        return (_loss_sentence_count(ctx.tr_texts[j0])
+                <= _LOSS_LEN_SENT_SHARE * en_count)
+
+    # -- paragraf: dil bağımsız belirteç kanıtı ----------------------------
+
+    def _loss_paragraph_tokens(self, ctx: _LossContext,
+                               report: QCReport) -> None:
+        """Düşen paragraf ya da cümle öbeği (iki yolda). Kanıt: paragrafın
+        dil bağımsız belirteçleri (düzyazıdaki üç ve daha çok basamaklı
+        sayılar, ondalıklar) çeviride hizalanan yerin ±
+        ``_LOSS_TOKEN_WINDOW`` boncuğunda yok. Uzunluk oranı tek başına
+        kanıt değildir (Türkçe söz dizimi metni formülün ya da sayfa sonunun
+        öbür yanına taşır); belirteçler taşınan metinle birlikte pencerede
+        kalır, düşen metinle birlikte kaybolur. Belirteçler çevirinin başka
+        bir paragrafında bir arada duruyorsa içerik yer değiştirmiştir
+        (kayıp değil)."""
+        manual = getattr(self, "_manual_translation", False)
+        # TeX yolunda çevirmen bozuk (OCR) tabloyu kaynak PDF'ten yeniden
+        # kurabilir: tablo satırlarının sayıları kanıt sayılmaz. Yerel model
+        # yolunda tablo aynen korunur, satırı da belirteçle denetlenir.
+        tab_lines = self._find_tabular_lines(ctx.en_lines) if manual else set()
+        # Denklem ortamının gövdesi (\\begin{equation} satırı paragrafa
+        # girmez) çapa gibidir: formül denetiminin işi.
+        math_lines = self._find_display_math_lines(ctx.en_lines)
+        window_cache: Dict[int, Tuple[Set[str], str]] = {}
+        para_tokens: Optional[List[Set[str]]] = None   # çeviri paragrafları
+        for bead, (_code, i0, di, _j0, _dj) in enumerate(ctx.beads):
+            for i in range(i0, i0 + di):
+                text, first, last = ctx.en[i]
+                if len(text) < self._PARA_SHORT_CHARS:
+                    continue
+                if self._para_anchor_key(text) or first in math_lines:
+                    continue   # çapa (formül/şekil) bloğu: kendi denetimi var
+                if tab_lines and any(n in tab_lines
+                                     for n in range(first, last + 1)):
+                    continue
+                tokens = _loss_number_tokens(text)
+                if len(tokens) < _LOSS_TOKEN_MIN:
+                    continue
+                have = window_cache.get(bead)
+                if have is None:
+                    win = ctx.tr_window(bead, _LOSS_TOKEN_WINDOW)
+                    win_tokens = _loss_number_tokens(win, 1)
+                    have = (win_tokens, "".join(sorted(win_tokens)))
+                    stream = "".join(
+                        re.sub(r"[.,]", "", m.group(0))
+                        for m in _LOSS_NUMBER_RE.finditer(win))
+                    have = (win_tokens, stream)
+                    window_cache[bead] = have
+                found = sum(
+                    1 for tok in tokens
+                    if tok in have[0]
+                    or (len(tok) >= _LOSS_NUMBER_STREAM_MIN and tok in have[1]))
+                if found > int(len(tokens) * _LOSS_TOKEN_MAX_FOUND_RATIO):
+                    continue
+                # Yer değiştirmiş mi? Çevirinin herhangi bir paragrafı
+                # belirteçlerin çoğunu bir arada taşıyorsa kayıp değildir.
+                if para_tokens is None:
+                    para_tokens = [_loss_number_tokens(t) for t in ctx.tr_texts]
+                need = max(2, math.ceil(len(tokens) * _LOSS_TOKEN_MOVED_RATIO))
+                if any(len(tokens & other) >= need for other in para_tokens):
+                    continue
+                self._loss_add(
+                    report, ctx, LOSS_PARAGRAPH, ctx.tr_line_of_bead(bead),
+                    first,
+                    f"Paragraf ya da cümle öbeği düşmüş: kaynaktaki "
+                    f"{len(tokens)} sayının {len(tokens) - found} tanesi "
+                    "çeviride yok (hizalanan yerde de başka yerde de)",
+                    text)
+
+    # -- sayfalama artıkları ------------------------------------------------
+
+    def _loss_residue(self, ctx: _LossContext, report: QCReport) -> None:
+        """Çeviride karşılığı olmayan (1-0) kaynak paragraflarından sayfalama
+        artığı olanları say: sayfa numarası, sızmış üst bilgi (belgedeki bir
+        başlığın, sayfa/bölüm numarasıyla yinelenmesi), "devamı" etiketi."""
+        head_norms: Optional[Set[str]] = None
+        known = {r.source_line for r in report.pagination_residue}
+        for code, i0, _di, _j0, _dj in ctx.beads:
+            if code != 2:
+                continue
+            text, first, _last = ctx.en[i0]
+            if first in known or "\n" in text:
+                continue
+            kind = ""
+            if _RESIDUE_PAGE_NUMBER_RE.match(text):
+                kind = RESIDUE_PAGE_NUMBER
+            elif (len(text) <= _RESIDUE_CONTINUED_MAX_CHARS
+                    and _RESIDUE_CONTINUED_RE.search(text)
+                    and not _LOSS_HEADING_RE.match(text)):
+                kind = RESIDUE_CONTINUED
+            elif (len(text) <= _RESIDUE_HEADER_MAX_CHARS
+                    and not text.startswith("\\")):
+                if head_norms is None:
+                    head_norms = {
+                        _loss_title_norm(_loss_heading_title(ln))
+                        for ln in ctx.en_lines
+                        if "\\" in ln and _LOSS_HEADING_RE.match(ln)}
+                    head_norms.discard("")
+                norm = _loss_title_norm(text)
+                # Üst bilgi sayfa (ve bölüm) numarasıyla basılır: numarası
+                # olmayan, başlıkla aynı metinli paragraf artık sayılmaz.
+                if (norm and norm in head_norms
+                        and _RESIDUE_EDGE_NUMBERS_RE.search(
+                            " ".join(text.split()))):
+                    kind = RESIDUE_RUNNING_HEADER
+            if kind:
+                known.add(first)
+                report.pagination_residue.append(QCResidue(kind, first, text))
+        report.pagination_residue.sort(key=lambda r: r.source_line)
 
 
 # ---------------------------------------------------------------------------

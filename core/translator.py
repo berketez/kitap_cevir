@@ -15,7 +15,7 @@ from collections import Counter
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Callable, List, Dict, Tuple
+from typing import Any, Optional, Callable, List, Dict, Tuple
 from dataclasses import dataclass, field
 from datetime import datetime
 import sys
@@ -73,6 +73,23 @@ CHECKPOINT_DIR = Path(_project_root) / "checkpoints"
 # birakiyorsa (yani yarisindan fazlasi silindiyse), leak pattern'i mesru
 # Turkce icerigi yanlislikla yakalamis kabul edilir ve temizlik geri alinir.
 _PROMPT_LEAK_KEEP_RATIO = 0.5
+
+# Birim belirteci düştüğünde tek kurtarma isteği (bkz.
+# BookTranslator._retry_with_plain_units). Birim metni çıktıda "aynen" aranır:
+# kaynakta birimin hemen önünde duran rakam / nokta / virgül dizisi (binlik
+# ayraçlı "1,600 km"un "1,"i, Avrupa yazımlı "7,5 km"nin "7,"si) iğneye
+# katılır ve çıktıda iğnenin solunda rakam ya da ayraç olmamalıdır; böylece
+# "7.5 km" -> "7,5 km" gibi ondalık dönüşümü ya da sayının değişmesi "5 km"
+# alt dizisiyle geçemez. Sağda harf / rakam gelmemelidir ("km2", "kmlik"):
+# kesme işaretli Türkçe ek ("450 km'lik") serbesttir.
+_UNIT_NEEDLE_PREFIX_RE = re.compile(r"[\d.,]*\Z")
+_UNIT_NEEDLE_LEFT = r"(?<![\d.,])"
+_UNIT_NEEDLE_RIGHT = r"(?![^\W_])"
+# Kurtarma çıktısında kaynak dilde kalan cümle, üst katmanın çevrilmemiş
+# cümle dedektörüyle aynı eşiklerle aranır (latex_pipeline.translator
+# LatexTranslator._is_english_sentence: en az 4 sözcük, 15 karakter).
+_UNIT_RETRY_DETECT_MIN_WORDS = 4
+_UNIT_RETRY_DETECT_MIN_CHARS = 15
 
 # F21: glossary on-filtresi icin metin sadelestirme tablosu.
 # re.IGNORECASE Turkce i-ailesini ('ı', 'İ') ASCII 'i' ile ESLESTIRIR,
@@ -184,6 +201,48 @@ def _default_mt_engine() -> str:
 # 2026-09-29 (bug avı F3-15/F4-12, K5-5): anahtar TEK yardımcıda
 # (core.memory.memory_pool_key; proje adındaki ayraçlar kaçışlanır).
 # memory_pool_project ve MEMORY_LANG_SEP geriye uyum için buradan da alınabilir.
+
+
+def _memory_pool_key(project_name, source_lang, engine_id) -> str:
+    """Bu çevirmenin bellek havuzu: ``<proje>[#<dil>]`` + motor eki (KARARLAR 8, A1).
+
+    Motor eki ALMAYAN tek motor ``registry.MEMORY_LEGACY_ENGINE``'dir (HY-MT
+    1.5, ``hymt-7b``): mevcut kayıtlar onun eksiz anahtarıyla yazıldı. Diğer
+    her motor — varsayılan Hy-MT2 dahil — ``"@<motor kimliği>"`` havuzunu
+    kullanır; Hy-MT2 HY-MT 1.5'in kayıtlarını görmez (17 Ekim 2026).
+
+    Neden burada: ``core.memory.memory_pool_key`` motor ekini "varsayılan motor
+    eksiz" kuralıyla verir; varsayılan motor Hy-MT2 olunca Hy-MT2'ye HY-MT 1.5
+    kayıtlarını, hymt-7b'ye boş havuz verirdi. Ad kaçışı ve dil eki için aynı
+    yardımcı motorsuz çağrılır; ek burada eklenir (core/memory.py önerisi:
+    A1/oneri.patch — uygulanınca iki yol aynı anahtarı üretir).
+    """
+    from core.memory import MEMORY_ENGINE_SEP
+    from core.mt_engines import registry   # çağrı anında: tek kaynak
+
+    key = memory_pool_key(project_name, source_lang, None)
+    engine = engine_id.strip() if isinstance(engine_id, str) else ""
+    if not engine or engine == registry.MEMORY_LEGACY_ENGINE:
+        return key
+    return f"{key}{MEMORY_ENGINE_SEP}{engine}"
+
+
+def _engine_card_instruction(translator, target_lang: str, *, is_heading: bool,
+                             placeholders: bool):
+    """Motorun kart istemi (``MTEngine.card_instruction``) ya da None.
+
+    Motor çözülemezse, metot yoksa ya da dize dönmezse (testlerin MagicMock
+    self'i) None: boru hattının talimatı aynen kullanılır.
+    """
+    try:
+        engine = translator.engine
+        method = getattr(engine, "card_instruction", None)
+        if not callable(method):
+            return None
+        out = method(target_lang, is_heading=is_heading, placeholders=placeholders)
+    except Exception:
+        return None
+    return out if isinstance(out, str) and out else None
 
 
 def _source_is_english(config) -> bool:
@@ -494,6 +553,14 @@ class BookTranslator:
         self._no_answer_sent: set = set()
         self._no_answer_sources: set = set()
         self._no_answer_events = 0
+        # B1 (2026-11-11): isteği ARKA UÇ HATASIYLA dönen kaynaklar (sunucu
+        # hatası, zaman aşımı, üretim hatası). Üst katman bu parçayı
+        # "model çevirmedi" yankısından ayırır: çevrilmemiş parça kurtarma
+        # sırası hatalı sunucuya yeni istek yağdırmaz (devre kesici
+        # tetiklenmesin); parça özgün dilde kalır ve işaretlenir.
+        self._mt_error_sent: set = set()
+        self._mt_error_sources: set = set()
+        self._mt_error_events = 0
 
         self._initialize()
 
@@ -676,19 +743,73 @@ class BookTranslator:
             return
 
         # hymt-7b için config.hymt_7b_model geriye dönük override olarak
-        # korunur; diğer motorlar model kimliğini spec'ten alır.
-        if self.config.mt_engine == "hymt-7b":
-            model_id = self.config.hymt_7b_model
-        else:
-            model_id = engine.spec.model_id or engine.spec.name
+        # korunur; diğer motorlar (Hy-MT2 dahil) model kimliğini spec'ten alır.
+        model_id = BookTranslator._mlx_model_id(self)
         try:
             self._init_hymt_model(model_id)
         except Exception as e:
             error_msg = f"MT modeli yüklenemedi: {e}"
             logger.translator(error_msg, "ERROR")
-            # Mesajda hymt-7b için "HY-MT 7B" adı korunur (test/log sözleşmesi)
-            engine_label = "HY-MT 7B" if self.config.mt_engine == "hymt-7b" else self.config.mt_engine
+            # Mesajda hymt-7b için "HY-MT 7B" adı korunur (test/log sözleşmesi);
+            # öteki yerleşik motorlar ekrandaki adıyla ("Hy-MT2 7B (MLX)", A1),
+            # kullanıcı motorları kimliğiyle anılır.
+            if self.config.mt_engine == "hymt-7b":
+                engine_label = "HY-MT 7B"
+            elif getattr(engine.spec, "source", None) == "builtin":
+                engine_label = self._engine_log_label()
+            else:
+                engine_label = self.config.mt_engine
             raise RuntimeError(f"{engine_label} modeli yüklenemedi: {e}")
+
+    def _mlx_model_id(self) -> str:
+        """Yüklenen / raporlanan model kimliği (MLX-transformers yolu).
+
+        hymt-7b: ``config.hymt_7b_model`` (geriye dönük override). Diğer
+        motorlar spec'in ``model_id``'si, yoksa motor adı (A1: eskiden
+        istatistik her MLX motorunu "tencent/HY-MT1.5-7B" diye raporluyordu).
+        """
+        if self.config.mt_engine == "hymt-7b":
+            return self.config.hymt_7b_model
+        try:
+            spec = self.engine.spec
+        except Exception:   # bilinmeyen motor: istatistik düşmesin
+            return str(self.config.mt_engine)
+        return getattr(spec, "model_id", "") or getattr(spec, "name", "") \
+            or str(self.config.mt_engine)
+
+    def _mlx_sampling_kwargs(self) -> Dict[str, Any]:
+        """MLX üretim çağrısına eklenecek örnekleme argümanları (A1, 2026-10-17).
+
+        Bugünkü çözümleme politikası açgözlüdür: mlx_lm.generate /
+        batch_generate örnekleyicisiz çağrılır (argmax; tekrar cezası yok) —
+        HY-MT 1.5 ve Hy-MT2 için AYNEN. Yalnız motor spec'inde ``sampling``
+        "card" seçilmişse (``hymt.card_sampling_of``) kartın ayarları
+        ``make_sampler`` (temperature, top_p, top_k) ve
+        ``make_logits_processors`` (repetition_penalty) ile verilir. Kartın
+        max_tokens'ı uygulanmaz: segment başına sınır boru hattınındır
+        (``_scale_max_tokens``, üst sınır MT_OUTPUT_TOKENS_CAP). Boş sözlük =
+        bugünkü çağrı.
+        """
+        from core.mt_engines.hymt import card_sampling_of
+
+        try:
+            spec = self.engine.spec
+        except Exception:   # motor çözülemiyorsa bugünkü (açgözlü) çağrı
+            return {}
+        card = card_sampling_of(spec)
+        if not card:
+            return {}
+        from mlx_lm.sample_utils import make_logits_processors, make_sampler
+
+        kwargs: Dict[str, Any] = {"sampler": make_sampler(
+            temp=float(card.get("temperature", 0.0)),
+            top_p=float(card.get("top_p", 0.0)),
+            top_k=int(card.get("top_k", 0)))}
+        penalty = card.get("repetition_penalty")
+        if penalty:
+            kwargs["logits_processors"] = make_logits_processors(
+                repetition_penalty=float(penalty))
+        return kwargs
 
     def _engine_log_label(self) -> str:
         """Günlükte motorun adı ("HY-MT1.5 7B (MLX)", "Qwen2.5-7B-Instruct-MLX (MLX)").
@@ -944,6 +1065,21 @@ class BookTranslator:
         finally:
             self._memory_bypass_on = prev
 
+    @contextmanager
+    def formulas_raw(self):
+        """C1 (2026-11-11, dalga C; okuma bulgusu B-2): bu blokta satır içi
+        formüller [[FORMULA_n]] belirtecine ÇEVRİLMEZ; model formülü ham
+        görür. Üst katmanın "açık içerik" kurtarma denemesi içindir: model
+        anlamını göremediği belirteci düşürüyorsa içerik açık gösterilir ve
+        çıktıda AYNEN durduğu üst katmanda doğrulanır (kayıpsız). İç içe
+        güvenli; birim, atıf ve sayfa ayracı koruması aynen sürer."""
+        prev = getattr(self, "_formulas_raw_on", False) is True
+        self._formulas_raw_on = True
+        try:
+            yield self
+        finally:
+            self._formulas_raw_on = prev
+
     # ------------------------------------------------------------------
     # FX3 (2026-10-05, V2 Y3): cevapsız istek bilgisi üst katmana
     # ------------------------------------------------------------------
@@ -951,6 +1087,24 @@ class BookTranslator:
         sources = getattr(self, "_no_answer_sources", None)
         if isinstance(sources, set):
             sources.add(source)
+
+    # B1 (2026-11-11): arka uç hatası bilgisi üst katmana.
+    def _mark_mt_error_source(self, source: str) -> None:
+        sources = getattr(self, "_mt_error_sources", None)
+        if isinstance(sources, set):
+            sources.add(source)
+            self._mt_error_events = getattr(self, "_mt_error_events", 0) + 1
+
+    def mt_error_for(self, source: str) -> bool:
+        """*source* (translate_text / translate_batch_protected'a verilen
+        metin) için istek arka uç hatasıyla mı döndü?"""
+        sources = getattr(self, "_mt_error_sources", None)
+        return isinstance(sources, set) and source in sources
+
+    def mt_error_count(self) -> int:
+        """Koşu boyunca arka uç hatasıyla dönen kaynak sayısı (olay sayacı)."""
+        value = getattr(self, "_mt_error_events", 0)
+        return value if isinstance(value, int) else 0
 
     def no_answer_for(self, source: str) -> bool:
         """*source* (translate_text / translate_batch_protected'a verilen
@@ -986,18 +1140,18 @@ class BookTranslator:
                 raise PermissionError(f"Veritabanı dizinine yazma izni yok: {db_dir}")
 
             # KARARLAR 8 (2026-09-25): çeviri belleği model başına ayrı.
-            # Varsayılan motor bugünkü proje anahtarını AYNEN kullanır; diğer
-            # motorlar "<proje>@<motor kimliği>" havuzuna yazar/okur.
+            # HY-MT 1.5 (hymt-7b) bugünkü proje anahtarını AYNEN kullanır;
+            # diğer motorlar (17 Ekim 2026'dan beri varsayılan Hy-MT2 dahil)
+            # "<proje>@<motor kimliği>" havuzuna yazar/okur (_memory_pool_key).
             # K5 (2026-09-28): İngilizce dışı kaynakta havuz adına kaynak dil
-            # eklenir; İngilizcede anahtar AYNEN. 2026-09-29: tek yardımcı
-            # memory_pool_key (ayraç kaçışı, F3-15/F4-12) ve kaynak dil
-            # belleğe verilir: kaynak dilde kalmış yarım çeviri ne yazılır ne
-            # okunur (F3-06).
+            # eklenir; İngilizcede anahtar AYNEN. 2026-09-29: ayraç kaçışı
+            # memory_pool_key'de (F3-15/F4-12) ve kaynak dil belleğe verilir:
+            # kaynak dilde kalmış yarım çeviri ne yazılır ne okunur (F3-06).
             source_lang = getattr(self.config, "source_lang", "en") or "en"
             self.memory = TranslationMemory(
                 db_path,
-                memory_pool_key(self.config.project_name, source_lang,
-                                self.config.mt_engine),
+                _memory_pool_key(self.config.project_name, source_lang,
+                                 self.config.mt_engine),
                 source_lang=source_lang)
             stats = self.memory.get_stats()
             self.stats["memory_entries_loaded"] = stats['total_entries']
@@ -1116,7 +1270,12 @@ class BookTranslator:
             logger.translator(f"{len(references)} LaTeX referansi korundu", "DEBUG")
 
         # 4. Formulleri koru
-        text, formulas = self._protect_formulas(text)
+        # C1 (2026-11-11, B-2): formulas_raw bloğunda formül ham kalır
+        # (üst katmanın açık içerik denemesi; bkz. formulas_raw).
+        if getattr(self, "_formulas_raw_on", False) is True:
+            formulas = []
+        else:
+            text, formulas = self._protect_formulas(text)
         if logger and formulas:
             logger.translator(f"{len(formulas)} formul korundu", "DEBUG")
 
@@ -1139,8 +1298,15 @@ class BookTranslator:
         # dahil) üst katmanın gönderdiği kaynak işaretlenir.
         if getattr(self, "_no_answer_events", 0) != _na_before:
             BookTranslator._mark_no_answer_source(self, original_text)
+        # B1: istek hatayla döndüyse ([MT_FAIL]) kaynak işaretlenir.
+        elif isinstance(translated, str) and translated.startswith("[MT_FAIL]"):
+            BookTranslator._mark_mt_error_source(self, original_text)
 
         # ========== ASAMA 2: TERMINOLOJI + NER ==========
+        # B1 (kalem 3): bozuk belirteç onarımı + kayıpsızlık kapısı.
+        translated = BookTranslator._settle_protected(
+            self, translated, text, page_refs, units, formulas, references,
+            is_heading=is_heading)
         # Korunanlari geri koy (koruma sirasinin tersi)
         translated = self._restore_page_refs(translated, page_refs)
         translated = self._restore_units(translated, units)
@@ -1294,7 +1460,15 @@ class BookTranslator:
                 # FX3 (V2 Y3): bu öğenin isteği cevapsız kaldıysa kaynak işaretlenir.
                 if isinstance(_na_sent, set) and texts_for_mt[k] in _na_sent:
                     BookTranslator._mark_no_answer_source(self, original_text)
+                # B1: bu öğenin isteği arka uç hatasıyla döndüyse işaretlenir.
+                _err_sent = getattr(self, "_mt_error_sent", None)
+                if isinstance(_err_sent, set) and texts_for_mt[k] in _err_sent:
+                    BookTranslator._mark_mt_error_source(self, original_text)
 
+                # B1 (kalem 3): bozuk belirteç onarımı + kayıpsızlık kapısı.
+                trans = BookTranslator._settle_protected(
+                    self, trans, texts_for_mt[k], page_refs, units, formulas,
+                    references)
                 # Restore (translate_text sirasi: page_refs -> units -> formulas -> references)
                 trans = self._restore_page_refs(trans, page_refs)
                 trans = self._restore_units(trans, units)
@@ -1541,6 +1715,14 @@ class BookTranslator:
         placeholders=True iken (metinde <<LATEX_N>>/<<CMD_N>> var) yer tutucuyu
         aynen koruma cümlesi eklenir (2026-09-24); varsayılan çıktı değişmez.
         """
+        # A1 (2026-10-17): motor kartının istem kipi açıkça seçildiyse (yalnız
+        # Hy-MT2, prompt_mode "card"/"delimiters"; varsayılan KAPALI) talimat
+        # kartın cümlesidir. Varsayılan kipte (ve diğer bütün motorlarda) None:
+        # aşağıdaki talimat AYNEN.
+        card = _engine_card_instruction(self, tgt_lang, is_heading=is_heading,
+                                        placeholders=placeholders is True)
+        if card is not None:
+            return card
         # Baslik modu: kisa baslik, cevirisi zorunlu, echo yasak (SOZLESME 1).
         # book_type'tan bagimsiz — basliklarda dogal, tam ceviri istiyoruz.
         if is_heading:
@@ -1573,15 +1755,40 @@ class BookTranslator:
         sozluk = getattr(self, "kitap_sozlugu", None)
         if sozluk is None or not isinstance(instruction, str) or not text:
             return instruction
-        bicim = getattr(getattr(getattr(self, "engine", None), "spec", None),
-                        "format", "")
+        spec = getattr(getattr(self, "engine", None), "spec", None)
+
+        def _alan(ad: str) -> str:
+            deger = getattr(spec, ad, "")
+            return deger if isinstance(deger, str) else ""
+
+        # A5 (2026-10-17): terim bloğunun biçimi motora göre — HY-MT 1.5
+        # (profil "" / "hymt1.5") bugünkü Çince resmî biçim BİREBİR; Hy-MT2
+        # (profil "hymt2" ya da kimlikte Hy-MT2) model kartının kalıbı,
+        # talimat İngilizceyse İngilizce ("Reference the following
+        # translations:" + "{kaynak} translates to {hedef}" + boş satır);
+        # sohbet modelleri bugünkü blok (latex_pipeline.kitap_sozlugu
+        # .terim_istem_bicimi).
+        bicim, profil = _alan("format"), _alan("prompt_profile")
+        motor = " ".join(v for v in (_alan("name"), _alan("model_id"),
+                                     _alan("model")) if v)
         try:
-            blok = sozluk.istem_bloku(
-                text, bicim=bicim if isinstance(bicim, str) else "")
+            blok = sozluk.istem_bloku(text, bicim=bicim, profil=profil,
+                                      motor=motor, talimat=instruction)
         except Exception:  # sözlük hatası çeviriyi durdurmaz
             return instruction
         if not isinstance(blok, str) or not blok:
             return instruction
+        try:
+            from latex_pipeline.kitap_sozlugu import (
+                TERIM_BICIMI_HYMT2, hymt2_kart_terim_talimati,
+                terim_istem_bicimi)
+            if terim_istem_bicimi(bicim, profil=profil, motor=motor,
+                                  talimat=instruction) == TERIM_BICIMI_HYMT2:
+                # Kart kipinde (prompt_mode "card") talimat kartın varsayılan
+                # cümlesidir; terim isteminde kartın biçimi ("must ONLY").
+                instruction = hymt2_kart_terim_talimati(instruction)
+        except ImportError:
+            pass
         return blok + instruction
 
     def _build_body_instruction(self, src_lang: str, tgt_lang: str) -> str:
@@ -1666,10 +1873,14 @@ class BookTranslator:
             placeholders=self._has_placeholder_tokens(text))
         instruction = BookTranslator._kitap_terimli_talimat(self, instruction, text)
         prompt = self.engine.build_mlx_prompt(self.mt_tokenizer, instruction, text)
+        # A1: seçilmiş örnekleme (yalnız spec.sampling "card"); varsayılan {} ->
+        # bugünkü çağrı (açgözlü, argmax) AYNEN.
+        sampling = BookTranslator._mlx_sampling_kwargs(self)
 
         # BATCH-03: uretim cagrisini serilestir (dar kilit)
         with self._generate_lock():
-            result = generate(self.mt_model, self.mt_tokenizer, prompt=prompt, max_tokens=max_length)
+            result = generate(self.mt_model, self.mt_tokenizer, prompt=prompt,
+                              max_tokens=max_length, **sampling)
 
         # Motor-özel token temizliği (hymt-7b: <|eos|>, <|extra_0|>, ...).
         # 2026-09-29 (F4-02): kaynak verilir — sohbet biçimli MLX modelinde
@@ -1827,6 +2038,11 @@ class BookTranslator:
                 if isinstance(sent, set):
                     sent.add(text)
                 self._no_answer_events = getattr(self, "_no_answer_events", 0) + 1
+            else:
+                # B1: arka uç hatası (cevapsızlık değil) — öğe işaretlenir.
+                err_sent = getattr(self, "_mt_error_sent", None)
+                if isinstance(err_sent, set):
+                    err_sent.add(text)
             return result.error
         used = getattr(result, "output_tokens", None)
         if result.finish_reason == "length" or near_output_limit(used, limit):
@@ -2667,10 +2883,18 @@ class BookTranslator:
             result = self._strip_prompt_leaks(result, original=original)
             return result.strip()
 
+        # A1: seçilmiş örnekleme (yalnız spec.sampling "card"); varsayılan {} ->
+        # bugünkü çağrılar AYNEN. mlx_lm 0.30.7 batch_generate'in
+        # logits_processors parametresi BatchGenerator'a iletilmiyor (imzada
+        # var, gövdede kullanılmıyor): tekrar cezası seçilmişse toplu yol
+        # atlanır, sıralı generate cezayı uygular (iki yol aynı ayarla üretsin).
+        sampling = BookTranslator._mlx_sampling_kwargs(self)
+        batch_sampling_ok = "logits_processors" not in sampling
+
         # =====================================================================
         # YOL A: batch_generate (paralel uretim -- hizli)
         # =====================================================================
-        if _has_batch_generate and len(texts) > 1:
+        if _has_batch_generate and len(texts) > 1 and batch_sampling_ok:
             try:
                 # Her metin icin prompt olustur ve tokenize et (biçim motordan)
                 prompts_tokenized = []
@@ -2693,6 +2917,7 @@ class BookTranslator:
                         self.mt_tokenizer,
                         prompts=prompts_tokenized,
                         max_tokens=max_length,
+                        **sampling,
                     )
 
                 # Sonuclari temizle
@@ -2714,7 +2939,8 @@ class BookTranslator:
             prompt = self.engine.build_mlx_prompt(self.mt_tokenizer, _instr_for(text), text)
             # BATCH-03: her uretim cagrisini serilestir (dar kilit)
             with self._generate_lock():
-                result = generate(self.mt_model, self.mt_tokenizer, prompt=prompt, max_tokens=max_length)
+                result = generate(self.mt_model, self.mt_tokenizer, prompt=prompt,
+                                  max_tokens=max_length, **sampling)
             results.append(_clean_result(result, text))
 
         return results
@@ -2839,6 +3065,10 @@ class BookTranslator:
             # placeholder'lari daha metindeyken restore ediyordu — ic ice
             # stash durumunda terim kaybi olusuyordu).
 
+            # B1 (kalem 3): bozuk belirteç onarımı + kayıpsızlık kapısı.
+            trans_text = BookTranslator._settle_protected(
+                self, trans_text, texts_to_translate[i], page_refs, units,
+                formulas, references)
             # Sayfa ayraci, formül, birim ve referans restore
             trans_text = self._restore_page_refs(trans_text, page_refs)
             trans_text = self._restore_units(trans_text, units)
@@ -3005,17 +3235,43 @@ class BookTranslator:
             text = text.replace(f"[[FORMULA_{i}]]", formula)
         return text
 
+    # Birim simgeleri harf büyüklüğüne DUYARLIDIR (A amper, a değil; K
+    # kelvin, k değil). Eskiden desen büyük/küçük harf duyarsızdı: sayıdan
+    # sonraki İngilizce tanımlık ("In 2005 a new"), Roman dillerinde "N a M"
+    # aralığı ("de 5 a 10") ve "1990s" birim sanılıp modelden saklanıyor,
+    # geri yazımda kaynak dilin sözcüğü Türkçe cümlede kalıyordu.
+    _UNIT_RE = re.compile(
+        r'\b(?P<sayi>\d+\.?\d*)(?P<bosluk>\s*)(?P<birim>kg|g|mg|m|cm|mm|km|nm|'
+        r's|ms|Hz|kHz|MHz|GHz|N|kN|J|kJ|MJ|eV|W|kW|MW|Pa|kPa|MPa|K|mol|A|mA|V|'
+        r'kV|Ω|m/s|m/s²|km/h|kg/m³|rad|deg|°C|°F)\b'
+    )
+    # Tek harfli birim ancak sayıya bitişikse ya da tek boşluklu ve ardından
+    # harfle başlayan bir sözcük gelmiyorsa birimdir ("1687 A new era",
+    # "5 m long": cümle sürer, birim belirsiz). Dört haneli tam sayıya
+    # bitişik "s" on yıldır ("1990s"). Korunmayan gerçek birim modele gider
+    # (zararsız; model sayı + simgeyi aynen yazar).
+    _UNIT_SONRA_SOZCUK_RE = re.compile(r"\s*[^\W\d_]")
+    _UNIT_ON_YIL_RE = re.compile(r"\d{4}")
+
     def _protect_units(self, text: str) -> Tuple[str, List[str]]:
-        """Birimleri koru"""
+        """Birimleri koru (bkz. ``_UNIT_RE``)."""
         units = []
 
-        pattern = r'\b(\d+\.?\d*\s*(?:kg|g|mg|m|cm|mm|km|nm|s|ms|Hz|kHz|MHz|GHz|N|kN|J|kJ|MJ|eV|W|kW|MW|Pa|kPa|MPa|K|mol|A|mA|V|kV|Ω|m/s|m/s²|km/h|kg/m³|rad|deg|°C|°F))\b'
-
         def replace_unit(match):
+            birim = match.group("birim")
+            if len(birim) == 1:
+                bosluk = match.group("bosluk")
+                if bosluk == "":
+                    if birim == "s" and self._UNIT_ON_YIL_RE.fullmatch(
+                            match.group("sayi")):
+                        return match.group(0)
+                elif bosluk != " " or self._UNIT_SONRA_SOZCUK_RE.match(
+                        match.string, match.end()):
+                    return match.group(0)
             units.append(match.group(0))
             return f"[[UNIT_{len(units)-1}]]"
 
-        text = re.sub(pattern, replace_unit, text, flags=re.IGNORECASE)
+        text = self._UNIT_RE.sub(replace_unit, text)
         return text, units
 
     def _restore_units(self, text: str, units: List[str]) -> str:
@@ -3048,6 +3304,263 @@ class BookTranslator:
         for i, ref in enumerate(page_refs):
             text = text.replace(f"[[PGREF_{i}]]", ref)
         return text
+
+    # B1 (2026-11-11, kalem 3): çekirdek belirteçlerinin GENEL geri yüklemesi.
+    # Model [[FORMULA_n]] / [[UNIT_n]] / [[REF_n]] / [[PGREF_n]] adını altı
+    # kaynak dilden birine çevirebilir ("[[FÓRMULA_0]]", "[[FORMULE_0]]",
+    # "[[FORMEL 0]]", "[[ФОРМУЛА_0]]", "[[UNIDAD_0]]"); eskiden yalnız Türkçe
+    # yazılışlar onarılıyordu (_UNIT_MANGLED_RE, _FORMULA_MANGLED_RE). Aile
+    # tablosu ve kural core.placeholder'da (modelden bağımsız, tahminsiz).
+    def _canonicalize_protected(self, text: str, page_refs: List[str],
+                                units: List[str], formulas: List[str],
+                                references: List[str]) -> str:
+        """Bozuk belirteçleri kanonik ``[[AİLE_n]]`` biçimine yaz (geri
+        yüklemeden ÖNCE çağrılır)."""
+        from core.placeholder import canonicalize_bracket_tokens
+        counts = {"PGREF": len(page_refs), "UNIT": len(units),
+                  "FORMULA": len(formulas), "REF": len(references)}
+        if not isinstance(text, str) or not any(counts.values()):
+            return text
+        fixed, n = canonicalize_bracket_tokens(text, counts)
+        if n:
+            self.stats["placeholders_repaired"] = (
+                self.stats.get("placeholders_repaired", 0) + n)
+        return fixed
+
+    def _settle_protected(self, translated: str, sent: str,
+                          page_refs: List[str], units: List[str],
+                          formulas: List[str], references: List[str],
+                          is_heading: bool = False) -> str:
+        """Geri yüklemeden önce kayıpsızlık kapısı (B1, kalem 3).
+
+        Bozuk belirteçler onarılır. Onarımdan sonra korunan bir öğenin
+        belirteci çıktıda YOKSA (model yuttu: içerik geri yazılamaz) ya da
+        korunan hiçbir öğeye karşılık gelmeyen aile adlı belirteç varsa
+        (uydurma numara: gövdeye sızardı) çeviri ATILIR ve modele gönderilen
+        korumalı kaynak (*sent*) döner; normal geri yükleme onu özgün metne
+        çevirir. Üst katman kaynakla aynı dönen parçayı çevrilmemiş sayar
+        (yeniden dener, tutmazsa işaretler). Sayaçlar:
+        ``protected_tokens_lost`` / ``protected_tokens_leaked``.
+
+        Yalnız birim belirteçleri düştüyse (uydurma belirteç yok) çeviri
+        atılmadan önce birimler düz metin olarak bir kez daha çevrilir
+        (:meth:`_retry_with_plain_units`); sonuç denetimleri geçerse o döner.
+        """
+        # Sınıf üzerinden çağrılır (test iskeletleri self'i taklit eder);
+        # listeler gerçek değilse kapı devre dışıdır.
+        if not isinstance(translated, str) or "[MT_FAIL]" in translated[:9]:
+            return translated
+        if not all(isinstance(x, list)
+                   for x in (page_refs, units, formulas, references)):
+            return translated
+        counts = {"PGREF": len(page_refs), "UNIT": len(units),
+                  "FORMULA": len(formulas), "REF": len(references)}
+        if not any(counts.values()) and "[[" not in translated:
+            return translated
+        from core.placeholder import bracket_token_problems
+        translated = BookTranslator._canonicalize_protected(
+            self, translated, page_refs, units, formulas, references)
+        lost, leaked = bracket_token_problems(translated, counts)
+        # Kaynakta aynen geçen biçim meşru içeriktir (sızıntı değil).
+        leaked = [t for t in leaked if t not in (sent or "")]
+        if not lost and not leaked:
+            return translated
+        if lost:
+            self.stats["protected_tokens_lost"] = (
+                self.stats.get("protected_tokens_lost", 0) + len(lost))
+        if leaked:
+            self.stats["protected_tokens_leaked"] = (
+                self.stats.get("protected_tokens_leaked", 0) + len(leaked))
+        # Greedy çözmede aynı girdi aynı çıktıyı verir: üst katmanın
+        # tekrarları birim belirtecini yine düşürür, cümle kaynak dilde
+        # kalırdı. Formül / atıf / sayfa ayracı kaybında davranış aynıdır.
+        if (lost and not leaked
+                and all(t.startswith("[[UNIT_") for t in lost)):
+            recovered = BookTranslator._retry_with_plain_units(
+                self, sent, page_refs, units, formulas, references,
+                is_heading=is_heading)
+            if recovered is not None:
+                return recovered
+        if logger:
+            logger.translator(
+                "Korunan belirteç geri yüklenemedi (kayıp: %s; uydurma: %s); "
+                "çeviri atıldı, kaynak korundu: \"%s\"" % (
+                    ", ".join(lost[:4]) or "-", ", ".join(leaked[:4]) or "-",
+                    (sent or "")[:50].replace("\n", " ")), "WARNING")
+        return sent
+
+    @staticmethod
+    def _fill_bracket_tokens(text: str, groups) -> str:
+        """``[[AİLE_n]]`` belirteçlerini *groups* (aile, öğeler) sırasıyla
+        özgün metne çevir (yalnız karşılaştırma için; geri yükleme değil)."""
+        for family, items in groups:
+            for i, item in enumerate(items):
+                text = text.replace("[[%s_%d]]" % (family, i), item)
+        return text
+
+    def _retry_with_plain_units(self, sent: str, page_refs: List[str],
+                                units: List[str], formulas: List[str],
+                                references: List[str],
+                                is_heading: bool = False) -> Optional[str]:
+        """Birim belirteci düşünce tek kurtarma isteği; tutmazsa None.
+
+        Model yalnız ``[[UNIT_n]]`` belirteçlerini düşürdüyse aynı korumalı
+        metin, birimler düz metin olarak ("600 km") modele BİR kez daha
+        gider. Uzunluktan bağımsız tek istektir (toplu yolların ölçekli
+        üretim sınırıyla); kurtarma kurtarmayı tetiklemez. Sonuç ancak şunların
+        hepsi tutarsa kabul edilir, yoksa None döner ve çağıran eski
+        davranışla kaynağı korur:
+
+        * her birim metni çıktıda aynen durur (sayı, ondalık ayırıcı, simge;
+          bkz. ``_UNIT_NEEDLE_PREFIX_RE``) ve kaynaktaki kadar geçer;
+        * öteki korunan belirteçler (formül, atıf, sayfa ayracı) eksiksiz,
+          uydurma aile adlı belirteç yok;
+        * çıktı kaynak dilde kalmamış, açıkça kısalmamış / şişmemiş (üst
+          katmanın denetimleri: ``yerel_kurtarma.kaynak_dilde_kalan``,
+          ``uzunluk_sorunu``);
+        * istek hatasız, cevaplı ve üretim sınırına dayanmadan bitmiş.
+
+        Modelden bağımsızdır: yalnız kaynak / çıktı çiftine bakar. Arka uç
+        tümden kullanılamıyorsa (``BackendUnavailable``) hata yukarı çıkar
+        (normal çeviriyle aynı). Aynı korumalı metin koşu boyunca en çok bir
+        kez denenir; sonucu (kabul edilen çıktı ya da ret) yeniden kullanılır.
+        Sayaçlar (yapılan istekler): ``protected_units_retried`` /
+        ``protected_units_recovered``.
+        """
+        single = getattr(self, "_translate_single", None)
+        if not callable(single) or not isinstance(sent, str) or not units:
+            return None
+        cfg = getattr(self, "config", None)
+        if (getattr(cfg, "target_lang", "tr") or "tr") != "tr":
+            return None   # dil denetimi Türkçe hedefe göredir
+        # İğneler: kaynakta birimin hemen önündeki rakam/ayraç dizisi + birim.
+        needles: Counter = Counter()
+        for i, unit in enumerate(units):
+            token = "[[UNIT_%d]]" % i
+            pos = sent.find(token)
+            if pos < 0:
+                return None
+            prefix = _UNIT_NEEDLE_PREFIX_RE.search(sent[:pos]).group(0)
+            body = r"\s+".join(re.escape(p) for p in (prefix + unit).split())
+            needles[_UNIT_NEEDLE_LEFT + body + _UNIT_NEEDLE_RIGHT] += 1
+        plain = BookTranslator._fill_bracket_tokens(sent, (("UNIT", units),))
+        # Aynı korumalı metin için en çok BİR ek istek (koşu boyunca): üst
+        # katman parçayı yeniden denerse ilk istek belirteci yine düşürür,
+        # kurtarma sonucu (tutan çıktı ya da None) yeniden kullanılır.
+        try:
+            cache = vars(self).setdefault("_unit_retry_results", {})
+        except TypeError:
+            cache = {}
+        key = (plain, bool(is_heading))
+        if key in cache:
+            return cache[key]
+        cache[key] = None
+
+        self.stats["protected_units_retried"] = (
+            self.stats.get("protected_units_retried", 0) + 1)
+        trunc_before = BookTranslator._truncation_count(self)
+        na_before = getattr(self, "_no_answer_events", 0)
+        try:
+            out = single(plain,
+                         self._scale_max_tokens([plain],
+                                                base=MT_OUTPUT_TOKENS_FLOOR),
+                         is_heading=is_heading)
+        except Exception as e:
+            from core.mt_engines.contracts import BackendUnavailable
+            if isinstance(e, BackendUnavailable):
+                cache.pop(key, None)   # istek hiç yapılamadı
+                raise
+            return BookTranslator._unit_retry_rejected(
+                self, "istek hatası (%s)" % type(e).__name__, sent)
+
+        reason = None
+        if not isinstance(out, str) or not out.strip() or out.startswith("[MT_FAIL]"):
+            reason = "boş ya da hatalı çıktı"
+        elif BookTranslator._truncation_count(self) != trunc_before:
+            reason = "üretim sınırına dayandı"
+        elif getattr(self, "_no_answer_events", 0) != na_before:
+            reason = "cevapsız istek"
+        if reason is None:
+            from core.placeholder import bracket_token_problems
+            out = BookTranslator._canonicalize_protected(
+                self, out, page_refs, [], formulas, references)
+            counts = {"PGREF": len(page_refs), "UNIT": 0,
+                      "FORMULA": len(formulas), "REF": len(references)}
+            lost, leaked = bracket_token_problems(out, counts)
+            leaked = [t for t in leaked if t not in plain]
+            if lost or leaked:
+                reason = "korunan belirteç sorunu (%s)" % ", ".join(
+                    (lost + leaked)[:4])
+        if reason is None:
+            for pattern, need in needles.items():
+                if len(re.findall(pattern, out)) < need:
+                    reason = "birim metni aynen yok"
+                    break
+        if reason is None:
+            reason = BookTranslator._unit_retry_language_problem(
+                self, out, plain, page_refs, formulas, references)
+        if reason is not None:
+            return BookTranslator._unit_retry_rejected(self, reason, sent)
+
+        self.stats["protected_units_recovered"] = (
+            self.stats.get("protected_units_recovered", 0) + 1)
+        cache[key] = out
+        if logger:
+            logger.translator(
+                "Birim belirteci düştü; birimler düz metinle bir kez daha "
+                "çevrildi, tuttu: \"%s\"" % plain[:50].replace("\n", " "),
+                "INFO")
+        return out
+
+    def _truncation_count(self) -> int:
+        """Kesilme kayıtlarının sayısı (liste ilk kesilmede kurulur; yoksa 0)."""
+        try:
+            records = vars(self).get("_truncation_records")
+        except TypeError:
+            return 0
+        return len(records) if isinstance(records, list) else 0
+
+    def _unit_retry_language_problem(self, out: str, plain: str,
+                                     page_refs: List[str],
+                                     formulas: List[str],
+                                     references: List[str]) -> Optional[str]:
+        """Kurtarma çıktısı kaynak dilde mi kaldı / kısaldı mı / şişti mi?
+
+        Üst katmanın "tutmadı" kararıyla aynı denetimler
+        (``latex_pipeline.yerel_kurtarma``; cümle dedektörü
+        ``retranslator.is_untranslated_line``). Karşılaştırma belirteçler
+        özgün metne çevrilerek yapılır. Denetim yüklenemezse sonuç kabul
+        edilmez (doğrulanamayan çıktı kaynağın yerine geçmez)."""
+        try:
+            from latex_pipeline import yerel_kurtarma as _yk
+            from latex_pipeline.retranslator import is_untranslated_line
+        except Exception:
+            return "dil denetimi yüklenemedi"
+        groups = (("PGREF", page_refs), ("FORMULA", formulas),
+                  ("REF", references))
+        res = BookTranslator._fill_bracket_tokens(out, groups)
+        src = BookTranslator._fill_bracket_tokens(plain, groups)
+        lang = (getattr(getattr(self, "config", None), "source_lang", "en")
+                or "en")
+
+        def _sentence_left(s: str) -> bool:
+            return is_untranslated_line(
+                s, lang, min_words=_UNIT_RETRY_DETECT_MIN_WORDS,
+                min_length=_UNIT_RETRY_DETECT_MIN_CHARS)
+
+        detail = _yk.kaynak_dilde_kalan(res, src, lang,
+                                        cumle_dedektoru=_sentence_left)
+        if detail is not None:
+            return "kaynak dilde kaldı (%s)" % detail
+        return _yk.uzunluk_sorunu(res, src)
+
+    def _unit_retry_rejected(self, reason: str, sent: str) -> None:
+        """Kurtarma kabul edilmedi: günlüğe yaz, None dön."""
+        if logger:
+            logger.translator(
+                "Birim belirteci kurtarması tutmadı (%s): \"%s\"" % (
+                    reason, (sent or "")[:50].replace("\n", " ")), "DEBUG")
+        return None
 
     # ==================== DOKÜMAN ÇEVİRİSİ ====================
 
@@ -3902,7 +4415,8 @@ class BookTranslator:
         stats["mt_engine"] = self.config.mt_engine
         # Arka uçta hangi sunucu/modelin çevirdiği (MLX yolunda eski değer)
         backend = _active_backend(self)
-        stats["mt_model"] = backend.describe() if backend is not None else self.config.hymt_7b_model
+        stats["mt_model"] = backend.describe() if backend is not None \
+            else BookTranslator._mlx_model_id(self)
 
         return stats
 

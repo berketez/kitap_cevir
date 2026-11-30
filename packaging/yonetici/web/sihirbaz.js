@@ -1082,7 +1082,7 @@
       el("div", { class: "govde yol" }, o.yol_metni),
       el("div", { class: "boyutlar" }, el("span", { class: "boyut" }, o.metin)))));
     const veriKutusu = el("input", { type: "checkbox", id: "kaldir-veri" });
-    // K9 O1: veri/ ile korunan sihirbaz bileşenleri (HY-MT) adıyla ve gerçek
+    // K9 O1: veri/ ile korunan sihirbaz bileşenleri (çeviri modeli) adıyla ve gerçek
     // boyutuyla söylenir; her biri için ayrı "de sil" kutusu (varsayılan: korunur).
     const veride = p.veride_bilesenler || [];
     const bilesenKutulari = veride.map((b) => ({ b, kutu: el("input", { type: "checkbox" }) }));

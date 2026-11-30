@@ -797,16 +797,18 @@ class TestCli7LabelOnlyChapter:
         assert "chapter count" not in qc
         assert code == 0
 
-    def test_arabic_digits_are_dropped_by_2_derle(self, derle_label_book):
-        """Talimatın yasakladığı biçim: sanitizer "Bölüm N" satırını sahte
-        bölüm sayıp siler, QC bölüm kaybı bildirir (kuralın gerekçesi)."""
+    def test_arabic_digit_label_chapters_survive_2_derle(self, derle_label_book):
+        """Arap rakamlı yalın etiket bölümün TEK başlığıysa (ardından gövde
+        metni gelir) silinmez. Eskiden sanitizer "Bölüm N" satırını her
+        durumda sahte bölüm sayıp siliyordu: bölüm başlığı PDF'den düşüyordu.
+        Silinen yalnız Marker'ın gerçek başlıktan önce ürettiği boş etikettir."""
         code, book, qc = derle_label_book("Bölüm 1", "Bölüm 7")
-        assert _chapters(book) == []
-        assert "chapter count" in qc
+        assert _chapters(book) == ["\\chapter{Bölüm 1}", "\\chapter{Bölüm 7}"]
+        assert "chapter count" not in qc
 
     @pytest.mark.parametrize("heading,kept", [
         ("Bölüm VII", True), ("Bölüm II", True), ("Birinci Bölüm", True),
-        ("İkinci Bölüm", True), ("Bölüm 7", False),
+        ("İkinci Bölüm", True), ("Bölüm 7", True),
     ])
     def test_sanitizer_contract_matches_talimat(self, heading, kept):
         tr = f"\\chapter{{{heading}}}\n\n" + _TR

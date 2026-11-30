@@ -52,7 +52,8 @@ GRUP_TURU = "tek_secim"
 MIMARI = "arm64"
 OGE_TURLERI = ("dosya", "tekerlek", "arsiv", "pkg")
 ADIM_TURLERI = ("uv_kur", "tekerlek_kur", "arsiv_ac", "dosya_yerlestir", "tectonic_isit",
-                "mactex_pkg_ac", "tex_algila_sina", "lisans_yaz", "surya_manifest_yaz")
+                "mactex_pkg_ac", "tex_algila_sina", "lisans_yaz", "surya_manifest_yaz",
+                "mlx_nicemle")
 DOGRULAMA_TURLERI = ("python_ice_aktar", "dosyalar_sha", "tex_derle", "komut")
 DAGITIMLAR = ("dmg", "indirilir", "harici_kurulum")
 KOSUL_GENEL_KAPI = "yerel_model_genel_kapi"

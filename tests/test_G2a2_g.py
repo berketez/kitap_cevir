@@ -655,7 +655,11 @@ class TestBaglacParcalari:
         lt = _mock_lt(batch_fn=lambda ts: [lossy(t) for t in ts],
                       single_fn=lambda t, *a, **k: lossy(t), calls=calls)
         out = lt.translate(GROUP_BODY)
-        assert "where" in [c.strip() for c in calls]        # ayrı çeviri
+        # B1 (2026-11-11): tek başına bağlaç modele GİTMEZ ("where" →
+        # "nerede" olgusu); karşılığı tablodan gelir.
+        assert "where" not in [c.strip() for c in calls]
+        assert lt.stats.connective_table_used == 1
+        assert "burada" in _paras(out)
         assert out.count(EQ1) == 1 and out.count(EQ2) == 1
         assert lt.stats.context_group_fallbacks == 1
         assert lt.stats.context_groups == 0
@@ -672,7 +676,11 @@ class TestBaglacParcalari:
                       single_fn=lambda t, *a, **k: swap(t))
         out = lt.translate(CHAIN_BODY)
         assert out.index(EQ1) < out.index(EQ2)
-        assert lt.stats.context_group_fallbacks == 1
+        # B1 (2026-11-11): iki display'li grup tutmayınca önce tek display'li
+        # alt gruplara bölünür (sahte model yalnız iki yer tutucuyu birlikte
+        # görünce sırayı bozuyor); parçaların ayrı çevirisine gerek kalmaz.
+        assert lt.stats.context_groups_split == 1
+        assert lt.stats.context_group_fallbacks == 0
 
     def test_sirali_yol_da_baglamla_cevirir(self):
         """Toplu paragraf yolu çökerse _translate_paragraphs_sequential."""
@@ -689,10 +697,17 @@ class TestBaglacParcalari:
         assert lt.stats.context_groups == 1
 
     def test_tam_cumle_ve_uzun_paragraf_birlesmez(self):
+        # A3 (2026-10-17, kalem 5): uzun giriş paragrafı, display'den sonra
+        # KÜÇÜK harfle başlayan devam paragrafı ("is the total pull …")
+        # varsa artık grup kurar — devam modele tek başına gidip askıda
+        # çevriliyordu (bkz. tests/test_A3_yerel_zincir_20261017.py,
+        # TestBaglamGrubuUzunGiris). Bu test devamı YENİ cümleyle (büyük
+        # harf) başlayan durumu korur: uzun paragraf birleşmez.
         calls = []
         lt = _mock_lt(calls=calls)
+        new_sentence = "The total pull acts on the body from all the other bodies."
         body = ("Thus the result follows.\n\n" + EQ1 + "\n\n" + LONG_LEAD + "\n\n"
-                + EQ2 + "\n\n" + TAIL + "\n")
+                + EQ2 + "\n\n" + new_sentence + "\n")
         lt.translate(body)
         assert not any("<<LATEX_" in c and "result follows" in c for c in calls)
         assert not any(c.startswith(LONG_LEAD + " <<LATEX_") for c in calls)

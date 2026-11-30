@@ -284,6 +284,8 @@ def model_agirligi(uygulama: Path, kosul: Mapping[str, Any],
     ``discovery`` model klasöründe (alt klasöre inmeden) desene uyan dosyaları
     toplar; burada da yalnız ilk uyan öğeyle aynı klasördekiler sayılır.
     Öğelerden hesaplanamazsa ``kosul["agirlik_bayt"]``; o da yoksa None.
+    ``indirilen/`` altındaki geçici öğeler sayılmaz (B5: nicemli bileşenin bf16
+    kaynağı modelin ağırlığı değildir; ağırlık ``agirlik_bayt`` ayak izidir).
     """
     beyan = kosul.get("agirlik_bayt")
     beyan = beyan if isinstance(beyan, int) and not isinstance(beyan, bool) and beyan > 0 \
@@ -294,7 +296,9 @@ def model_agirligi(uygulama: Path, kosul: Mapping[str, Any],
         toplam = 0
         for oge in bilesen.get("ogeler") or []:
             hedef = PurePosixPath(str(oge.get("hedef", "")))
-            if not fnmatch.fnmatchcase(hedef.name, desen):
+            # B5: indirilen/ altındaki geçici öğe (ör. nicemli bileşenin bf16
+            # kaynağı) uygulamanın ölçeceği model klasöründe durmaz: sayılmaz.
+            if not fnmatch.fnmatchcase(hedef.name, desen) or _gecici_mi(oge):
                 continue
             klasor = hedef.parent if klasor is None else klasor
             if hedef.parent == klasor and isinstance(oge.get("bayt"), int):
@@ -306,6 +310,15 @@ def model_agirligi(uygulama: Path, kosul: Mapping[str, Any],
                                beyan, toplam)
             return toplam
     return beyan
+
+
+def _gecici_mi(oge: Mapping[str, Any]) -> bool:
+    """``manifest.gecici_mi`` (geçicinin tek tanımı; indirilen/ altı)."""
+    try:
+        from . import manifest as _manifest
+    except ImportError:  # düz betik olarak yüklendi
+        import manifest as _manifest  # type: ignore[no-redef]
+    return _manifest.gecici_mi(oge)
 
 
 def kv_sekli(hw_mod, kosul: Mapping[str, Any]):
@@ -340,16 +353,46 @@ def model_uyumu(uygulama: Path, kosul: Mapping[str, Any], *,
     return hw_mod.assess(agirlik, kv_sekli(hw_mod, kosul), mode=hw_mod.MODE_BATCHED, hw=hw)
 
 
+def _model_klasor_adi(bilesen: Optional[Mapping[str, Any]]) -> str:
+    """Model bileşeninin ``models/`` altındaki klasör adı (öğelerin ``hedef``inden); yoksa ""."""
+    for oge in (bilesen or {}).get("ogeler") or ():
+        parcalar = Path(str(oge.get("hedef") or "")).parts
+        if "models" in parcalar[:-1]:
+            sira = parcalar.index("models")
+            if sira + 1 < len(parcalar) - 1:
+                return parcalar[sira + 1]
+    return ""
+
+
+def _kucuk_surum_ipucu(uygulama: Path, kosul: Mapping[str, Any],
+                       bilesen: Optional[Mapping[str, Any]], hw_mod, hw) -> str:
+    """Tam model sığmıyorsa core'un küçük sürüm önerisi (metin core'da; yoksa boş)."""
+    klasor = _model_klasor_adi(bilesen)
+    if not klasor:
+        return ""
+    try:
+        with _ICE_AKTARMA_KILIDI:
+            core_hardware(uygulama)
+            kesif = importlib.import_module("core.mt_engines.discovery")
+        oner = getattr(kesif, "smaller_variant_note", None)
+        if oner is None:
+            return ""
+        return str(oner(klasor, kosul.get("config"), kv_sekli(hw_mod, kosul), hw))
+    except Exception as exc:  # noqa: BLE001 — öneri yalnız ek satır; yoksa gösterilmez
+        logger.warning("küçük sürüm önerisi alınamadı: %s", exc)
+        return ""
+
+
 def bilesen_kapisi(uygulama: Path, donanim_kosulu: Any, hw=None, *,
                    bilesen: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Bileşenin donanım hükmü: ``{"secilebilir", "neden", "uyari", "ipucu", "bilgi"}``.
 
     ``donanim_kosulu`` manifestteki alan: None, tek koşul ya da koşul listesi
-    (HY-MT: ``model_sigar`` + ``yerel_model_genel_kapi``). Genel kapı önce
+    (çeviri modeli Hy-MT2: ``model_sigar`` + ``yerel_model_genel_kapi``). Genel kapı önce
     değerlendirilir; ilk kapalı koşul hükmü verir. İletiler core.hardware'dan:
 
     - genel kapı kapalı: ``MSG_HW_TOO_SMALL`` (+ ``MODEL_HW_TEX_HINT`` ipucu);
-    - model sığmıyor: ``too_big_message``;
+    - model sığmıyor: ``too_big_message`` (+ varsa core'un küçük sürüm önerisi ipucu);
     - model sığıyor: ``bilgi`` = "Bu Mac'e sığar: gerekli ~X GB, kullanılabilir Y GB."
 
     ``bilesen`` verilirse model ağırlığı öğelerden hesaplanır (``model_agirligi``).
@@ -382,7 +425,8 @@ def bilesen_kapisi(uygulama: Path, donanim_kosulu: Any, hw=None, *,
                 sonuc["uyari"] = sonuc["uyari"] or MSG_AGIRLIK_YOK
                 continue
             if uyum.fits is False:
-                sonuc.update(secilebilir=False, neden=hw_mod.too_big_message(uyum))
+                sonuc.update(secilebilir=False, neden=hw_mod.too_big_message(uyum),
+                             ipucu=_kucuk_surum_ipucu(uygulama, kosul, bilesen, hw_mod, hw))
                 return sonuc
             if uyum.fits is True:
                 sonuc["bilgi"] = MSG_SIGAR.format(

@@ -1,9 +1,14 @@
 """K1 — çeviri belleği model başına ayrı (KARARLAR 8, 25 Eylül 2026).
 
-- Varsayılan motor (``registry.DEFAULT_ENGINE``, HY-MT 7B) bugünkü proje
+- HY-MT 1.5 (``registry.MEMORY_LEGACY_ENGINE``, hymt-7b) bugünkü proje
   anahtarını AYNEN kullanır: mevcut kayıtlar HY-MT'ye ait kalır, taşınmaz.
-- Diğer motorlar ``"<proje>@<motor kimliği>"`` havuzunu kullanır (tek
-  yardımcı: ``core.memory.memory_project_key``).
+  17 Ekim 2026 (A1): varsayılan motor Hy-MT2 oldu; çevirmenin anahtarı
+  (``core.translator._memory_pool_key``) eksiz anahtarı varsayılan motora
+  DEĞİL HY-MT 1.5'e verir (Hy-MT2 ``"<proje>@hymt2-7b"``).
+- Diğer motorlar ``"<proje>@<motor kimliği>"`` havuzunu kullanır.
+  ``TestAnahtar`` ``core.memory.memory_project_key``'in (dosya değişmedi,
+  "varsayılan motor eksiz" kuralı) davranışını denetler (kural 17 Ekim
+  2026'da ``registry.MEMORY_LEGACY_ENGINE`` ile güncellendi).
 - İki motor aynı metni çevirir -> birbirinin kaydını görmez; hymt-7b eski
   kaydı görür.
 
@@ -31,8 +36,13 @@ SOURCE = "The weather is nice today."
 # Yardımcı fonksiyon (tek kaynak)
 # ---------------------------------------------------------------------------
 class TestAnahtar:
-    def test_varsayilan_motor_bugunku_anahtar(self):
-        assert memory_project_key(PROJECT, registry.DEFAULT_ENGINE) == PROJECT
+    def test_hymt15_bugunku_anahtar(self):
+        assert memory_project_key(PROJECT, registry.MEMORY_LEGACY_ENGINE) == PROJECT
+
+    def test_varsayilan_hymt2_ayri_havuz(self):
+        # A1 (17 Ekim 2026): varsayılan motor Hy-MT2, HY-MT 1.5 kayıtlarını görmez
+        assert memory_project_key(PROJECT, registry.DEFAULT_ENGINE) == \
+            f"{PROJECT}@{registry.DEFAULT_ENGINE}"
 
     def test_diger_motor_ayri_havuz(self):
         assert memory_project_key(PROJECT, "ollama:qwen3:8b") == f"{PROJECT}@ollama:qwen3:8b"
@@ -43,16 +53,16 @@ class TestAnahtar:
         assert memory_project_key(PROJECT, engine) == PROJECT
 
     def test_proje_adi_yoksa_default(self):
-        assert memory_project_key(None, registry.DEFAULT_ENGINE) == "default"
+        assert memory_project_key(None, registry.MEMORY_LEGACY_ENGINE) == "default"
         assert memory_project_key("", "mlx:qwen3-8b-mlx") == "default@mlx:qwen3-8b-mlx"
 
     def test_bosluk_kirpilir(self):
-        assert memory_project_key(PROJECT, f" {registry.DEFAULT_ENGINE} ") == PROJECT
+        assert memory_project_key(PROJECT, f" {registry.MEMORY_LEGACY_ENGINE} ") == PROJECT
 
-    def test_varsayilan_registryden_okunur(self, monkeypatch):
-        # Tek kaynak: sabit kopyalanmaz, çağrı anında registry.DEFAULT_ENGINE okunur.
-        monkeypatch.setattr(registry, "DEFAULT_ENGINE", "baska-varsayilan")
-        assert memory_project_key(PROJECT, "baska-varsayilan") == PROJECT
+    def test_eski_motor_registryden_okunur(self, monkeypatch):
+        # Tek kaynak: sabit kopyalanmaz, çağrı anında registry.MEMORY_LEGACY_ENGINE okunur.
+        monkeypatch.setattr(registry, "MEMORY_LEGACY_ENGINE", "baska-eski")
+        assert memory_project_key(PROJECT, "baska-eski") == PROJECT
         assert memory_project_key(PROJECT, "hymt-7b") == f"{PROJECT}@hymt-7b"
 
 
@@ -76,7 +86,7 @@ class TestInitMemory:
         db = tmp_path / "tm.db"
         with TranslationMemory(db_path=str(db), project_name=PROJECT) as old:
             assert old.add(SOURCE, "Bugün hava güzel.")          # bugünkü (HY-MT) kayıt
-        bt = _skeleton_with_memory(registry.DEFAULT_ENGINE, db)
+        bt = _skeleton_with_memory(registry.MEMORY_LEGACY_ENGINE, db)
         assert bt.memory.project_name == PROJECT
         assert bt.memory.get(SOURCE)["target_text"] == "Bugün hava güzel."
         bt.memory.close()
@@ -168,7 +178,7 @@ class TestIkiMotor:
         bt_a.memory.close()
         # hymt-7b (model yüklemeden, yalnız bellek) eski kaydını AYNEN görür;
         # A'nın kaydı ona karışmaz
-        bt_h = _skeleton_with_memory(registry.DEFAULT_ENGINE, db)
+        bt_h = _skeleton_with_memory(registry.MEMORY_LEGACY_ENGINE, db)
         assert bt_h.memory.get(SOURCE)["target_text"] == "HY-MT: bugün hava güzel."
         assert bt_h.memory.get_stats()["by_project"][PROJECT] == 1
         bt_h.memory.close()

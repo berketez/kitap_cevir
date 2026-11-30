@@ -25,9 +25,11 @@ import difflib
 import hashlib
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
+from config.defaults import QC_MIN_SCORE
 # Modül sabiti TAM listedir (Yol B sözleşmesi — testler/dış çağıranlar
 # bunu doğrular); manuel modda MT-only alt küme çalışma anında ÇIKARILIR.
 from latex_pipeline.patterns import ALL_PROMPT_LEAK_PATTERNS as PROMPT_LEAK_PATTERNS
@@ -42,6 +44,7 @@ from latex_pipeline.qc_engine import (
 # F25: kısa ASCII taban filtresinden geçen Türkçe işlev sözcüklerini
 # ("bir", "bu", "ile", ...) elemek için tek kaynak — kopyalanmaz.
 from latex_pipeline.qc_engine import _TURKISH_COMMON_WORDS
+from latex_pipeline.qc_engine import _LossContext
 # R6a: '$' / '$$' okuma kuralının tek kaynağı (sanitizer stash'i de bunu kullanır).
 from latex_pipeline.sanitizer import dollar_math_spans
 
@@ -150,7 +153,9 @@ def _join_math_scripts(first: str, second: str) -> str:
 
 DEFAULT_MAX_ITERATIONS = 5
 MIN_SCORE_GAIN = 0.5
-DEFAULT_MIN_QC_SCORE = 90.0  # Minimum acceptable score from config
+# Eşiğin tek kaynağı config.defaults.QC_MIN_SCORE (B2, 2026-11-11); ad
+# geriye dönük uyumluluk için korunur.
+DEFAULT_MIN_QC_SCORE = QC_MIN_SCORE
 
 # ---------------------------------------------------------------------------
 # Math environment detection -- used to protect math from edits
@@ -396,6 +401,39 @@ def _safe_sub(
     return result, changes
 
 
+_GLOSS_STASH_TOKEN_RE = re.compile(r"__GLOSSSTASH_(\d+)__")
+
+
+def _stash_satir_bulucu(stashed: str, stash: List[str]) -> Callable[[int], int]:
+    """``_protect_math_zones`` ile saklanmış metindeki bir konumun özgün
+    metindeki satır indeksini (0 tabanlı) veren işlev.
+
+    Saklanan parça (display matematik, ortam) birden çok satır olabilir;
+    belirteç tek satırdır. Her belirtecin özgün satır sonu sayısı (iç içe
+    belirteçler dahil; iç belirtecin indisi her zaman küçüktür) toplanır.
+    """
+    satir_sonu: List[int] = []
+    for parca in stash:
+        satir_sonu.append(parca.count("\n") + sum(
+            satir_sonu[int(i)] for i in _GLOSS_STASH_TOKEN_RE.findall(parca)
+            if int(i) < len(satir_sonu)))
+    bitisler: List[int] = []
+    ek: List[int] = []
+    toplam = 0
+    for m in _GLOSS_STASH_TOKEN_RE.finditer(stashed):
+        idx = int(m.group(1))
+        toplam += satir_sonu[idx] if idx < len(satir_sonu) else 0
+        bitisler.append(m.end())
+        ek.append(toplam)
+    yeni_satirlar = [m.start() for m in re.finditer("\n", stashed)]
+
+    def _bul(pos: int) -> int:
+        i = bisect.bisect_right(bitisler, pos) - 1
+        return (bisect.bisect_left(yeni_satirlar, pos)
+                + (ek[i] if i >= 0 else 0))
+    return _bul
+
+
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
@@ -423,6 +461,17 @@ class AutoFixReport:
     met_threshold: bool = False  # True if final_score >= min_qc_score
     fixes: List[FixResult] = field(default_factory=list)
     remaining_issues: List[QCIssue] = field(default_factory=list)
+    # B2 (2026-11-11): AutoFix sessizce içerik silmez.
+    # Kaynaktan kanıtla geri yüklenen yer tutucu sayısı.
+    restored_placeholders: int = 0
+    # Geri yüklenemeyen ve SİLİNMEYEN yer tutucular: (satır, metin). Gövdede
+    # dururlar; QC onları kayıp sayar ve kayıpsızlık kapısı düşer.
+    unrestored_placeholders: List[Tuple[int, str]] = field(default_factory=list)
+    # Koşunun gövdeden sildiği parçalar: (girdi gövdesindeki satır, silinen
+    # metin) ve toplam silinen karakter (boşluk hariç). Sızıntı, yineleme,
+    # biçim artığı temizlikleri buraya düşer; içerik kaybını QC ölçer.
+    deleted_segments: List[Tuple[int, str]] = field(default_factory=list)
+    deleted_chars: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -517,8 +566,44 @@ _PLACEHOLDER_ORPHAN_PATTERNS: List[re.Pattern] = [
     re.compile(r"\u00ab[A-Z]+[\u2080-\u2089]+\s*>{1,2}"),
 ]
 
-# For @...@@ we keep the inner text, for others we delete entirely
+# For @...@@ we keep the inner text. B2 (2026-11-11): ötekiler artık
+# SİLİNMEZ; kaynaktan geri yüklenir ya da yerinde bırakılır
+# (bkz. AutoFixer._restore_placeholders).
 _ATAT_PATTERN = re.compile(r"@([^@\n]{1,60})@@")
+
+# Yer tutucunun korumuş olabileceği kaynak öğeleri: satır içi matematik ve
+# atıf/başvuru/adres komutları. Geri yükleme yalnız bunlarla yapılır.
+_PROTECTED_MATH_RE = re.compile(
+    r"(?<![\\$])\$(?!\$)(?:\\.|[^$\\\n])+?\$(?!\$)|\\\(.+?\\\)")
+_PROTECTED_REF_RE = re.compile(
+    r"\\(?:cite[a-zA-Z]*\*?(?:\[[^\]]*\])*|(?:eq|page|auto|c|C)?ref\*?|url)"
+    r"\{[^{}]*\}")
+# Yer tutucu türü -> geri yüklenebilecek öğe sınıfı ("math", "ref", "any").
+# Listede olmayan tür (UNIT/BIRIM: düz metin birim, TERM, NER ...) kaynaktaki
+# korunan öğelerle eşlenemez; geri yüklenmez, yerinde kalır.
+_PLACEHOLDER_KIND_PREFIXES: Tuple[Tuple[str, str], ...] = (
+    ("LATEX", "any"), ("CMD", "any"), ("RT", "any"),
+    ("FORM", "math"), ("MATH", "math"), ("EQ", "math"), ("DENK", "math"),
+    ("REF", "ref"), ("PGREF", "ref"), ("CITE", "ref"), ("ATIF", "ref"),
+    ("URL", "ref"),
+)
+# Yer tutucu bulguları (öteki onarıcılardan önce işlenir).
+_PLACEHOLDER_CHECKS = frozenset({
+    "placeholder_orphans", "placeholder_orphan", "stash_placeholder_orphan",
+})
+_PLACEHOLDER_NAME_RE = re.compile(r"([A-ZÇĞİÖŞÜ]+)[_\s]*([\d\u2080-\u2089]+)")
+_SUBSCRIPT_DIGITS = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+# Silme dökümünde tek parça olarak saklanan en uzun metin (karakter) ve
+# dökümde tutulan en çok parça (kalanı yalnız sayılır).
+_DELETED_SEGMENT_MAX_CHARS = 200
+_DELETED_SEGMENTS_MAX = 200
+# Bir satır yeniden yazılırken en az bu kadar karakter kısaldıysa silme
+# dökümüne girer (boşluk ve noktalama düzeltmeleri silme değildir).
+_DELETED_MIN_SHRINK_CHARS = 12
+# Taşınmış + hafifçe düzeltilmiş satırı tanıma: satırın baş/son anahtarının
+# boyu (boşluksuz karakter) ve en az benzerlik oranı.
+_DELETED_EDGE_KEY_CHARS = 16
+_DELETED_MOVED_SIMILARITY = 0.8
 
 
 # ---------------------------------------------------------------------------
@@ -667,6 +752,8 @@ class AutoFixer:
         current = translated_body
         prev_fix_hash: str | None = None
         self._source_body = source_body
+        # B2: bu koşunun yer tutucu sayaçları (bkz. _restore_placeholders).
+        self._unrestored = {}
 
         # Get initial score
         # A-17 (2026-07-27): iç QC çağrıları manuel bayrağı DÜŞÜRMESİN —
@@ -830,6 +917,31 @@ class AutoFixer:
             # yeniden yazım) tam analiz tekrarı bedavaya gidiyordu.
             final_qc2 = self.qc_engine.analyze(current, source_body, manual_translation=self.manual_translation)
             report.final_score = final_qc2.score
+
+        # B2 (2026-11-11): sessiz silme yok. Geri yüklenen/yüklenemeyen yer
+        # tutucular ve koşunun gövdeden sildiği her parça rapora yazılır.
+        report.restored_placeholders = sum(
+            1 for f in report.fixes if f.method == "restore_from_source")
+        report.unrestored_placeholders = sorted(
+            (line, text) for text, line in self._unrestored.items()
+            if text in current)
+        report.deleted_segments, report.deleted_chars = self._deleted_segments(
+            translated_body, current)
+        if report.unrestored_placeholders:
+            logger.warning(
+                "AutoFix: %d yer tutucu kaynaktan geri yüklenemedi ve "
+                "SİLİNMEDİ (kayıp sayılır, kapı düşer): %s",
+                len(report.unrestored_placeholders),
+                ", ".join(f"L{line} {text}" for line, text
+                          in report.unrestored_placeholders[:8]),
+            )
+        if report.deleted_segments:
+            logger.info(
+                "AutoFix silme dökümü: %d parça, %d karakter (boşluk hariç).",
+                len(report.deleted_segments), report.deleted_chars,
+            )
+            for line, text in report.deleted_segments[:10]:
+                logger.info("  silindi L%d: %s", line, text[:120])
 
         # Determine if minimum QC score threshold is met
         report.min_qc_score = self.min_qc_score
@@ -1049,15 +1161,110 @@ class AutoFixer:
             body, wt_fixes = self._apply_wrong_translation_map_always(body)
             fixes.extend(wt_fixes)
 
+        # 6. C3 (B-14, 2026-11-11; dalga A önerisi A2/oneri.patch): Türkçe
+        # yüzde yazımı ("37 \\%" -> "\\%37"). Belirlenimci; yalnız yerel
+        # model yolunda (TeX yolunda çevirmen otoriter, QC'nin LOW bulgusu
+        # ona gösterilir).
+        pct_fixes: List[FixResult] = []
+        if not self.manual_translation:
+            body, pct_fixes = self._fix_turkish_percent(body)
+            fixes.extend(pct_fixes)
+
         if fixes:
             logger.info(
                 "Structural fixes: %d heading charset + %d header artifacts "
-                "+ %d markdown/href + %d tabular + %d wrong_translation.",
+                "+ %d markdown/href + %d tabular + %d wrong_translation "
+                "+ %d Türkçe yüzde.",
                 len(heading_fixes), len(header_fixes),
                 len(md_fixes), len(tab_fixes), len(wt_fixes),
+                len(pct_fixes),
             )
 
         return body, fixes
+
+    def _fix_turkish_percent(self, body: str) -> Tuple[str, List[FixResult]]:
+        """Sayıdan sonra gelen yüzde işaretini sayının önüne al (TDK:
+        "\\%37", "\\%10-20", "\\%37,5"; B-14).
+
+        Desen ve maskeler QC ile ortaktır (``QCEngine._TR_PERCENT_AFTER_RE``,
+        ``_blank_math_spans``, kod bağımsız değişkeni ve satır içi
+        ``\\verb``). Atlananlar: matematik, tablo ortamı, kod ve verbatim
+        blokları, yorum satırları. Sayı ve metin değişmez, yalnız işaretin
+        yeri; aradaki boşluk ya da ince boşluk (``~``, ``\\,``) kalkar.
+        """
+        from latex_pipeline.qc_engine import (
+            QCEngine, _CODE_LIKE_ARG_RE, _VERB_INLINE_RE, _blank_math_spans)
+        pat = QCEngine._TR_PERCENT_AFTER_RE
+        fixes: List[FixResult] = []
+
+        def _one(text: str) -> str:
+            if "\\%" not in text:
+                return text
+            lines = text.split("\n")
+            tab = _build_tabular_line_set(lines)
+            code = (self.qc_engine or QCEngine())._find_code_env_lines(lines)
+            for i, line in enumerate(lines):
+                if (i in tab or (i + 1) in code or "\\%" not in line
+                        or line.lstrip().startswith("%")):
+                    continue
+
+                def _blank(m: "re.Match") -> str:
+                    return " " * len(m.group(0))
+
+                masked = _blank_math_spans(_VERB_INLINE_RE.sub(
+                    _blank, _CODE_LIKE_ARG_RE.sub(_blank, line)))
+                hits = list(pat.finditer(masked))
+                if not hits:
+                    continue
+                out: List[str] = []
+                pos = 0
+                for m in hits:
+                    bas, sayi = self._yuzde_sayi_basi(
+                        masked, line, m.start(), m.group("num"))
+                    if bas is None or bas < pos:
+                        continue        # biçim belirsiz: dokunulmaz
+                    new = "\\%" + sayi
+                    out.append(line[pos:bas])
+                    out.append(new)
+                    fixes.append(FixResult(
+                        check_name="turkish_naturalness",
+                        line_number=i + 1,
+                        old_text=line[bas:m.end()], new_text=new,
+                        method="regex",
+                    ))
+                    pos = m.end()
+                out.append(line[pos:])
+                lines[i] = "".join(out)
+            return "\n".join(lines)
+
+        return _cleanup_outside_verbatim(body, _one), fixes
+
+    # Yüzde onarımında eşleşmenin SOLU: ortak desen sayının yalnız son
+    # parçasını yakalayabilir. LaTeX aralık çizgisi ("10--20") ve boşlukla
+    # (ya da "~", "\,") gruplanmış binlik ("1 000") bütün sayıdır; işaret
+    # bütününün önüne gelir. Solda başka bir çizgi (eksi, "---") ya da
+    # binlik zinciri olmayan sayı varsa biçim belirsizdir.
+    _PCT_RANGE_LEFT_RE = re.compile(
+        r"(?<![\w.,\\])(\d+(?:[.,]\d+)?)\s*--\s*$")
+    _PCT_THOUSANDS_LEFT_RE = re.compile(
+        r"(?<![\w.,\\])(\d{1,3}(?:(?: |~|\\,)\d{3})*)( |~|\\,)$")
+    _PCT_AMBIGUOUS_LEFT_RE = re.compile(r"(?:[-–—]|\d(?:\s|~|\\,))\s*$")
+
+    def _yuzde_sayi_basi(self, masked: str, line: str, start: int,
+                         num: str) -> Tuple[Optional[int], str]:
+        """Yüzde işaretinin önüne geleceği sayının başı ve yazımı; biçim
+        belirsizse ``(None, "")``."""
+        sol = masked[:start]
+        aralik = self._PCT_RANGE_LEFT_RE.search(sol)
+        if aralik:
+            return aralik.start(), (aralik.group(1) + "--"
+                                    + re.sub(r"\s+", "", num))
+        binlik = self._PCT_THOUSANDS_LEFT_RE.search(sol)
+        if binlik and re.fullmatch(r"\d{3}(?:[.,]\d+)?", num):
+            return binlik.start(), line[binlik.start():start] + num
+        if self._PCT_AMBIGUOUS_LEFT_RE.search(sol):
+            return None, ""
+        return start, re.sub(r"\s+", "", num)
 
     # ------------------------------------------------------------------
     # Structural: markdown / href remnants
@@ -1364,10 +1571,22 @@ class AutoFixer:
             "hallucination",
             "foreign_language_leakage",
             "number_hallucination",
+            # 2026-10-26 (JRD_Kitap_1): kaynağın OCR matematiğini çeviriye
+            # geri sokuyordu ("boyutsuz alanı $p'_{\rm H}$ dışında…"; 31
+            # ifade); çevirmenin bilinçli olarak düzyazıya aldığı OCR artığını
+            # (ПС → "yanma ürünleri") ve PDF'den onardığı formülü bozar.
+            "inline_math_loss",
+            "broken_inline_math",
         }
 
-        # Apply fixes in a stable order with per-category rollback
-        sorted_checks = sorted(by_check.keys())
+        # Apply fixes in a stable order with per-category rollback.
+        # B2 (2026-11-11): yer tutucu geri yükleme ÖNCE koşar. Yetim yer
+        # tutucu, yerine geçtiği öğeyle TAM YERİNDE değiştirilir; alfabetik
+        # sırada önce koşan inline_math_loss eksik formülü sezgisel bir yere
+        # ekliyor, yetim işaret ise gövdede kalıyordu.
+        sorted_checks = sorted(
+            by_check.keys(),
+            key=lambda c: (c not in _PLACEHOLDER_CHECKS, c))
         for ci, check_name in enumerate(sorted_checks):
             if self.manual_translation and check_name in _MANUAL_TRANSLATION_SKIP:
                 logger.info(
@@ -1653,22 +1872,20 @@ class AutoFixer:
                 method="regex",
             ))
 
-        # Remove all other placeholder patterns (delete entirely)
+        # B2 (2026-11-11): öteki yer tutucu kalıpları artık SİLİNMEZ. Yerine
+        # geçtikleri içerik kaynaktan kanıtlanabiliyorsa geri yüklenir;
+        # kanıtlanamıyorsa yer tutucu gövdede kalır (QC kayıp sayar, kapı
+        # düşer). Sessiz silme kaybı rapordan gizliyordu.
+        spans: List[Tuple[int, int]] = []
         for pattern in _PLACEHOLDER_ORPHAN_PATTERNS:
-            # Skip the @...@@ pattern since we already handled it
-            if pattern is _ATAT_PATTERN:
-                continue
-            # Skip patterns that would match inside our already-fixed text
-            body, changes = _safe_sub(pattern, "", body, math_spans)
-            for old, new, pos in changes:
-                line_num = body[:pos].count("\n") + 1
-                fixes.append(FixResult(
-                    check_name="placeholder_orphan",
-                    line_number=line_num,
-                    old_text=old,
-                    new_text="",
-                    method="regex",
-                ))
+            if pattern.pattern == _ATAT_PATTERN.pattern:
+                continue   # @...@@ yukarıda işlendi (içerik korunur)
+            for m in pattern.finditer(body):
+                if not _is_inside_math(m.start(), math_spans):
+                    spans.append((m.start(), m.end()))
+        body, restored = self._restore_placeholders(
+            body, spans, "placeholder_orphan")
+        fixes.extend(restored)
 
         # Clean up extra whitespace from placeholder removal.
         # 2026-07-11 (#15): temizlik verbatim/lstlisting/minted DISINDA
@@ -1680,11 +1897,16 @@ class AutoFixer:
             b = re.sub(r"  +", " ", b)
             return re.sub(r"\n{3,}", "\n\n", b)
 
-        body = _cleanup_outside_verbatim(body, _ws_cleanup)
+        # B2: boşluk temizliği yalnız bir işaret gerçekten KALKTIYSA gerekir
+        # (fazlalık işaret). Yerinde geri yüklemede gövdenin geri kalanı
+        # (girintiler dahil) aynen kalır.
+        if any(f.method == "redundant_marker" for f in fixes):
+            body = _cleanup_outside_verbatim(body, _ws_cleanup)
 
         if fixes:
             logger.info(
-                "Placeholder cleanup: removed %d orphaned artifacts.",
+                "Placeholder cleanup: %d marker(s) resolved (kept text or "
+                "restored from source).",
                 len(fixes),
             )
 
@@ -1939,6 +2161,19 @@ class AutoFixer:
             return False
         if cand == (original or "").strip():
             return False
+        # A5 (2026-10-17): kaynakta olmayan yer tutucu kalıntısı (altı dilde
+        # çevrilmiş adlar dahil: "[[FORMÜLA_0]]", "[[FÓRMULA_0]]",
+        # "[[ФОРМУЛА_0]]"; model özel belirteci; bağlam işareti) ya da
+        # kaybolmuş formül taşıyan aday reddedilir — 5 Ekim gerçek koşusunda
+        # cümle yeniden çevirisi "[[FORMÜLA_0..2]]"yi gövdeye basmıştı.
+        # Geri yükleme haritası çevirmen katmanında; burada yalnız red
+        # (özgün metin kalır, kayıpsız).
+        from latex_pipeline.retranslator import yeniden_ceviri_guvenlik_sorunu
+        sorun = yeniden_ceviri_guvenlik_sorunu(original or "", cand)
+        if sorun is not None:
+            logger.warning("AutoFix: yeniden çeviri reddedildi (%s); özgün "
+                           "metin korundu: %.60s", sorun, original)
+            return False
         # Canonical language detector (lazy import -> no circular dependency).
         from latex_pipeline.retranslator import is_untranslated_line
         try:
@@ -2021,11 +2256,18 @@ class AutoFixer:
         translated_lines = translated_full.strip().split("\n")
         context_before_lines = len(context_before.strip().split("\n")) if context_before.strip() else 0
         context_after_lines = len(context_after.strip().split("\n")) if context_after.strip() else 0
+        target_lines = len(text.strip().split("\n"))
 
         start_idx = context_before_lines
         end_idx = len(translated_lines) - context_after_lines
 
-        if start_idx < end_idx:
+        # A5 (2026-10-17): orta dilim YALNIZ satır yapısı birebir korunduysa
+        # (bağlam + hedef + bağlam satır sayısı aynı) hedefin çevirisidir.
+        # Model satırları birleştirdi/böldüyse dilim bağlamı hedefe katar ya
+        # da hedefi keser (kopya / kayıp) — yeniden çeviri reddedilir
+        # (aşağıdaki son çare: özgün metin, kabul kapısı yankı sayar).
+        if (start_idx < end_idx and len(translated_lines)
+                == context_before_lines + target_lines + context_after_lines):
             # G2a-2 (2026-10-05): satır sayısı sezgiseli işaret kalıntılı
             # satırı da döndürüyordu (bir test kitabının çevirisinde iki yer:
             # "<<><TRANSLATE_END>>", "<<><TRANSLATE_START>>").
@@ -2046,11 +2288,30 @@ class AutoFixer:
     @staticmethod
     def _strip_marker_remnants(text: str) -> str:
         """İstem işareti kalıntısını (bozuk biçimler dahil) temizle ve
-        günlüğe yaz (G2a-2; ölçüt translator.strip_prompt_markers)."""
+        günlüğe yaz (G2a-2; ölçüt translator.strip_prompt_markers).
+
+        A5 (2026-10-17): modelin altı kaynak dilde / Türkçede ÇEVİRDİĞİ
+        bağlam işareti ("<<<ÜBERSETZUNG_ENDE>>>", "<<<TRADUCTION_FIN>>>",
+        "<<<ПЕРЕВОД_КОНЕЦ>>>") de temizlenir (işaret içerik değildir;
+        retranslator.protokol_isareti_deseni)."""
+        from latex_pipeline.retranslator import protokol_isareti_deseni
         from latex_pipeline.translator import strip_prompt_markers
 
         cleaned, found = strip_prompt_markers(text)
+        found = list(found)
+
+        def _sil(m: "re.Match[str]") -> str:
+            found.append(m.group(0).strip())
+            s = m.string
+            sol = s[m.start() - 1] if m.start() > 0 else "\n"
+            sag = s[m.end()] if m.end() < len(s) else "\n"
+            if sol in " \t\n" or sag in " \t\n":
+                return ""
+            return " "
+
+        cleaned = protokol_isareti_deseni().sub(_sil, cleaned)
         if found:
+            cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
             logger.warning("AutoFix: istem işareti kalıntısı temizlendi "
                            "(%d: %s): %.80s", len(found),
                            ", ".join(found[:4]), cleaned)
@@ -2065,6 +2326,12 @@ class AutoFixer:
         """Extract text between start and end markers.
 
         Tries exact match first, then fuzzy match for mangled markers.
+
+        A5 (2026-10-17): bulanık arama işaretin altı kaynak dilde ve
+        Türkçede çevrilmiş biçimini de tanır ("<<<TRADUCTION_DÉBUT>>>",
+        "<<<ÇEVİRİ_SONU>>>", "«TRANSLATE_END»"; fiil ile uç iki sırada).
+        Birden çok başlangıç ya da bitiş adayı varsa hangisinin doğru olduğu
+        bilinemez: None (çağıran yeniden çeviriyi reddeder, kayıpsız).
         """
         # Exact match
         s_idx = text.find(start_marker)
@@ -2073,18 +2340,15 @@ class AutoFixer:
             return text[s_idx + len(start_marker):e_idx]
 
         # Fuzzy: markers might be partially translated
-        # Try regex with flexible whitespace/case
-        pattern = re.compile(
-            r"<{2,3}\s*TRANSLATE[_\s]*START\s*>{2,3}"
-            r"(.*?)"
-            r"<{2,3}\s*TRANSLATE[_\s]*END\s*>{2,3}",
-            re.DOTALL | re.IGNORECASE,
-        )
-        m = pattern.search(text)
-        if m:
-            return m.group(1)
-
-        return None
+        from latex_pipeline.retranslator import protokol_isareti_deseni
+        baslar = list(protokol_isareti_deseni("bas").finditer(text))
+        sonlar = list(protokol_isareti_deseni("son").finditer(text))
+        if len(baslar) != 1 or len(sonlar) != 1:
+            return None
+        bas, son = baslar[0], sonlar[0]
+        if bas.end() > son.start():
+            return None
+        return text[bas.end():son.start()]
 
     # ------------------------------------------------------------------
     # Fix: missing_images
@@ -2378,14 +2642,16 @@ class AutoFixer:
         into ``$A$ $B$``.  This increases TR math count without
         inserting new content.
 
-        Phase 2 -- **Missing math restore** (original logic): For any
-        remaining count deficit, find genuinely missing math expressions
-        and insert them at appropriate positions.
+        Phase 2 -- **Eksik formül raporu**: kalan açık için formül
+        EKLENMEZ. Çevrilmiş cümlede modelin atladığı formülün yeri
+        bilinemez (Türkçe söz dizimi formülü display denklemin öbür yanına
+        taşıyabilir; eski sezgisel ekleme onu ikinci kez basıyordu). Gövde
+        genelinde kaynaktakinden az geçen ifadeler günlüğe yazılır; kayıp
+        kalite denetiminde görünür.
 
         Safety:
         1. EN line must have MORE inline math than TR counterpart
         2. Merged math is only split when the atoms match EN exactly
-        3. Global math count stays within EN +/- 5 tolerance
         """
         fixes: List[FixResult] = []
 
@@ -2526,146 +2792,34 @@ class AutoFixer:
                     en_count = int(m.group(1))
         budget = en_count - new_tr_count if en_count > 0 else target_diff - split_count
 
-        # ==============================================================
-        # PHASE 2: Restore genuinely missing math (original logic)
-        # ==============================================================
-        if budget <= 0:
-            # Splits were enough, no more restoration needed
-            if fixes:
-                body = "\n".join(tr_lines)
-            return body, fixes
-
-        # Build all existing inline math in TR body for dedup checking
-        all_tr_math = set()
-        for line in tr_lines:
-            for expr in self._INLINE_MATH_PAT.findall(line):
-                all_tr_math.add(expr)
-
-        restore_count = 0
-        rejected_count = 0
-        # Ekleme satır sayısını değiştirmez: engelli satırlar bir kez hesaplanır.
-        blocked_tr_lines = _restore_blocked_lines(tr_lines)
-
-        for en_idx, tr_idx in unique_alignment:
-            if budget <= 0:
-                break
-
-            en_line = en_lines[en_idx]
-            tr_line = tr_lines[tr_idx]
-
-            # Skip LaTeX structure lines
-            if re.match(
-                r"^\s*\\(?:begin|end|label|section|chapter|"
-                r"includegraphics|caption)\b",
-                en_line,
-            ):
-                continue
-            # R6c: hedef TR satırı da düzyazı olmalı. Boş satıra eklenen
-            # ifade paragraf ayırıcısını yiyip başıboş bir satır olur
-            # (sentetik fr: paragraf dışında tek başına '$X^{e}$', QC 92->100),
-            # yapı satırına eklenen ifade '\end{itemize} $\cdot$' olur;
-            # tablo/matematik ortamı satırları için bkz. _restore_blocked_lines.
-            line_blocked = bool(
-                not tr_line.strip() or tr_idx in blocked_tr_lines
-                or self._RESTORE_SKIP_TR_LINE_RE.match(tr_line))
-
-            en_math = self._INLINE_MATH_PAT.findall(en_line)
-            if not en_math:
-                continue
-
-            tr_math = self._INLINE_MATH_PAT.findall(tr_line)
-
-            # CONSERVATIVE: Only act if EN has strictly more math
-            if len(en_math) <= len(tr_math):
-                continue
-
-            # Find which EN math expressions are genuinely missing
-            tr_math_multiset = list(tr_math)
-            missing_math = []
-            for expr in en_math:
-                if expr in tr_math_multiset:
-                    tr_math_multiset.remove(expr)  # matched, remove
-                else:
-                    # Verify this expression doesn't already exist
-                    # in the TR line (maybe in different form)
-                    if f"${expr}$" not in tr_line:
-                        missing_math.append(expr)
-
-            if not missing_math:
-                continue
-
-            # Limit insertions per line
-            max_per_line = len(en_math) - len(tr_math)
-            missing_math = missing_math[:max_per_line]
-
-            new_tr_line = tr_line
-            line_restores = 0
-
-            for expr in missing_math:
-                if budget <= 0:
-                    break
-
-                full_expr = f"${expr}$"
-
-                # Double-check: not already in current TR line
-                if full_expr in new_tr_line:
-                    continue
-
-                insertion = self._find_math_insertion_point(
-                    en_line, tr_line, new_tr_line, expr,
-                )
-                # R6c: engelli satır, konumla geri eklenmeye uygun olmayan
-                # parça ya da hizalama kaymasıyla komşu satırda zaten duran
-                # ifade EKLENMEZ. Reddedilen aday yine de açıktan düşülür:
-                # bütçe başka satıra kaydırılırsa asıl eksik olmayan ifadeler
-                # eklenir (farksal 2026-09-25, Rusça bir kitapta yerel model yolu: çevirmenin
-                # '\text{п г}' yazdığı ifadenin '\rm' kopyası).
-                if insertion is not None and (
-                        line_blocked
-                        or not self._is_restorable_math(expr)
-                        or self._present_nearby(full_expr, en_lines, en_idx,
-                                                tr_lines, tr_idx, new_tr_line)):
-                    budget -= 1
-                    rejected_count += 1
-                    continue
-                if insertion is not None:
-                    pos, _ = insertion
-                    new_tr_line = (
-                        new_tr_line[:pos]
-                        + " " + full_expr + " "
-                        + new_tr_line[pos:]
-                    )
-                    restore_count += 1
-                    line_restores += 1
-                    budget -= 1
-
-            if line_restores > 0 and new_tr_line != tr_line:
-                new_tr_line = re.sub(r"  +", " ", new_tr_line)
-                tr_lines[tr_idx] = new_tr_line
-                fixes.append(FixResult(
-                    check_name="inline_math_loss",
-                    line_number=tr_idx + 1,
-                    old_text=tr_line.strip()[:60],
-                    new_text=new_tr_line.strip()[:60],
-                    method="restore",
-                ))
-
-        if restore_count > 0:
-            logger.info(
-                "Inline math recovery: restored %d expressions "
-                "(budget was %d).",
-                restore_count, budget + restore_count + rejected_count,
-            )
-        if rejected_count > 0:
-            logger.info(
-                "Inline math recovery: %d candidate(s) not restored "
-                "(blank/structural/table/math line, baseless script or '&' "
-                "fragment, or already present nearby).",
-                rejected_count,
-            )
-
         if fixes:
-            body = "\n".join(tr_lines)
+            body = body_after_split
+
+        # ==============================================================
+        # PHASE 2: eksik formül EKLENMEZ, günlüğe yazılır
+        # ==============================================================
+        # Eskiden kaynakta "daha çok formül var" diye hizalanan satıra
+        # formül sezgisel bir konuma ekleniyordu. Çevrilmiş cümlede o konum
+        # bilinemez: Türkçe söz dizimi yan cümleyi formülleriyle birlikte
+        # display denklemin öbür yanına taşır, satır hizalaması formülü
+        # "eksik" sanır ve ikinci kez, cümlenin anlamsız bir yerine ekler
+        # (gerçek bir koşuda iki formül iki kez basıldı). Modelin atladığı
+        # içeriği kod kendisi yazmaz: kayıp, kalite denetiminin kayıp
+        # listesinde görünür ve kayıp onarımı paragrafı yeniden çevirtir.
+        # Burada yalnız gövde genelinde kaynaktakinden AZ geçen ifadeler
+        # (yer değiştirmiş olanlar değil) günlüğe yazılır.
+        if budget > 0:
+            eksik = (Counter(self._INLINE_MATH_PAT.findall(self._source_body))
+                     - Counter(self._INLINE_MATH_PAT.findall(body_after_split)))
+            if eksik:
+                logger.warning(
+                    "Satır içi formül: kaynaktakinden az geçen %d ifade "
+                    "çeviriye EKLENMEDİ (konumu bilinemez; kalite denetimi "
+                    "kaybı raporlar): %s",
+                    sum(eksik.values()),
+                    ", ".join(f"${e}$" for e in
+                              list(eksik)[:self._MISSING_MATH_LOG_LIMIT]),
+                )
 
         return body, fixes
 
@@ -2679,6 +2833,9 @@ class AutoFixer:
     _BASELESS_SCRIPT_RE = re.compile(r"\s*(?:\{\s*\}\s*)?[\^_]")
     # R6c: ±3 satırlık pencere (hizalama orantılı; kayma birkaç satırdır).
     _RESTORE_WINDOW = 3
+    # Eklenmeyen eksik formüllerin günlükte gösterilen en çok örnek sayısı
+    # (tamamı kalite denetiminin kayıp listesinde).
+    _MISSING_MATH_LOG_LIMIT = 8
 
     @classmethod
     def _is_restorable_math(cls, expr: str) -> bool:
@@ -2960,6 +3117,21 @@ class AutoFixer:
                             tr = translator_engine.translate_text(sent.strip())
                             if tr and tr.strip() and not self.translator._is_english_sentence(tr):
                                 tr = self.translator._apply_glossary(tr.strip())
+                                # A5 (2026-10-17): bu yol çekirdeği DOĞRUDAN
+                                # çağırır (LaTeX çevirmeninin bekçileri yok).
+                                # Kalıntılı ("[[FORMÜLA_0]]") ya da formülü
+                                # düşmüş çeviri yazılmaz; cümle özgün kalır.
+                                from latex_pipeline.retranslator import (
+                                    yeniden_ceviri_guvenlik_sorunu)
+                                sorun = yeniden_ceviri_guvenlik_sorunu(
+                                    sent.strip(), tr)
+                                if sorun is not None:
+                                    logger.warning(
+                                        "AutoFix: cümle yeniden çevirisi "
+                                        "reddedildi (%s); cümle özgün "
+                                        "kaldı: %.50s", sorun, sent.strip())
+                                    fixed_sentences.append(sent)
+                                    continue
                                 fixed_sentences.append(tr)
                                 any_fixed = True
                                 logger.info(
@@ -4653,95 +4825,278 @@ class AutoFixer:
         issues: List[QCIssue],
         math_spans: List[Tuple[int, int]],
     ) -> Tuple[str, List[FixResult]]:
-        """Remove orphaned stash placeholders (<<REF_N>>, <<TERM_N>>, etc.).
+        """Geri konmamış yer tutucuları (<<REF_N>>, <<FORMEL_N>>, «LATEX₁₂ >>)
+        kaynaktan geri yükle; yüklenemeyeni YERİNDE bırak.
 
-        These placeholders were supposed to be restored by _restore_stash()
-        but weren't.  Since the original content is lost (the stash dict
-        is no longer available at QC/autofix time), the safest action is
-        to remove them entirely rather than leave broken markers in the
-        PDF output.
+        B2 (2026-11-11): eskiden "içerik zaten kayıp" gerekçesiyle
+        siliniyorlardı; kalıntı gövdeden kalkınca son QC kaybı görmüyor,
+        kayıp rapordan kayboluyordu (A2/RAPOR.md, kalem 4). Yer tutucunun
+        yerine geçtiği içerik hizalı kaynak paragrafından kanıtlanabiliyorsa
+        (``_restore_placeholders``) geri yazılır; değilse dokunulmaz: QC onu
+        kayıp sayar ve kayıpsızlık kapısı düşer.
         """
-        fixes: List[FixResult] = []
-        skip_types = {"LATEX"}  # handled by existing placeholder_orphan fix
-
-        new_body = body
-        offset = 0
-
+        skip_types = {"LATEX"}  # _fix_placeholder_orphan'ın işi
+        spans: List[Tuple[int, int]] = []
         for m in self._STASH_ORPHAN_RE.finditer(body):
-            ptype = m.group(1)
-            if ptype in skip_types:
+            if m.group(1) in skip_types:
                 continue
-
-            pos = m.start()
-            if _is_inside_math(pos, math_spans):
+            if _is_inside_math(m.start(), math_spans):
                 continue
+            spans.append((m.start(), m.end()))
+        # MT bazen «LATEX₁₂₇ >> gibi bozuk yer tutucu üretir.
+        for gm in self._GUILLEMET_PLACEHOLDER_RE.finditer(body):
+            if not _is_inside_math(gm.start(), math_spans):
+                spans.append((gm.start(), gm.end()))
 
-            old_text = m.group(0)
-            new_text = ""  # delete the orphan
-
-            line_num = body[:pos].count("\n") + 1
-            fixes.append(FixResult(
-                check_name="stash_placeholder_orphan",
-                line_number=line_num,
-                old_text=old_text,
-                new_text=new_text,
-                method="regex",
-            ))
-
-            start = m.start() + offset
-            end = m.end() + offset
-            new_body = new_body[:start] + new_text + new_body[end:]
-            offset += len(new_text) - len(old_text)
-
+        new_body, fixes = self._restore_placeholders(
+            body, spans, "stash_placeholder_orphan")
         if new_body != body:
             body = new_body
-            # Clean up double spaces left by removal.
-            # F5 (2026-07-28): verbatim stash'i olmadan tum govdeye
-            # uygulaniyordu -- kod bloklarindaki girinti tek bosluga inip
-            # Python ornekleri gecersiz hale geliyordu.
-            body = _cleanup_outside_verbatim(
-                body, lambda b: re.sub(r"  +", " ", b),
-            )
-
-        # --- Guillemet format cleanup ---
-        # MT bazen «LATEX₁₂₇ >> gibi bozuk placeholder uretir
-        guillemet_body = body
-        g_offset = 0
-        for gm in self._GUILLEMET_PLACEHOLDER_RE.finditer(body):
-            g_pos = gm.start()
-            if _is_inside_math(g_pos, math_spans):
-                continue
-
-            g_old = gm.group(0)
-            g_new = ""  # sil
-
-            g_line = body[:g_pos].count("\n") + 1
-            fixes.append(FixResult(
-                check_name="stash_placeholder_orphan",
-                line_number=g_line,
-                old_text=g_old,
-                new_text=g_new,
-                method="guillemet_regex",
-            ))
-
-            g_start = gm.start() + g_offset
-            g_end = gm.end() + g_offset
-            guillemet_body = guillemet_body[:g_start] + g_new + guillemet_body[g_end:]
-            g_offset += len(g_new) - len(g_old)
-
-        if guillemet_body != body:
-            body = guillemet_body
-            body = _cleanup_outside_verbatim(
-                body, lambda b: re.sub(r"  +", " ", b),  # F5
-            )
-
         if fixes:
+            restored = sum(1 for f in fixes
+                           if f.method == "restore_from_source")
             logger.info(
-                "Stash placeholder orphan: removed %d orphan(s).",
-                len(fixes),
+                "Stash placeholder orphan: %d restored from source, %d "
+                "redundant marker(s) removed.",
+                restored, len(fixes) - restored,
             )
-
         return body, fixes
+
+    # ------------------------------------------------------------------
+    # B2 (2026-11-11): yer tutucuyu kaynaktan geri yükleme
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _placeholder_kind(text: str) -> Tuple[str, int]:
+        """Yer tutucunun (tür sınıfı, numara): sınıf ``math``/``ref``/``any``
+        ya da geri yüklenemeyen türlerde boş dizgi; numara yoksa -1."""
+        m = _PLACEHOLDER_NAME_RE.search(text)
+        if not m:
+            return "", -1
+        name = m.group(1)
+        try:
+            index = int(m.group(2).translate(_SUBSCRIPT_DIGITS))
+        except ValueError:
+            index = -1
+        for prefix, kind in _PLACEHOLDER_KIND_PREFIXES:
+            if name.startswith(prefix):
+                return kind, index
+        return "", index
+
+    @staticmethod
+    def _protected_elements(text: str) -> List[Tuple[str, str]]:
+        """Metindeki korunan öğeler, sırayla: ``(sınıf, ham metin)``."""
+        found: List[Tuple[int, str, str]] = []
+        for m in _PROTECTED_MATH_RE.finditer(text):
+            found.append((m.start(), "math", m.group(0)))
+        for m in _PROTECTED_REF_RE.finditer(text):
+            found.append((m.start(), "ref", m.group(0)))
+        found.sort()
+        return [(kind, raw) for _pos, kind, raw in found]
+
+    def _restore_placeholders(
+        self, body: str, spans: List[Tuple[int, int]], check_name: str,
+    ) -> Tuple[str, List[FixResult]]:
+        """*spans*'taki yetim yer tutucuları kaynaktan geri yükle.
+
+        Kanıt kuralı: yetimin bulunduğu çeviri paragrafı ile hizalı kaynak
+        paragrafı karşılaştırılır. Kaynak paragrafındaki korunan öğelerden
+        (satır içi matematik, atıf/başvuru/adres komutu) çeviride EKSİK
+        olanların sayısı, o paragraftaki yetimlerin sayısına eşitse ve
+        sınıfları uyuşuyorsa, yetimler numara sırasıyla eksik öğelere
+        (kaynak sırasıyla) eşlenir: yer tutucular kaynak sırasıyla
+        numaralanır, çeviride yer değiştirseler de numara sırayı taşır.
+        Sayı ya da sınıf tutmuyorsa hiçbirine dokunulmaz. Kaynak yoksa
+        hiçbir şey geri yüklenemez.
+
+        Dönüş: ``(yeni gövde, geri yükleme kayıtları)``. Geri yüklenemeyen
+        yetimler ``self._unrestored`` kümesine yazılır (koşu raporu).
+        """
+        if not spans:
+            return body, []
+        spans = sorted(set(spans))
+        unrestored = self.__dict__.setdefault("_unrestored", {})
+
+        def _keep(items: List[Tuple[int, int]]) -> None:
+            for start, end in items:
+                unrestored[body[start:end]] = body.count("\n", 0, start) + 1
+
+        source = getattr(self, "_source_body", None)
+        if not source or not source.strip():
+            _keep(spans)
+            return body, []
+        tr_lines = body.split("\n")
+        ctx = _LossContext(source.split("\n"), tr_lines)
+        by_bead: Dict[int, List[Tuple[int, int]]] = {}
+        for start, end in spans:
+            line = body.count("\n", 0, start) + 1
+            by_bead.setdefault(ctx.bead_of_tr_line(line), []).append((start, end))
+
+        replacements: List[Tuple[int, int, str]] = []
+        for bead, items in by_bead.items():
+            en_text = ctx.en_raw_window(bead, 0)
+            tr_text = ctx.tr_raw_window(bead, 0)
+            have = Counter("".join(raw.split())
+                           for _k, raw in self._protected_elements(tr_text))
+            missing: List[Tuple[str, str]] = []
+            for kind, raw in self._protected_elements(en_text):
+                key = "".join(raw.split())
+                if have[key] > 0:
+                    have[key] -= 1
+                else:
+                    missing.append((kind, raw))
+            kinds = [self._placeholder_kind(body[a:b]) for a, b in items]
+            if not missing:
+                # Eksik öğe yok. Yetim matematik/atıf türündeyse ve kaynak
+                # paragrafında o sınıftan öğe VARSA (hepsi çeviride duruyor)
+                # işaret fazlalıktır: model yer tutucuyu çoğaltmış ya da
+                # içerik başka yoldan geri gelmiştir. İşaret kalkar (içerik
+                # değil; silme dökümüne düşer). Öteki türlerde ve kaynak
+                # paragrafında o sınıftan öğe yoksa (hizalama kuşkulu)
+                # dokunulmaz.
+                en_kinds = {k for k, _raw in self._protected_elements(en_text)}
+                # Yalnız hizalaması kuşkusuz (1-1) paragrafta: yanlış
+                # hizalanmış bir yetimi "fazlalık" sayıp silmek kaybı gizler.
+                clean_pair = ctx.beads[bead][0] == 1
+                for (start, end), (kind, _idx) in zip(items, kinds):
+                    if (clean_pair and kind in ("math", "ref")
+                            and kind in en_kinds):
+                        replacements.append((start, end, ""))
+                    else:
+                        _keep([(start, end)])
+                continue
+            if (len(missing) != len(items)
+                    or any(not kind for kind, _idx in kinds)):
+                _keep(items)
+                continue
+            # Numara sırası (numarasız olan gövde sırasıyla) = kaynak sırası.
+            order = sorted(range(len(items)),
+                           key=lambda n: (kinds[n][1] < 0, kinds[n][1],
+                                          items[n][0]))
+            if any(kinds[n][0] not in ("any", missing[rank][0])
+                   for rank, n in enumerate(order)):
+                _keep(items)
+                continue
+            for rank, n in enumerate(order):
+                start, end = items[n]
+                replacements.append((start, end, missing[rank][1]))
+
+        if not replacements:
+            return body, []
+        fixes: List[FixResult] = []
+        new_body = body
+        for start, end, new_text in sorted(replacements, reverse=True):
+            fixes.append(FixResult(
+                check_name=check_name,
+                line_number=body.count("\n", 0, start) + 1,
+                old_text=body[start:end],
+                new_text=new_text,
+                method=("restore_from_source" if new_text
+                        else "redundant_marker"),
+            ))
+            if not new_text:
+                # Fazlalık işaret: çevresindeki çift boşluğu da topla.
+                while end < len(new_body) and new_body[end] == " " and (
+                        start == 0 or new_body[start - 1] in " \n"):
+                    end += 1
+            new_body = new_body[:start] + new_text + new_body[end:]
+        fixes.reverse()
+        return new_body, fixes
+
+    @staticmethod
+    def _deleted_segments(before: str, after: str
+                          ) -> Tuple[List[Tuple[int, str]], int]:
+        """*before* -> *after* arasında gövdeden SİLİNEN parçalar.
+
+        Dönüş ``([(satır, metin), ...], silinen karakter)``: bütünüyle
+        kalkan dolu satırlar ve yeniden yazılırken en az
+        ``_DELETED_MIN_SHRINK_CHARS`` karakter kısalan satır grupları
+        (silinen kısım yaklaşık: eski metin). Boşluk farkları sayılmaz.
+        Çıktıda BAŞKA bir yerde aynen duran satır silinmemiş, taşınmıştır
+        (paragraf birleştirme, şeklin yer değiştirmesi): sayılmaz. 386
+        sayfalık Rusça çeviride satır karşılaştırması taşınan üç paragrafı
+        "silinmiş" gösteriyordu.
+        """
+        if before == after:
+            return [], 0
+        a = [ln.rstrip() for ln in before.split("\n")]
+        b = [ln.rstrip() for ln in after.split("\n")]
+        after_flat = "".join(after.split())
+        before_lines = frozenset("".join(ln.split()) for ln in a)
+        # Taşınırken hafifçe düzeltilmiş satır da (boşluk, "\\bar" ->
+        # "\\overline") duruyor sayılır: çıktı satırları baş ve son
+        # parçalarıyla dizinlenir, aday yalnız bunlarla karşılaştırılır.
+        edge = _DELETED_EDGE_KEY_CHARS
+        by_edge: Dict[str, List[str]] = {}
+        for ln in b:
+            flat_b = "".join(ln.split())
+            if len(flat_b) >= 2 * edge:
+                by_edge.setdefault(flat_b[:edge], []).append(flat_b)
+                by_edge.setdefault(flat_b[-edge:], []).append(flat_b)
+
+        def _still_there(line: str, exclude: frozenset = frozenset()) -> bool:
+            """*line* çıktıda duruyor mu (aynen, ya da *exclude* dışındaki
+            bir satırın hafifçe düzeltilmiş hâli olarak)?"""
+            flat = "".join(line.split())
+            if len(flat) < _DELETED_MIN_SHRINK_CHARS:
+                return False
+            if flat in after_flat:
+                return True
+            if len(flat) < 2 * edge:
+                return False
+            for cand in (by_edge.get(flat[:edge], [])
+                         + by_edge.get(flat[-edge:], [])):
+                # Girdide de AYNEN duran çıktı satırı başka bir satırın
+                # karşılığıdır (benzer paragraf); taşınmış sayılmaz.
+                if cand in exclude or cand in before_lines:
+                    continue
+                if (abs(len(cand) - len(flat)) <= len(flat) // 4
+                        and difflib.SequenceMatcher(
+                            None, flat, cand, autojunk=False).ratio()
+                        >= _DELETED_MOVED_SIMILARITY):
+                    return True
+            return False
+
+        out: List[Tuple[int, str]] = []
+        total = 0
+        sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "delete":
+                for k in range(i1, i2):
+                    text = a[k].strip()
+                    if text and not _still_there(text):
+                        total += len("".join(text.split()))
+                        out.append((k + 1, text[:_DELETED_SEGMENT_MAX_CHARS]))
+            elif tag == "replace":
+                # Çıktıda BAŞKA yerde duran (taşınmış; hafifçe düzeltilmiş
+                # olabilir) eski satırlar dışarıda bırakılır; kalanların
+                # bloktaki yeni satırlara göre kısalması sayılır (yerinde
+                # düzenleme: silinen kısım).
+                block_new = frozenset(
+                    "".join(ln.split()) for ln in b[j1:j2])
+                old_lines = [a[k] for k in range(i1, i2)
+                             if a[k].strip()
+                             and not _still_there(a[k], block_new)]
+                if not old_lines:
+                    continue
+                old = "".join("".join(old_lines).split())
+                new = "".join("".join(b[j1:j2]).split())
+                shrink = len(old) - len(new)
+                if shrink >= _DELETED_MIN_SHRINK_CHARS:
+                    total += shrink
+                    gone = AutoFixer._deleted_part(
+                        " ".join(x.strip() for x in old_lines),
+                        " ".join(x.strip() for x in b[j1:j2]))
+                    out.append((i1 + 1, gone[:_DELETED_SEGMENT_MAX_CHARS]))
+        return out[:_DELETED_SEGMENTS_MAX], total
+
+    @staticmethod
+    def _deleted_part(old: str, new: str) -> str:
+        """*old* satırından *new*'e geçerken silinen parça(lar)."""
+        sm = difflib.SequenceMatcher(a=old, b=new, autojunk=False)
+        gone = [old[i1:i2] for tag, i1, i2, _j1, _j2 in sm.get_opcodes()
+                if tag in ("delete", "replace") and old[i1:i2].strip()]
+        return " … ".join(part.strip() for part in gone) or old
 
     # ------------------------------------------------------------------
     # Fix: word_concatenation
@@ -5124,8 +5479,13 @@ class AutoFixer:
         body: str,
         issues: List[QCIssue],
         math_spans: List[Tuple[int, int]],
+        satir_izni: Optional[Callable[[QCIssue, int], bool]] = None,
     ) -> Tuple[str, List[FixResult]]:
         """Fix glossary compliance issues by replacing wrong translations.
+
+        ``satir_izni(issue, satır)`` verilirse bir eşleşme yalnız izin
+        verilen (0 tabanlı, özgün gövdedeki) satırda değiştirilir
+        (``_fix_wrong_translation``: kaynak terim koşulu).
 
         Each QCIssue for glossary_compliance contains metadata with:
         - ``expected``: the correct Turkish translation from the glossary
@@ -5234,6 +5594,16 @@ class AutoFixer:
             # (Turkish-aware; shared with the wrong-translation passes).
             expected_clean = expected.strip()
             _case_preserving_repl = _make_case_preserving_repl(expected_clean)
+            if satir_izni is not None:
+                # Eşleşmenin özgün gövdedeki satırı izinli değilse metin
+                # aynen kalır (_safe_sub değişmeyen eşleşmeyi kaydetmez).
+                _satir_bul = _stash_satir_bulucu(body, _latex_stash)
+
+                def _case_preserving_repl(m, _temel=_case_preserving_repl,
+                                          _issue=issue, _bul=_satir_bul):
+                    if not satir_izni(_issue, _bul(m.start())):
+                        return m.group(0)
+                    return _temel(m)
 
             # Apply replacement. math_spans is intentionally EMPTY here:
             # `body` was already stashed by _protect_math_zones above, so all
@@ -5300,6 +5670,88 @@ class AutoFixer:
         "hipergeçiş parametreleri": "hiperparametreler",
         "geri yayılma": "geri yayılım",
     }
+    # Yukarıdaki her girdi yalnız bir kaynak terimin yanlış karşılığıdır;
+    # aynı Türkçe ifade başka bir terimin doğru karşılığı olabilir ("eylem
+    # fonksiyonu" = action function, "çarpım işareti" = multiplication sign).
+    # Değiştirme ancak bu kaynak terim hizalanan kaynak satırın çevresinde
+    # geçiyorsa yapılır (bkz. _kaynak_terim_izni). Terimler İngilizcedir:
+    # başka kaynak dilde koşul sağlanmaz, metin değişmez.
+    _WRONG_TRANSLATION_SOURCE_TERMS: Dict[str, str] = {
+        "eylem fonksiyonları": "activation function",
+        "eylem fonksiyonu": "activation function",
+        "çarpım işareti": "inner product",
+        "etkileme fonksiyonları": "activation function",
+        "etkileme fonksiyonu": "activation function",
+        "hipergecis parametreleri": "hyper parameter",
+        "hipergeçiş parametreleri": "hyper parameter",
+        "geri yayılma": "back propagation",
+    }
+    # Kaynak terimin aranacağı pencere: hizalanan kaynak satır(lar)ın bu
+    # kadar satır öncesi ve sonrası (hizalama orantılıdır; kayma birkaç
+    # satırdır, paragraf genellikle tek satırdır).
+    _KAYNAK_TERIM_PENCERESI = 3
+    _ISSUE_EN_TERM_RE = re.compile(r"\(EN: '([^']+)'\)")
+
+    @staticmethod
+    def _kaynak_terim_deseni(en_term: str) -> "Optional[re.Pattern]":
+        """Kaynak terimin sözcük sınırlı, büyük/küçük harf duyarsız deseni;
+        sözcükler arasında boşluk, tire ya da hiçbir şey ("back propagation"
+        = "backpropagation" = "back-propagation"), sonda çoğul eki olabilir."""
+        sozcukler = re.findall(r"\w+", en_term or "")
+        if not sozcukler:
+            return None
+        return re.compile(
+            r"(?<!\w)" + r"[\s\-]*".join(re.escape(s) for s in sozcukler)
+            + r"(?:s|es)?(?!\w)", re.IGNORECASE)
+
+    def _kaynak_pencere_metinleri(self, tr_lines: List[str]) -> List[str]:
+        """Her TR satırı için hizalanan kaynak satırların ±pencere metni."""
+        en_lines = (self._source_body or "").split("\n")
+        alt: List[Optional[int]] = [None] * len(tr_lines)
+        ust: List[Optional[int]] = [None] * len(tr_lines)
+        for e, t in self._align_lines(en_lines, tr_lines):
+            alt[t] = e if alt[t] is None else min(alt[t], e)
+            ust[t] = e if ust[t] is None else max(ust[t], e)
+        w = self._KAYNAK_TERIM_PENCERESI
+        pencereler: List[str] = []
+        son = 0
+        for t in range(len(tr_lines)):
+            if alt[t] is None:
+                a = b = son
+            else:
+                a, b = alt[t], ust[t]
+                son = b
+            pencereler.append("\n".join(en_lines[max(0, a - w):b + w + 1]))
+        return pencereler
+
+    def _kaynak_terim_izni(self, body: str):
+        """``izin(en_desen, satır) -> bool``: TR gövdesinin *satır*'ına
+        (0 tabanlı) hizalanan kaynak penceresinde terim geçiyor mu? Pencere
+        metinleri ilk sorguda bir kez kurulur."""
+        tr_lines = body.split("\n")
+        onbellek: List[List[str]] = []
+
+        def _izin(en_desen: "re.Pattern", satir: int) -> bool:
+            if not onbellek:
+                onbellek.append(self._kaynak_pencere_metinleri(tr_lines))
+            pencereler = onbellek[0]
+            return (0 <= satir < len(pencereler)
+                    and en_desen.search(pencereler[satir]) is not None)
+        return _izin
+
+    @staticmethod
+    def _kaynak_kosullu_repl(temel_repl, en_desen: "re.Pattern", metin: str,
+                             izin):
+        """*temel_repl*'i yalnız eşleşmenin satırında kaynak terim varsa
+        uygulayan değiştirici; yoksa eşleşme aynen kalır."""
+        satir_baslari = [0] + [m.end() for m in re.finditer("\n", metin)]
+
+        def _repl(m: "re.Match") -> str:
+            satir = bisect.bisect_right(satir_baslari, m.start()) - 1
+            if not izin(en_desen, satir):
+                return m.group(0)
+            return temel_repl(m)
+        return _repl
 
     def _kitap_secimi_mi(self, ifade: str) -> bool:
         """KARAR 25: kitabın sözlüğü *ifade*yi bir terimin karşılığı olarak
@@ -5328,16 +5780,49 @@ class AutoFixer:
         2. Then, apply the hardcoded _WRONG_TRANSLATION_MAP as a fallback
            for any remaining wrong terms that QC may not have caught or
            whose metadata was unparseable.
+
+        Her iki ad\u0131m da T\u00FCrk\u00E7e bir ifadeyi ba\u015Fka bir T\u00FCrk\u00E7e ifadeyle
+        de\u011Fi\u015Ftirir: yaln\u0131z bulgunun kaynak terimi (QC iletisindeki
+        "(EN: '\u2026')" ya da ``_WRONG_TRANSLATION_SOURCE_TERMS``) hizalanan
+        kaynak sat\u0131r\u0131n \u00E7evresinde ge\u00E7iyorsa. Kaynak yoksa ya da kaynak terim
+        bilinmiyorsa metin de\u011Fi\u015Fmez.
         """
+        if not self._source_body:
+            logger.info("Wrong translation fix: kaynak g\u00F6vde yok, "
+                        "%d bulgu uygulanmad\u0131.", len(issues))
+            return body, []
+
         # Step 1: Use glossary_compliance logic for QC-reported issues
-        body, fixes = self._fix_glossary_compliance(body, issues, math_spans)
+        desenler: Dict[int, "re.Pattern"] = {}
+        uygulanacak: List[QCIssue] = []
+        for issue in issues:
+            m = self._ISSUE_EN_TERM_RE.search(getattr(issue, "message", "") or "")
+            desen = self._kaynak_terim_deseni(m.group(1)) if m else None
+            if desen is None or not desen.search(self._source_body):
+                continue
+            desenler[id(issue)] = desen
+            uygulanacak.append(issue)
+        if len(uygulanacak) < len(issues):
+            logger.info(
+                "Wrong translation fix: kaynak terimi kaynakta ge\u00E7meyen ya da "
+                "bilinmeyen %d bulgu uygulanmad\u0131.",
+                len(issues) - len(uygulanacak))
+        izin = self._kaynak_terim_izni(body)
+        body, fixes = self._fix_glossary_compliance(
+            body, uygulanacak, math_spans,
+            satir_izni=lambda iss, satir: izin(desenler[id(iss)], satir))
 
         # Step 2: Hardcoded fallback map (catches residual wrong terms).
         # _fix_glossary_compliance may have changed the body length, so the
         # incoming math_spans are stale -- recompute them on the current body.
         math_spans = _find_math_spans(body)
+        izin = self._kaynak_terim_izni(body)
         for wrong, correct in self._WRONG_TRANSLATION_MAP.items():
             if self._kitap_secimi_mi(wrong):
+                continue
+            en_desen = self._kaynak_terim_deseni(
+                self._WRONG_TRANSLATION_SOURCE_TERMS.get(wrong, ""))
+            if en_desen is None or not en_desen.search(self._source_body):
                 continue
             escaped = re.escape(wrong)
             pattern = re.compile(
@@ -5348,7 +5833,10 @@ class AutoFixer:
             )
 
             new_body, changes = _safe_sub(
-                pattern, _make_case_preserving_repl(correct), body, math_spans,
+                pattern,
+                self._kaynak_kosullu_repl(
+                    _make_case_preserving_repl(correct), en_desen, body, izin),
+                body, math_spans,
             )
             if changes:
                 body = new_body
@@ -5386,12 +5874,24 @@ class AutoFixer:
         NOTE: The caller (_apply_structural_fixes step 5) gates this on
         ``not self.manual_translation`` so it never rewrites authoritative
         Yol A / agent output (DATA-01/AF-02/QC-N1).
+
+        "Ko\u015Fulsuz" yaln\u0131z QC'den ba\u011F\u0131ms\u0131z demektir: her de\u011Fi\u015Ftirme, girdinin
+        kaynak terimi hizalanan kaynak sat\u0131r\u0131n \u00E7evresinde ge\u00E7iyorsa yap\u0131l\u0131r
+        (``_WRONG_TRANSLATION_SOURCE_TERMS``); kaynak yoksa hi\u00E7bir \u015Fey
+        de\u011Fi\u015Fmez.
         """
         fixes: List[FixResult] = []
+        if not self._source_body:
+            return body, fixes
         math_spans = _find_math_spans(body)
+        izin = self._kaynak_terim_izni(body)
 
         for wrong, correct in self._WRONG_TRANSLATION_MAP.items():
             if self._kitap_secimi_mi(wrong):
+                continue
+            en_desen = self._kaynak_terim_deseni(
+                self._WRONG_TRANSLATION_SOURCE_TERMS.get(wrong, ""))
+            if en_desen is None or not en_desen.search(self._source_body):
                 continue
             escaped = re.escape(wrong)
             pattern = re.compile(
@@ -5402,7 +5902,10 @@ class AutoFixer:
             )
 
             new_body, changes = _safe_sub(
-                pattern, _make_case_preserving_repl(correct), body, math_spans,
+                pattern,
+                self._kaynak_kosullu_repl(
+                    _make_case_preserving_repl(correct), en_desen, body, izin),
+                body, math_spans,
             )
             if changes:
                 body = new_body

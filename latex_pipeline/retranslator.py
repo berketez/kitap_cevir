@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -233,6 +235,551 @@ def _clean_epub_placeholder_hallucinations(text: str, original: str = "") -> str
             )
             return cleaned
     return text
+
+
+# ---------------------------------------------------------------------------
+# A5 (2026-10-17): yer tutucu güvenliği — çevrilmiş ad biçimleri ve kalıntı
+# ---------------------------------------------------------------------------
+# Kanıt (gerçek model koşusu, 5 Ekim): retranslator <<RT_n>>'yi iki satırda
+# yitirdi, satır geri alındı; AutoFix'in cümle yeniden çevirisi
+# "[[FORMÜLA_0..2]]" kalıntısını gövdeye bastı (FX3 raporu §0 ek). Model yer
+# tutucunun ADINI kaynak/hedef dile çevirebiliyor (FORMÜLA, FÓRMULA, FORMULE,
+# FORMEL, ФОРМУЛА), harf büyüklüğünü, ayracını («», ‹›, tek <>, [[ ]]) ve
+# rakamlarını (₀, ０) bozabiliyor. Kural (kayıpsızlık):
+#   * KENDİ yer tutucumuz (retranslator <<RT_n>> / <<RTENV_n>>, başlık yolu
+#     <<LATEX_n>>) bu biçimlerden birinde TEK adayla bulunursa kanonik biçime
+#     döner ve geri yüklenir (:func:`yer_tutuculari_kanonik_yap`);
+#   * bulunamazsa, birden çok aday varsa ya da sonuçta kaynakta olmayan bir
+#     yer tutucu kalıntısı (:func:`yer_tutucu_kalintilari`) ya da kaybolmuş
+#     formül (:func:`matematik_kaybi`) varsa yeniden çeviri REDDEDİLİR, özgün
+#     metin kalır. Çıktıya hiçbir yer tutucu yazılmaz.
+# AutoFix aynı ölçütleri kabul kapısında kullanır (autofix.py).
+
+#: Yer tutucu ailelerinin ad anahtarları (:func:`_ad_anahtari` ile indirgenmiş:
+#: küçük harf, aksansız, Kiril harfleri Latin harfine çevrilmiş). Altı kaynak
+#: dil (en, de, fr, es, it, ru) ve Türkçe; örnek FORMULA: Formül/FORMÜLA (tr),
+#: FORMEL (de), FORMULE (fr), FÓRMULA (es), FORMULA (it), ФОРМУЛА (ru). Yalnız
+#: kendi yer tutucularımız (RT, RTENV, LATEX) geri yüklenir; ötekiler kalıntı
+#: olarak tanınır (haritaları başka katmanda: core/translator.py,
+#: latex_pipeline/translator.py).
+YER_TUTUCU_AILELERI: Dict[str, frozenset] = {
+    "RT": frozenset({"rt"}),
+    "RTENV": frozenset({"rtenv"}),
+    "LATEX": frozenset({"latex", "lateks", "lateh", "latekh"}),
+    "CMD": frozenset({"cmd", "kmd", "komut", "befehl", "commande", "comando",
+                      "komanda"}),
+    "FORMULA": frozenset({"formula", "formul", "formel", "formule",
+                          "formuly"}),
+    "UNIT": frozenset({"unit", "birim", "einheit", "unite", "unidad", "unita",
+                       "edinica"}),
+    "REF": frozenset({"ref", "referans", "verweis", "reference", "referencia",
+                      "rif", "riferimento", "ssylka"}),
+    "PGREF": frozenset({"pgref"}),
+    "TERM": frozenset({"term", "terim", "begriff", "terme", "termino",
+                       "termine", "termin"}),
+}
+_AD_AILESI: Dict[str, str] = {
+    anahtar: aile
+    for aile, anahtarlar in YER_TUTUCU_AILELERI.items()
+    for anahtar in anahtarlar
+}
+
+# Kiril -> Latin (yalnız ad karşılaştırması için; "РТ" -> "rt").
+_KIRIL_LATIN = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "",
+    "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+
+
+def _ad_anahtari(ad: str) -> str:
+    """Yer tutucu adının karşılaştırma anahtarı: küçük harf, aksansız
+    (FÓRMULA -> formula, FORMÜLA -> formula), Kiril harfleri Latin
+    (ФОРМУЛА -> formula), yalnız a-z."""
+    s = (ad or "").replace("ı", "i").replace("İ", "i").casefold()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^a-z]", "", s.translate(_KIRIL_LATIN))
+
+
+# Yer tutucu rakamları: ASCII, alt simge (₀-₉), tam genişlik (０-９).
+_YT_RAKAM = "0-9₀-₉０-９"
+# Açılış / kapanış ayracı: önce BİTİŞİK biçimler ("<<", "«", "[[", "<",
+# "<<<"), sonra boşluklu biçimler ("<< RT_0 >>", "< < LATEX_3 > >"). Boşluk
+# yalnız ayraçla ad arasında ya da çift ayracın iki yarısı arasında kabul
+# edilir: düzyazıdaki ilişki simgesi ("x < <<RT_0>>") ayraca katılmaz.
+_YT_ACIK = (r"\[\[|[<«‹《〈＜]{1,3}"
+            r"|<<[ \t]+|<[ \t]+<[ \t]*|\[\[[ \t]+|[«‹《〈＜][ \t]+")
+_YT_KAPA = (r"\]\]|[>»›》〉＞]{1,3}"
+            r"|[ \t]+>>|[ \t]*>[ \t]+>|[ \t]+\]\]|[ \t]+[»›》〉＞]")
+_YT_ADAYI_RE = re.compile(
+    r"(?P<acik>" + _YT_ACIK + r")?"
+    r"(?<![^\W\d_])(?P<ad>[^\W\d_]+)"
+    r"(?P<ayrac>[ \t _\-‐‑​]*)"
+    r"(?P<no>[" + _YT_RAKAM + r"]+)(?![" + _YT_RAKAM + r"])"
+    r"(?P<kapa>" + _YT_KAPA + r")?"
+)
+
+#: Model özel belirteci (<|extra_0|>, <|eos|>), düşünme etiketi, özel
+#: kullanım alanı karakteri (iç stash belirteçleri U+E100…), NER işareti
+#: (@ad@@). Kaynakta yoksa kalıntıdır.
+_YT_OZEL_RE = re.compile(
+    r"<\|[^|<>\n]{1,40}\|>|</?think>|[\ue000-\uf8ff]+|@[^@\s][^@\n]{0,59}@@")
+
+#: AutoFix bağlam işaretinin (<<<TRANSLATE_START>>> …) fiili altı kaynak
+#: dilde ve Türkçede — model işareti çevirebiliyor: translate / çevir(i) /
+#: übersetzen, Übersetzung / traduire, traduction / traducir, traducción /
+#: tradurre, traduzione / перевод, перевести.
+PROTOKOL_FIIL_DESENI = (r"(?:TRANSLAT\w*|[ÇC]EV[İIı]R\w*|[ÜU]E?BERSETZ\w*"
+                        r"|TRADU\w*|ПЕРЕВ\w*)")
+#: Başlangıç ucu: start, begin / başla, başlangıç / Anfang, Beginn / début /
+#: inicio, comienzo / inizio / начало, старт.
+PROTOKOL_BAS_DESENI = (r"(?:START\w*|BEGIN\w*|BA[ŞS]LA\w*|ANFANG\w*"
+                       r"|D[ÉE]BUT\w*|COMMENCEMENT|INICIO|COMIENZO|INIZIO"
+                       r"|НАЧАЛ\w*|СТАРТ\w*)")
+#: Bitiş ucu: end / son, bitiş, bitir / Ende / fin / fin, final / fine /
+#: конец, окончание.
+PROTOKOL_SON_DESENI = (r"(?:END\w*|SON\w*|B[İIı]T[İIı][ŞSR]\w*|FIN\w*"
+                       r"|КОН[ЕЦ]\w*|ОКОНЧАН\w*)")
+_PROTOKOL_AYRAC = r"[<>«»‹›＜＞]{1,4}"
+_PROTOKOL_DESEN_ONBELLEK: Dict[str, "re.Pattern[str]"] = {}
+
+
+def protokol_isareti_deseni(uc: Optional[str] = None) -> "re.Pattern[str]":
+    """AutoFix bağlam işaretinin (her dilde, her ayraç bozulmasında) deseni.
+
+    *uc*: ``"bas"`` (yalnız başlangıç işareti), ``"son"`` (yalnız bitiş) ya
+    da None (herhangi biri). Fiil ile uç sözcüğü iki sırada da kabul edilir
+    ("TRADUCTION_DÉBUT", "DÉBUT_TRADUCTION"); harf büyüklüğü serbest.
+    """
+    anahtar = uc or ""
+    desen = _PROTOKOL_DESEN_ONBELLEK.get(anahtar)
+    if desen is None:
+        uc_d = {"bas": PROTOKOL_BAS_DESENI,
+                "son": PROTOKOL_SON_DESENI}.get(anahtar, r"\w+")
+        ek = "" if uc else "?"
+        ic = (r"(?:" + PROTOKOL_FIIL_DESENI + r"(?:[ \t_\-]+" + uc_d + r")" + ek
+              + r"|" + uc_d + r"[ \t_\-]+" + PROTOKOL_FIIL_DESENI + r")")
+        desen = re.compile(_PROTOKOL_AYRAC + r"[ \t]*" + ic + r"[ \t]*"
+                           + _PROTOKOL_AYRAC, re.IGNORECASE)
+        _PROTOKOL_DESEN_ONBELLEK[anahtar] = desen
+    return desen
+
+
+def _yt_siniflandir(m: "re.Match[str]") -> Optional[Tuple[object, Optional[str], int]]:
+    """:data:`_YT_ADAYI_RE` eşleşmesi yer tutucu mu? ``(sayım_anahtarı,
+    aile|None, indis)`` ya da None (düz metin: "Formül 2", "H2O").
+
+    Çift ayraç (<<, [[) her adla yer tutucudur; tek ayraç / açılı tırnak
+    ancak bilinen aile adı, alt çizgi ya da BÜYÜK harfli adla; ayraçsız biçim
+    ancak alt çizgi VE (bilinen aile ya da BÜYÜK harfli ad) ile ("RT_0",
+    "FORMULA_2"). LaTeX düzyazısında kaçışsız alt çizgi geçemediği için
+    ayraçsız "AD_n" düz metin olamaz.
+    """
+    ad = m.group("ad")
+    try:
+        indis = int(unicodedata.normalize("NFKD", m.group("no")))
+    except ValueError:
+        return None
+    acik = re.sub(r"\s+", "", m.group("acik") or "")
+    kapa = re.sub(r"\s+", "", m.group("kapa") or "")
+    aile = _AD_AILESI.get(_ad_anahtari(ad))
+    alt_cizgi = "_" in m.group("ayrac")
+    buyuk = len(ad) >= 2 and ad.isupper()
+    if acik.startswith(("<<", "[[")) or kapa.startswith((">>", "]]")):
+        aday = True
+    elif acik or kapa:
+        aday = bool(aile) or alt_cizgi or buyuk
+    else:
+        aday = alt_cizgi and (bool(aile) or buyuk)
+    if not aday:
+        return None
+    sayim = (aile, indis) if aile else re.sub(r"\s+", "", m.group(0)).casefold()
+    return sayim, aile, indis
+
+
+# Satır içi \( … \) matematiği (display \[ … \] ve $…$ core.lang_detect'te).
+_PAREN_MATH_RE = re.compile(r"\\\((?:.|\n)*?\\\)")
+
+
+def _matematik_araliklari(metin: str) -> List[Tuple[int, int]]:
+    """``$…$``, ``$$…$$``, ``\\[…\\]``, ``\\(…\\)`` aralıkları (TeX okuma
+    sırası; core.lang_detect okuyucuları)."""
+    if not metin or ("$" not in metin and "\\" not in metin):
+        return []
+    from core.lang_detect import bracket_display_spans, dollar_math_spans
+    araliklar = [(s, e) for s, e, _d in dollar_math_spans(metin)]
+    araliklar.extend(bracket_display_spans(metin))
+    araliklar.extend((m.start(), m.end()) for m in _PAREN_MATH_RE.finditer(metin))
+    return araliklar
+
+
+def _matematigi_maskele(metin: str) -> str:
+    """Matematik aralıklarını aynı uzunlukta boşlukla örter (kalıntı
+    araması matematiğin içindeki ``a<b_2>c`` gibi dizileri görmesin)."""
+    araliklar = _matematik_araliklari(metin)
+    if not araliklar:
+        return metin
+    karakterler = list(metin)
+    for s, e in araliklar:
+        for i in range(s, e):
+            if karakterler[i] != "\n":
+                karakterler[i] = " "
+    return "".join(karakterler)
+
+
+def _yt_belirtecleri(metin: str) -> List[Tuple[object, str]]:
+    """Metindeki yer tutucu benzeri belirteçler: ``[(sayım_anahtarı, ham)]``
+    (özel belirteç, bağlam işareti, ``<<AD_n>>`` / ``[[AD_n]]`` ailesi)."""
+    if not metin:
+        return []
+    out: List[Tuple[object, str]] = []
+    ortulu = _matematigi_maskele(metin)
+
+    def _ort(m: "re.Match[str]") -> str:
+        return " " * len(m.group(0))
+
+    for desen in (_YT_OZEL_RE, protokol_isareti_deseni()):
+        for m in desen.finditer(ortulu):
+            ham = m.group(0)
+            out.append((re.sub(r"\s+", "", ham).casefold(), ham))
+        ortulu = desen.sub(_ort, ortulu)
+    for m in _YT_ADAYI_RE.finditer(ortulu):
+        sinif = _yt_siniflandir(m)
+        if sinif is not None:
+            out.append((sinif[0], m.group(0).strip()))
+    return out
+
+
+def yer_tutucu_kalintilari(metin: str, kaynak: str = "") -> List[str]:
+    """*metin*'de *kaynak*'ta OLMAYAN yer tutucu kalıntıları (geçiş sırasıyla).
+
+    Tanınanlar: ``<<AD_n>>`` / ``[[AD_n]]`` ailesi her ayraç, harf ve rakam
+    bozulmasıyla ve altı kaynak dilde çevrilmiş adlarla ("[[FÓRMULA_1]]",
+    "«LATEX₁₂₇ >>", "<<РТ_0>>"), ayraçsız ``AD_n``, model özel belirteci
+    (``<|extra_0|>``), iç stash karakteri, AutoFix bağlam işareti (her dilde:
+    "<<<ÜBERSETZUNG_ENDE>>>"). Matematik içi taranmaz. Kaynakta geçen aynı
+    belirteç kaynaktaki sayısı kadar meşru içeriktir (FX3 ilkesi). Boş liste
+    = kalıntı yok.
+    """
+    bulunan = _yt_belirtecleri(metin)
+    if not bulunan:
+        return []
+    izin = Counter(anahtar for anahtar, _ham in _yt_belirtecleri(kaynak or ""))
+    kalan: List[str] = []
+    for anahtar, ham in bulunan:
+        if izin[anahtar] > 0:
+            izin[anahtar] -= 1
+            continue
+        kalan.append(ham)
+    return kalan
+
+
+def _matematik_parcalari(metin: str) -> List[str]:
+    """Matematik parçaları, içleri boşluksuz (karşılaştırma için)."""
+    return [re.sub(r"\s+", "", metin[s:e]) for s, e in _matematik_araliklari(metin)]
+
+
+def matematik_kaybi(kaynak: str, aday: str) -> List[str]:
+    """*kaynak*'taki matematik parçalarından *aday*'da EKSİK kalanlar.
+
+    Parçalar içlerindeki boşluk yok sayılarak karşılaştırılır (``$a + b$``
+    ile ``$a+b$`` aynı); çoklu küme farkıdır (iki kez geçen formülün biri
+    düştüyse görülür). Boş liste = kayıp yok.
+    """
+    kaynak_parcalari = _matematik_parcalari(kaynak or "")
+    if not kaynak_parcalari:
+        return []
+    eksik = Counter(kaynak_parcalari) - Counter(_matematik_parcalari(aday or ""))
+    return sorted(eksik.elements())
+
+
+def yer_tutuculari_kanonik_yap(metin: str, aile: str, adet: int) -> str:
+    """*aile*'nin ``0..adet-1`` indisli yer tutucularının bozuk biçimlerini
+    kanonik ``<<AİLE_n>>`` biçimine döndür (A5).
+
+    Her indis için metinde TEK aday (kanonik biçim dahil) varsa o aday
+    kanonik yazılır; aday yoksa ya da birden çoksa dokunulmaz — çağıranın
+    kesin geri yüklemesi (her belirteç tam bir kez) o durumda yeniden
+    çeviriyi reddeder (kayıpsız; hangi kopyanın doğru olduğu bilinemez).
+    """
+    if not metin or adet <= 0:
+        return metin
+    adaylar: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+    for m in _YT_ADAYI_RE.finditer(metin):
+        sinif = _yt_siniflandir(m)
+        if sinif is None or sinif[1] != aile or not 0 <= sinif[2] < adet:
+            continue
+        adaylar[sinif[2]].append((m.start(), m.end()))
+    degisimler = sorted((yer[0][0], yer[0][1], f"<<{aile}_{indis}>>")
+                        for indis, yer in adaylar.items() if len(yer) == 1)
+    if not degisimler:
+        return metin
+    parcalar: List[str] = []
+    konum = 0
+    for bas, son, kanonik in degisimler:
+        parcalar.append(metin[konum:bas])
+        parcalar.append(kanonik)
+        konum = son
+    parcalar.append(metin[konum:])
+    sonuc = "".join(parcalar)
+    if sonuc != metin:
+        logger.debug("Retranslator: bozuk yer tutucu biçimi kanonik yazıldı "
+                     "(%s): %.80s", aile, metin)
+    return sonuc
+
+
+# B2 (2026-11-11): yeniden çeviri adayının uzunluk sağlaması. Kaynak en az
+# YENIDEN_CEVIRI_UZUNLUK_EN_AZ karakterse aday, kaynağın bu oranlarının
+# dışına çıkamaz: altı yarıda kesilmiş çeviri (model erken durdu), üstü
+# kaynakta olmayan metin (açıklama, yineleme). Oranlar QC'nin paragraf
+# uzunluk penceresiyle aynıdır (29a: 0,3-3,0); kısa metinde oran gürültülü
+# olduğundan sağlama yapılmaz.
+YENIDEN_CEVIRI_UZUNLUK_EN_AZ = 80
+YENIDEN_CEVIRI_ORAN_ALT = 0.3
+YENIDEN_CEVIRI_ORAN_UST = 3.0
+
+# Cümle düzeyi kanıt (kaynak en az YENIDEN_CEVIRI_UZUNLUK_EN_AZ karakter ve
+# en az YENIDEN_CEVIRI_CUMLE_EN_AZ cümle). Türkçe çeviri cümle birleştirir
+# ve böler; cümle sayısı farkı tek başına ret nedeni değildir, oranla
+# birlikte okunur:
+# * aday daha AZ cümleli ve oranı YENIDEN_CEVIRI_CUMLE_EKSIK_ORANI'nın
+#   altında: son cümle(ler) düşmüş;
+# * aday daha ÇOK cümleli ve oranı YENIDEN_CEVIRI_CUMLE_FAZLA_ORANI'nın
+#   üstünde: kaynakta karşılığı olmayan cümle eklenmiş.
+# Ölçüm: saklı gerçek yerel model çevirileri (yaklaşık 1.200 parça, 80+
+# karakter; dört koşu ve üç kaynak dil, ayrıca eski model belleği). Kaynakta
+# 2+ cümle varken daha az cümleli doğru çevirilerin (63) en düşük oranı
+# 0,85; daha çok cümleli doğru çevirilerin en yüksek oranı 1,10 (kaynak tek
+# cümleyken bile 1,38). İki eşik bu sınırların dışında, payla seçildi
+# (0,7 kalite denetiminin "paragraf yarıda kesilmiş" cümle kanıtıyla aynı
+# orandır). Belirgin olmayan ekleme (kısa bir uydurma cümle) uzunlukla
+# meşru bölünmeden ayrılamaz; onu kalite denetiminin kayıp/ekleme
+# denetimi görür.
+YENIDEN_CEVIRI_CUMLE_EN_AZ = 2
+YENIDEN_CEVIRI_CUMLE_EKSIK_ORANI = 0.7
+YENIDEN_CEVIRI_CUMLE_FAZLA_ORANI = 1.4
+
+
+# C3 (B-3, 2026-11-11): yeniden çeviri adayında LaTeX yapısı sayımı.
+# Gerçek koşuda AutoFix bir tanım cümlesini yeniden çevirdi; kaynaktaki üç
+# "(\textit{…})" açıklamasından biri adayda yoktu ve kapı bunu görmedi
+# (yalnız yer tutucu, matematik, model artığı ve boy sınanıyordu). Aşağıdaki
+# yapılar adayda kaynaktaki kadar bulunmalı; eksik varsa aday reddedilir.
+# Fazlası serbesttir (model açıklama parantezi ekleyebilir). Satır içi
+# matematik ``matematik_kaybi`` ile parça parça (çoklu küme) sınanır.
+# Tür adları (QC'nin kayıp iletisinde de bu adlar görünür).
+YAPI_ITALIK = "italik"
+YAPI_KALIN = "kalın"
+YAPI_PARANTEZ = "parantez"
+YAPI_KOMUT_TURLERI: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
+    # \emph ↔ \textit eşdeğerdir (sohbet modelleri birini öbürüne çevirir).
+    (YAPI_ITALIK, re.compile(r"\\(?:textit|emph|textsl)\s*\{")),
+    (YAPI_KALIN, re.compile(r"\\textbf\s*\{")),
+    ("başvuru", re.compile(
+        r"\\(?:ref|eqref|autoref|[cC]ref|pageref|nameref)\*?\s*\{")),
+    ("atıf", re.compile(
+        r"\\(?:cite[a-zA-Z]*|parencite|textcite|footcite|autocite)\*?"
+        r"\s*(?:\[[^\]]*\]\s*)*\{")),
+    ("dipnot", re.compile(r"\\footnote\s*(?:\[[^\]]*\]\s*)?\{")),
+    ("etiket", re.compile(r"\\label\s*\{")),
+    ("bağlantı", re.compile(r"\\(?:href|url)\s*\{")),
+)
+# İtalik içindeki Latince kısaltma ("\textit{i.e.}", "\emph{e.g.,}") çeviride
+# meşru olarak düz "yani", "örneğin" olur (çeviri zinciri sabit karşılık
+# tablosu); bu italikler sayılmaz.
+_KISALTMA_ITALIK_RE = re.compile(
+    r"^\s*(?:i\.\s?e|e\.\s?g|cf|etc|et\s+al|viz|vs|ibid|op\.\s?cit)\.?\s*,?\s*$",
+    re.IGNORECASE)
+# Sayılan italik/kalın komutun argümanı en az bu kadar harf taşımalı (komut
+# adları hariç). Tek harf ya da simge değişkendir ("\textit{t}",
+# "\textit{λ}", "\textit{◦}"); boru hattı onları matematiğe sarar
+# ("$\lambda$"), içerik yerindedir (kalibrasyonda Almanca, İspanyolca ve
+# Fransızca referanslarda 19 yanlış alarm). İki harf yeter: Türkçe karşılık
+# kısalabilir ("\textbf{The}" → "\textbf{Bu}").
+YAPI_KOMUT_EN_AZ_HARF = 2
+# Parantez içi açıklama en az bu kadar harf taşımalı: kısa parantez ("(s)"
+# çoğul eki, "(a)" madde imi) açıklama değildir.
+YAPI_PARANTEZ_EN_AZ_HARF = 3
+# Parantez içi açıklama, içinde biçim komutu yoksa en çok bu kadar sözcüklük
+# terim karşılığıdır ("(focus)", "(MLP)", "(secular variation)"). Daha uzun
+# ara söz ("(at least approximately)") modelin Türkçe söz diziminde
+# virgüllü ara söze dönebilir; içerik yerindedir (gerçek Hy-MT2 ve HY-MT 1.5
+# çıktılarında 5 yanlış alarm: ", en azından yaklaşık olarak,").
+YAPI_PARANTEZ_EN_COK_SOZCUK = 2
+# Parantez içi açıklama sayılmayan gruplar:
+# * rakamlı ("(see Fig. 1.9)", "(1.2)", "(1609)"): gönderme ya da sayıdır;
+#   çeviride parantezsiz yeniden kurulabilir ("Şek. 1.9'da görüldüğü gibi"),
+#   sayılar çeviri zincirinin sayı bekçisinde sınanır;
+# * Latince kısaltmayla başlayan ("(i.e. the closest …)", "(e.g., …)"):
+#   Türkçede çoğunlukla ", yani …" ara sözü olur (kalibrasyonda gerçek yerel
+#   model çıktılarında 4 yanlış alarm);
+# * dilden bağımsız kimlik taşıyan (kod, adres, matematik, başvuru, atıf):
+#   "(called \texttt{Ad})" → "\texttt{Ad} adlı"; o belirteçler kendi
+#   denetimlerinde (matematik, başvuru/atıf) sayılır.
+_PARANTEZ_KISALTMA_RE = re.compile(
+    r"^\s*(?:\\(?:textit|emph|textsl)\s*\{\s*)?"
+    r"(?:i\.\s?e|e\.\s?g|cf|viz|etc|vs)\.", re.IGNORECASE)
+_PARANTEZ_KIMLIK_RE = re.compile(
+    r"\\(?:texttt|url|href|verb|code|lstinline|ref|eqref|autoref|[cC]ref|"
+    r"pageref|cite[a-zA-Z]*|parencite|textcite)\b|\$|\\\(")
+
+
+# Biçimli terim taşıyan parantez ("(\textit{directrix})") sözcük sınırı
+# olmadan sayılır.
+_PARANTEZ_BICIM_RE = re.compile(r"\\(?:textit|emph|textsl|textbf)\s*\{")
+
+
+def _harf_sayisi(metin: str) -> int:
+    """Komut adları dışındaki harf sayısı."""
+    return sum(1 for k in re.sub(r"\\[A-Za-z]+", " ", metin) if k.isalpha())
+
+
+def _grup_sonu(metin: str, ac: int, ac_kar: str, kapa_kar: str) -> int:
+    """*ac*'taki açılış ayracının eşinin konumu (yoksa metnin sonu)."""
+    derinlik = 0
+    for i in range(ac, len(metin)):
+        k = metin[i]
+        if k == ac_kar:
+            derinlik += 1
+        elif k == kapa_kar:
+            derinlik -= 1
+            if derinlik == 0:
+                return i
+    return len(metin)
+
+
+def latex_yapi_ogeleri(metin: str) -> List[Tuple[str, str]]:
+    """Metindeki LaTeX yapıları, geçiş sırasıyla: ``[(tür, metin), ...]``
+    (``YAPI_KOMUT_TURLERI`` türleri ve ``YAPI_PARANTEZ``; metin komutun ya da
+    parantezin kendisi, argümanıyla). Matematiğin içi sayılmaz."""
+    ogeler: List[Tuple[int, str, str]] = []
+    if not metin:
+        return []
+    duz = _matematigi_maskele(metin)
+    for tur, desen in YAPI_KOMUT_TURLERI:
+        for m in desen.finditer(duz):
+            son = _grup_sonu(duz, m.end() - 1, "{", "}")
+            arg = duz[m.end():son]
+            if tur in (YAPI_ITALIK, YAPI_KALIN) and (
+                    _KISALTMA_ITALIK_RE.match(arg)
+                    or _harf_sayisi(arg) < YAPI_KOMUT_EN_AZ_HARF):
+                continue
+            ogeler.append((m.start(), tur, metin[m.start():son + 1]))
+    for m in re.finditer(r"(?<!\\)\(", duz):
+        son = _grup_sonu(duz, m.start(), "(", ")")
+        ic = metin[m.start() + 1:son]
+        if (any(k.isdigit() for k in ic)
+                or _harf_sayisi(ic) < YAPI_PARANTEZ_EN_AZ_HARF
+                or _PARANTEZ_KISALTMA_RE.match(ic)
+                or _PARANTEZ_KIMLIK_RE.search(ic)):
+            continue
+        if (not _PARANTEZ_BICIM_RE.search(ic)
+                and len(ic.split()) > YAPI_PARANTEZ_EN_COK_SOZCUK):
+            continue
+        ogeler.append((m.start(), YAPI_PARANTEZ, metin[m.start():son + 1]))
+    ogeler.sort()
+    return [(tur, parca) for _bas, tur, parca in ogeler]
+
+
+def latex_yapi_sayimi(metin: str) -> Counter:
+    """Metindeki LaTeX yapıları: tür -> adet (bkz. ``latex_yapi_ogeleri``)."""
+    return Counter(tur for tur, _parca in latex_yapi_ogeleri(metin))
+
+
+def latex_yapi_kaybi(kaynak: str, aday: str) -> Dict[str, int]:
+    """*kaynak*'taki LaTeX yapılarından *aday*'da EKSİK olanlar: tür -> eksik
+    adet (boş = kayıp yok). Fazlası sayılmaz.
+
+    Sayım kayıpsızlık kapısıyla ORTAKTIR (``qc_engine.latex_yapi_eksigi``):
+    parantez içi açıklamanın sözcük sınırı kaynakta terim parantezini seçer;
+    adayda sınırı aşan parantez de vardır ("(finite-thrust maneuver)" ->
+    "(sınırlı itiş manevrası)"). Eskiden aynı sınır adaya da uygulanıyor,
+    doğru aday "kaybolan parantez" diye reddediliyordu."""
+    from latex_pipeline.qc_engine import latex_yapi_eksigi
+    return latex_yapi_eksigi(kaynak, aday)
+
+
+def model_ciktisi_artigi(kaynak: str, aday: str) -> Optional[str]:
+    """Adayda, kaynakta OLMAYAN model çıktısı artığı var mı? Tür adı ya da
+    None (B2, Ek 1: kural modelden bağımsız).
+
+    Desenler QC ile ortaktır (``qc_engine._MODEL_ARTIFACT_PATTERNS``: ön
+    söz, düşünme metni/sohbet şablonu, kod çiti, ret ya da öz anlatım) ve
+    satır satır aranır; aynı desen kaynakta da geçiyorsa (yapay zekâ üzerine
+    bir kitap) artık sayılmaz. Ayrıca satır başında, kaynakta karşılığı
+    olmayan açıklama notu ("Not: ...").
+    """
+    from latex_pipeline.qc_engine import (_MODEL_ARTIFACT_PATTERNS,
+                                          _MODEL_NOTE_RE, _SOURCE_NOTE_RE)
+    kaynak_satirlari = (kaynak or "").split("\n")
+    for satir in (aday or "").split("\n"):
+        duz = satir.strip()
+        if not duz:
+            continue
+        for ad, desen in _MODEL_ARTIFACT_PATTERNS:
+            if desen.search(duz) and not any(
+                    desen.search(k.strip()) for k in kaynak_satirlari):
+                return ad
+        if _MODEL_NOTE_RE.match(duz) and not any(
+                _SOURCE_NOTE_RE.match(k.strip()) for k in kaynak_satirlari):
+            return "açıklama notu"
+    return None
+
+
+def yeniden_ceviri_guvenlik_sorunu(kaynak: str, aday: str) -> Optional[str]:
+    """Yeniden çeviri adayı kaynağa göre güvenli mi? Sorun iletisi ya da None.
+
+    Kalıntı (kaynakta olmayan yer tutucu) ya da kaybolmuş matematik parçası
+    varsa aday reddedilmelidir (kayıpsızlık). AutoFix de bunu kullanır.
+    B2 (2026-11-11): kaynakta olmayan model çıktısı artığı (ön söz, düşünme
+    metni, kod çiti, ret, açıklama notu) taşıyan ve boyu kaynağa göre
+    tutarsız (yarıda kesilmiş ya da şişmiş) aday da reddedilir; reddedilen
+    metin kaynak olarak kalır ve QC'de çevrilmemiş sayılır.
+    C3 (B-3, 2026-11-11): biçim komutu (italik, kalın), başvuru, atıf,
+    dipnot, etiket, bağlantı ya da parantez içi açıklama sayısı kaynaktakinin
+    altına düşen aday da reddedilir (``latex_yapi_kaybi``).
+    """
+    kalinti = yer_tutucu_kalintilari(aday, kaynak)
+    if kalinti:
+        return "yer tutucu kalıntısı %s" % kalinti[:3]
+    kayip = matematik_kaybi(kaynak, aday)
+    if kayip:
+        return "kaybolan matematik %s" % kayip[:3]
+    # C3 (B-3): biçim komutu, başvuru/atıf, dipnot ve parantez içi açıklama
+    # adayda kaynaktaki kadar olmalı (bkz. YAPI_KOMUT_TURLERI).
+    yapi = latex_yapi_kaybi(kaynak, aday)
+    if yapi:
+        return "kaybolan LaTeX yapısı (%s)" % ", ".join(
+            "%s %d" % (tur, adet) for tur, adet in sorted(yapi.items()))
+    artik = model_ciktisi_artigi(kaynak, aday)
+    if artik:
+        return "model çıktısı artığı (%s)" % artik
+    kaynak_boy = len((kaynak or "").strip())
+    if kaynak_boy >= YENIDEN_CEVIRI_UZUNLUK_EN_AZ:
+        oran = len((aday or "").strip()) / kaynak_boy
+        if oran < YENIDEN_CEVIRI_ORAN_ALT:
+            return "yarıda kesilmiş çeviri (kaynağın %%%.0f'i)" % (100 * oran)
+        if oran > YENIDEN_CEVIRI_ORAN_UST:
+            return "kaynağa göre şişmiş çeviri (%.1f kat)" % oran
+        # Cümle düzeyi kanıt (bkz. YENIDEN_CEVIRI_CUMLE_*): sayım kalite
+        # denetiminin kayıp sayımıyla aynıdır (matematik, atıf sayılmaz).
+        from latex_pipeline.qc_engine import _loss_sentence_count
+        kaynak_cumle = _loss_sentence_count(kaynak)
+        if kaynak_cumle >= YENIDEN_CEVIRI_CUMLE_EN_AZ:
+            aday_cumle = _loss_sentence_count(aday)
+            if (aday_cumle < kaynak_cumle
+                    and oran < YENIDEN_CEVIRI_CUMLE_EKSIK_ORANI):
+                return ("cümle düşmüş çeviri (%d cümleden %d, kaynağın "
+                        "%%%.0f'i)" % (kaynak_cumle, aday_cumle, 100 * oran))
+            if (aday_cumle > kaynak_cumle
+                    and oran > YENIDEN_CEVIRI_CUMLE_FAZLA_ORANI):
+                return ("kaynakta karşılığı olmayan cümle eklenmiş çeviri "
+                        "(%d cümleden %d, %.1f kat)"
+                        % (kaynak_cumle, aday_cumle, oran))
+    return None
 
 
 def _find_protected_spans(text: str) -> List[Tuple[int, int]]:
@@ -1831,9 +2378,13 @@ def _retranslate_sentences_in_line(
             if kind == "label":
                 fn = heading_translator_fn or translator_fn
                 new_piece = (fn(piece.strip()) or "").strip()
+                # A5 (2026-10-17): etiket çevirisi de kalıntı / formül kaybı
+                # bekçisinden geçer (gövde satırıyla aynı ölçüt).
                 ok = (bool(new_piece) and new_piece != piece.strip()
                       and _latex_skeleton_kept(piece, new_piece)
-                      and not _label_is_untranslated(new_piece, source_lang))
+                      and not _label_is_untranslated(new_piece, source_lang)
+                      and yeniden_ceviri_guvenlik_sorunu(
+                          piece, new_piece) is None)
             else:
                 new_piece = _retranslate_line(piece, translator_fn,
                                               source_lang=source_lang)
@@ -2009,6 +2560,10 @@ def _retranslate_line(
                                          source_lang=source_lang)
         return leading_ws + cmd_open + new_title.strip() + "}" + new_tail
 
+    # A5 (2026-10-17): kalıntı / formül kaybı ölçütünün kaynağı — satırın
+    # hiçbir yer tutucu konmamış özgün içeriği.
+    orig_content = content
+
     # --- Session 5 fix: stash \begin{}/\end{} env names FIRST ---
     # This prevents MT from translating "figure" -> "sekil" etc.
     content, env_stash = _stash_env_names(content)
@@ -2095,74 +2650,67 @@ def _retranslate_line(
     # V2 denetimi (2026-09-29): ters sıraya konmuş kısa italik kabuğu
     # ('<<RT_b>>sözcük<<RT_a>>') restore'dan ÖNCE düzeltilir (F3-03 kabuğu;
     # aksi hâlde '}sözcük\textit{' satıra girer: sayı dengeli, sıra bozuk).
+    # A5 (2026-10-17): ondan da önce modelin bozduğu yer tutucu biçimleri
+    # ("«RT_0»", "<<rt_0>>", "<<РТ_0>>", "[[RT_0]]", "<<RT_₀>>") TEK adayla
+    # bulunursa kanonik yazılır; bekçi (iskelet / ilişki simgesi) kanonik
+    # biçimi görür. Her denemenin çıktısına aynı düzeltme uygulanır.
     from latex_pipeline.translator import repair_italic_shell_order
-    translated = repair_italic_shell_order(translated, stash, _RT_SAFE_TOKEN_ID_RE)
+
+    def _fix(out: str) -> str:
+        out = yer_tutuculari_kanonik_yap(out, "RT", len(stash))
+        out = yer_tutuculari_kanonik_yap(out, "RTENV", len(env_safe_map))
+        return repair_italic_shell_order(out, stash, _RT_SAFE_TOKEN_ID_RE)
+
+    translated = _fix(translated)
 
     # G2a-1 (2026-10-05, mt okuma MT-7 / MT-17): yer tutucu düzeyinde LaTeX
     # iskeleti, uydurma ilişki simgesi ve sayı kaybı denetlenir; tutmazsa
     # aynı metin bir kez daha → metin korumalı çeviri → satır aynen kalır.
-    translated = _guarded_retranslation(
-        safe_work, translated, translator_fn,
-        lambda out: repair_italic_shell_order(out, stash, _RT_SAFE_TOKEN_ID_RE))
+    translated = _guarded_retranslation(safe_work, translated, translator_fn,
+                                        _fix)
     if translated is None:
         restored_content = _restore_env_names(content, env_stash)
         return leading_ws + restored_content
 
-    # Restore inline math/command placeholders
+    # Restore inline math/command placeholders.
+    # A5 (2026-10-17): her belirteç kanonik biçimde TAM BİR KEZ bulunmalı.
+    # Bulunamayan (yutulmuş, tanınamayacak kadar bozulmuş) ya da iki kez
+    # yazılmış belirteçte satırın tamamı özgün hâline döner — eski bulanık
+    # arama "RT_1"i "<<RT_10>>" içinde buluyor, «» ayraçlarını satırda
+    # bırakıyor, ikinci kopyayı "<<RT_0>>" olarak çıktıya basıyordu.
+    # B-4 (2026-07-27): 'satır sonuna ekleme' de yok (matematik yanlış yere
+    # taşınıyordu); retranslation bu satır için iptal.
     for safe_token, original in placeholder_map:
-        # Try exact match first
-        if safe_token in translated:
-            translated = translated.replace(safe_token, original, 1)
-        else:
-            # Try fuzzy match (MT model might mangle the placeholder)
-            # Common mangling: spaces around <<>>, lowercase, etc.
-            fuzzy_patterns = [
-                re.escape(safe_token),
-                re.escape(safe_token).replace("<<", r"<\s*<\s*").replace(">>", r"\s*>\s*>"),
-                re.escape(safe_token.replace("<<", "").replace(">>", "")),  # stripped brackets (escaped)
-            ]
-            restored = False
-            for fp in fuzzy_patterns:
-                match = re.search(fp, translated)
-                if match:
-                    translated = translated[:match.start()] + original + translated[match.end():]
-                    restored = True
-                    break
-            if not restored:
-                # B-4 (2026-07-27): placeholder MT tarafindan yutulduysa
-                # SATIRIN TAMAMINI orijinaliyle geri al — 'satir sonuna
-                # ekleme' matematigi/referansi yanlis konuma tasiyordu
-                # (translator.py'de ayni desen B-11 ile kaldirilmisti,
-                # burasi acik kalmisti). Retranslation bu satir icin iptal.
-                logger.warning(
-                    "Retranslator: placeholder %s lost during translation — "
-                    "line reverted to original (append kaldirildi, B-4).",
-                    safe_token,
-                )
-                restored_content = _restore_env_names(content, env_stash)
-                return leading_ws + restored_content
+        adet = translated.count(safe_token)
+        if adet != 1:
+            logger.warning(
+                "Retranslator: placeholder %s %s — line reverted to original "
+                "(kayıpsız; append kaldirildi, B-4).", safe_token,
+                "lost during translation" if adet == 0
+                else "%d kez yazıldı" % adet,
+            )
+            restored_content = _restore_env_names(content, env_stash)
+            return leading_ws + restored_content
+        translated = translated.replace(safe_token, original, 1)
 
-    # Restore env name placeholders
+    # Restore env name placeholders (aynı kural: tam bir kez, kanonik ya da
+    # iç biçimde).
     for safe_env_token, internal_placeholder, original in env_safe_map:
-        if safe_env_token in translated:
+        if translated.count(safe_env_token) == 1:
             translated = translated.replace(safe_env_token, original, 1)
+        elif (safe_env_token not in translated
+              and translated.count(internal_placeholder) == 1):
+            translated = translated.replace(internal_placeholder, original, 1)
         else:
-            # Try fuzzy
-            bare = safe_env_token.replace("<<", "").replace(">>", "")
-            if bare in translated:
-                translated = translated.replace(bare, original, 1)
-            elif internal_placeholder in translated:
-                translated = translated.replace(internal_placeholder, original, 1)
-            else:
-                # B-4 (2026-07-27): env placeholder kaybinda da satiri
-                # orijinaliyle geri al (sona ekleme \begin/\end dengesini
-                # yanlis konumda kuruyordu).
-                logger.warning(
-                    "Retranslator: env placeholder %s lost — line reverted "
-                    "to original (append kaldirildi, B-4).", safe_env_token,
-                )
-                restored_content = _restore_env_names(content, env_stash)
-                return leading_ws + restored_content
+            # B-4 (2026-07-27): env placeholder kaybinda da satiri
+            # orijinaliyle geri al (sona ekleme \begin/\end dengesini
+            # yanlis konumda kuruyordu).
+            logger.warning(
+                "Retranslator: env placeholder %s lost — line reverted "
+                "to original (append kaldirildi, B-4).", safe_env_token,
+            )
+            restored_content = _restore_env_names(content, env_stash)
+            return leading_ws + restored_content
 
     # --- Session 5 fix: clean prompt leaks from retranslated output ---
     translated = _clean_prompt_leaks(translated, source=content)
@@ -2175,6 +2723,16 @@ def _retranslate_line(
 
     if not translated or not translated.strip():
         # Prompt leak cleaning emptied the line -- keep original
+        restored_content = _restore_env_names(content, env_stash)
+        return leading_ws + restored_content
+
+    # A5 (2026-10-17): son bekçi — çıktıda kaynakta olmayan yer tutucu
+    # kalıntısı (başka katmanın "[[FÓRMULA_1]]", "<<LATEX_3>>", özel belirteç,
+    # bağlam işareti) ya da kaybolmuş formül varsa satır özgün hâlinde kalır.
+    sorun = yeniden_ceviri_guvenlik_sorunu(orig_content, translated)
+    if sorun is not None:
+        logger.warning("Retranslator: yeniden çeviri reddedildi (%s); satır "
+                       "özgün hâliyle korundu: %.60s", sorun, orig_content)
         restored_content = _restore_env_names(content, env_stash)
         return leading_ws + restored_content
 
@@ -2261,7 +2819,11 @@ def _retranslate_heading_line(
     translated = heading_translator_fn(work)
     if not translated or not translated.strip():
         return line
-    translated = translated.strip()
+    # A5 (2026-10-17): bozuk biçimli <<LATEX_n>> ("«LATEX_0»", "<<latex_0>>",
+    # "<<ЛАТЕКС_0>>") TEK adayla bulunursa kanonik yazılır (gövde yoluyla
+    # aynı kural); bulunamazsa aşağıdaki küme denetimi satırı korur.
+    translated = yer_tutuculari_kanonik_yap(translated.strip(), "LATEX",
+                                            len(stash))
 
     ph_in = sorted(_LATEX_PH_RE.findall(work))
     ph_out = sorted(_LATEX_PH_RE.findall(translated))
@@ -2286,12 +2848,21 @@ def _retranslate_heading_line(
 
     guarded = _guarded_retranslation(
         work, translated, _heading_fn,
-        lambda out: repair_italic_shell_order(out, stash, _LATEX_PH_ID_RE))
+        lambda out: repair_italic_shell_order(
+            yer_tutuculari_kanonik_yap(out, "LATEX", len(stash)),
+            stash, _LATEX_PH_ID_RE))
     if guarded is None or sorted(_LATEX_PH_RE.findall(guarded)) != ph_in:
         return line
     translated = guarded
     for idx, original in enumerate(stash):
         translated = translated.replace(f"<<LATEX_{idx}>>", original, 1)
+    # A5 (2026-10-17): son bekçi — başka katmanın kalıntısı ("[[FÓRMULA_0]]",
+    # özel belirteç) ya da kaybolmuş formül varsa başlık aynen kalır.
+    sorun = yeniden_ceviri_guvenlik_sorunu(bare, translated)
+    if sorun is not None:
+        logger.warning("Retranslator: başlık yeniden çevirisi reddedildi "
+                       "(%s); özgün hâli korundu: %.60s", sorun, bare)
+        return line
     return leading_ws + cmd_open + prefix + translated + "}" + tail
 
 

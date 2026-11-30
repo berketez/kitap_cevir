@@ -67,6 +67,84 @@ _DIGITS_RE = re.compile(r"\d+")
 _ROW_CACHE_MAX_ENTRIES = 20000
 
 
+# ---------------------------------------------------------------------------
+# B3 (2026-11-11, K8): kesilen koşunun devamı — yer tutuculu segmentler
+# ---------------------------------------------------------------------------
+# Yer tutucu (<<LATEX_N>> vb.) taşıyan çeviri genel belleğe YAZILMAZ (add'in
+# bekçisi): numaralar gövdeye özgüdür, başka gövdede başka nesneyi gösterir.
+# Bunun bedeli: gerçek bilim kitabında paragrafların yaklaşık yarısı yer tutucu
+# taşır (A5 Hy-MT2 bölümü: 146 paragrafın 67'si) ve kesilen koşu yeniden
+# başlayınca bunların HEPSİ modele yeniden gidiyordu (B3 ölçümü: sahte motorla
+# ikinci koşuda çağrı sayısı = toplam segment).
+#
+# Devam kaydı: AYNI gövdenin (kapsam = gövdenin SHA-1'i; translate_book
+# Phase 5 başında atar) yer tutuculu çevirileri ayrı tabloda tutulur ve yalnız
+# aynı havuzda (kitap + kaynak dil + motor), aynı kapsamda, BİREBİR kaynak
+# eşleşmesiyle okunur (benzerlik araması yok). Kayıt yalnız kaynağın iyi
+# biçimli yer tutucularının hedefte AYNEN (aynı çoklu küme) bulunduğu ve bozuk
+# yer tutucu kalıntısı taşımayan çeviride yazılır. Kapsam atanmamışsa
+# davranış eskisiyle aynıdır (yer tutuculu çeviri yazılmaz, okunmaz).
+#
+# Okuma kipi: "baştan çevir" (translate_book --bastan) bellekten OKUMAZ, her
+# segment modele gider; yeni çeviriler yine yazılır (eski kayıt güncellenir).
+#
+# Kapsam ve okuma kipi süreç düzeyindedir (modül değişkeni): çevirmen
+# nesneleri tembel kurulur ve toplu çeviri ayrı iş parçacıklarında koşar;
+# translate_book run_pipeline'ın başında ve sonunda temizler.
+
+#: Devam kaydına giren iyi biçimli yer tutucu (LatexTranslator stash'i).
+_IYI_YER_TUTUCU_RE = re.compile(r"<<[A-Z]+_\d+>>")
+#: Devam kayıtları tablosu.
+DEVAM_TABLOSU = "devam_kayitlari"
+
+_ETKIN_DEVAM_KAPSAMI: Optional[str] = None
+_BELLEK_OKUMA_ACIK = True
+
+
+def devam_kapsami_ata(kapsam: Optional[str], *, okuma: bool = True) -> None:
+    """Bu süreçteki çeviri belleklerinin devam kapsamını ve okuma kipini ata.
+
+    *kapsam*: çevrilen gövdenin kimliği (SHA-1); None ya da boş -> devam
+    kaydı kapalı. *okuma* False -> bellekten okunmaz ("baştan çevir").
+    """
+    global _ETKIN_DEVAM_KAPSAMI, _BELLEK_OKUMA_ACIK
+    _ETKIN_DEVAM_KAPSAMI = (kapsam or "").strip() or None
+    _BELLEK_OKUMA_ACIK = bool(okuma)
+
+
+def devam_kapsami_temizle() -> None:
+    """Kapsamı kaldır, okumayı aç (varsayılan durum)."""
+    devam_kapsami_ata(None, okuma=True)
+
+
+def etkin_devam_kapsami() -> Optional[str]:
+    return _ETKIN_DEVAM_KAPSAMI
+
+
+def bellek_okuma_acik() -> bool:
+    return _BELLEK_OKUMA_ACIK
+
+
+def _iyi_yer_tutucular(metin: str) -> List[str]:
+    return sorted(_IYI_YER_TUTUCU_RE.findall(metin or ""))
+
+
+def devam_kaydi_uygun(source: str, target: str) -> bool:
+    """Yer tutuculu çeviri devam kaydına uygun mu?
+
+    Kaynakta en az bir iyi biçimli yer tutucu var, hedefte AYNI çoklu küme
+    var (kayıp, fazla ya da numarası değişmiş yer tutucu yok) ve iyi
+    biçimliler çıkarılınca iki tarafta da bozuk yer tutucu kalıntısı yok.
+    """
+    kaynak = _iyi_yer_tutucular(source)
+    if not kaynak or kaynak != _iyi_yer_tutucular(target):
+        return False
+    for metin in (source, target):
+        if _PLACEHOLDER_RE.search(_IYI_YER_TUTUCU_RE.sub(" ", metin or "")):
+            return False
+    return True
+
+
 def _normalize_echo(text: str) -> str:
     """Echo karsilastirmasi icin sadelestir: noktalama/bosluk/harf buyuklugu.
 
@@ -204,8 +282,10 @@ def memory_equivalence_key(text: str) -> str:
 # Artık proje adındaki '%', '#', '@' yüzde kodlamasıyla kaçışlanır; kaçışlı
 # adda ham ayraç bulunmadığı için ilk '#' dil ekini, ilk '@' motor ekini
 # başlatır (``parse_memory_pool_key``). Ayraç içermeyen adın anahtarı
-# (varsayılan motor + İngilizce -> ad AYNEN; mevcut 1423 HY-MT kaydı
-# 'default' havuzunda) değişmez.
+# (HY-MT 1.5 + İngilizce -> ad AYNEN; mevcut 1423 HY-MT kaydı 'default'
+# havuzunda) değişmez. A1 (17 Ekim 2026): varsayılan motor Hy-MT2 oldu; eksiz
+# anahtar varsayılan motorun DEĞİL HY-MT 1.5'in (registry.MEMORY_LEGACY_ENGINE):
+# Hy-MT2 HY-MT 1.5 kayıtlarını görmez, hymt-7b eskisi gibi görür.
 MEMORY_ENGINE_SEP = "@"
 MEMORY_LANG_SEP = "#"
 _POOL_NAME_ESCAPES = {"%": "%25", MEMORY_LANG_SEP: "%23", MEMORY_ENGINE_SEP: "%40"}
@@ -226,9 +306,10 @@ def memory_pool_key(project_name: Optional[str], source_lang: Optional[str] = No
     * Kaynak dil İngilizce değilse ``"#<dil>"`` (K5, KARARLAR 14): aynı kitap
       yanlış dille çevrilip doğru dille yeniden koşulursa eski çeviriler
       dönmesin.
-    * Motor varsayılan değilse ``"@<motor kimliği>"`` (KARARLAR 8): her model
-      yalnız kendi kayıtlarını görür. Varsayılan motor
-      (``registry.DEFAULT_ENGINE``, çağrı anında okunur) ek almaz.
+    * Motor HY-MT 1.5 değilse ``"@<motor kimliği>"`` (KARARLAR 8): her model
+      yalnız kendi kayıtlarını görür. Eksiz anahtar HY-MT 1.5'indir
+      (``registry.MEMORY_LEGACY_ENGINE``, çağrı anında okunur; A1 17 Ekim 2026
+      öncesi bu kural "varsayılan motor" idi ve varsayılan HY-MT 1.5'ti).
     """
     key = _escape_pool_name(project_name or "default")
     source = (source_lang or "en").strip() or "en"
@@ -236,8 +317,8 @@ def memory_pool_key(project_name: Optional[str], source_lang: Optional[str] = No
         key += f"{MEMORY_LANG_SEP}{source}"
     engine = engine_id.strip() if isinstance(engine_id, str) else ""
     if engine:
-        from core.mt_engines import registry   # çağrı anında: tek kaynak DEFAULT_ENGINE
-        if engine != registry.DEFAULT_ENGINE:
+        from core.mt_engines import registry   # çağrı anında: tek kaynak
+        if engine != registry.MEMORY_LEGACY_ENGINE:
             key += f"{MEMORY_ENGINE_SEP}{engine}"
     return key
 
@@ -245,7 +326,7 @@ def memory_pool_key(project_name: Optional[str], source_lang: Optional[str] = No
 def parse_memory_pool_key(key: str) -> Tuple[str, str, Optional[str]]:
     """``memory_pool_key``'in tersi: (proje adı, kaynak dil, motor ya da None).
 
-    Motor eki yoksa motor ``None`` (varsayılan motor ya da motor bilinmiyor).
+    Motor eki yoksa motor ``None`` (HY-MT 1.5 ya da motor bilinmiyor).
     """
     head, sep, engine = key.partition(MEMORY_ENGINE_SEP)
     name, _, lang = head.partition(MEMORY_LANG_SEP)
@@ -268,15 +349,15 @@ def memory_project_key(pool_name: Optional[str], engine_id: Optional[str]) -> st
 
     ``pool_name`` ``memory_pool_project``'in ürettiği (kaçışlanmış) addır;
     yeniden kaçışlanmaz. Ayraç içermeyen adda sonuç
-    ``memory_pool_key(ad, "en", motor)`` ile aynıdır: varsayılan motor ->
-    ad AYNEN, diğerleri ``"<ad>@<motor>"`` (ör. ``"kitap@ollama:qwen3:8b"``).
+    ``memory_pool_key(ad, "en", motor)`` ile aynıdır: HY-MT 1.5 -> ad AYNEN,
+    diğerleri ``"<ad>@<motor>"`` (ör. ``"kitap@ollama:qwen3:8b"``).
     """
     pool = pool_name or "default"
     if not isinstance(engine_id, str) or not engine_id.strip():
         return pool
     engine = engine_id.strip()
-    from core.mt_engines import registry   # çağrı anında: tek kaynak DEFAULT_ENGINE
-    if engine == registry.DEFAULT_ENGINE:
+    from core.mt_engines import registry   # çağrı anında: tek kaynak
+    if engine == registry.MEMORY_LEGACY_ENGINE:
         return pool
     return f"{pool}{MEMORY_ENGINE_SEP}{engine}"
 
@@ -317,6 +398,11 @@ class TranslationMemory:
         self._lock = threading.RLock()
         # F49: find_similar satir-turev cache'i (id -> (source, lower, rakamlar))
         self._similar_row_cache: Dict[int, Tuple[str, str, List[str]]] = {}
+        #: B3 (K8): örneğe özgü devam kapsamı; None -> süreç düzeyindeki
+        #: kapsam (``devam_kapsami_ata``).
+        self.devam_kapsami: Optional[str] = None
+        # Başka kapsamın devam kayıtları bu örnekte budandı mı (kapsam başına bir kez).
+        self._devam_budanan: Optional[str] = None
         self._init_db()
         if auto_clean:
             # DB, add()'in bugun reddettigi hicbir kaydi barindirmamali:
@@ -386,6 +472,19 @@ class TranslationMemory:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_project ON translations(project)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_source ON translations(source_text)")
 
+        # B3 (K8): yer tutuculu segmentlerin devam kayıtları (bkz. modül başı).
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS {DEVAM_TABLOSU} (
+                hash TEXT NOT NULL,
+                project TEXT NOT NULL,
+                kapsam TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                target_text TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (hash, project, kapsam)
+            )
+        """)
+
         self.conn.commit()
 
     def _hash_text(self, text: str) -> str:
@@ -409,13 +508,16 @@ class TranslationMemory:
         Returns:
             Başarılı ise True
         """
-        # Guard: placeholder iceren cevirileri cache'e yazma
-        if _PLACEHOLDER_RE.search(target):
-            return False
-
-        # Guard: source'ta da placeholder varsa yazma
-        if _PLACEHOLDER_RE.search(source):
-            return False
+        # Guard: placeholder iceren cevirileri cache'e yazma (kaynakta ya da
+        # hedefte). B3 (K8): devam kapsamı atanmışsa uygun olan (yer
+        # tutucuları birebir korunmuş) çeviri devam tablosuna yazılır.
+        if _PLACEHOLDER_RE.search(target) or _PLACEHOLDER_RE.search(source):
+            kapsam = self._kapsam()
+            if (kapsam is None or not devam_kaydi_uygun(source, target)
+                    or _is_poison_echo(source, target)
+                    or self._untranslated(target)):
+                return False
+            return self._devam_ekle(source, target, kapsam)
 
         # Guard (2026-07-11): Ingilizce echo (kaynak==hedef) "ceviri" degildir.
         # confirmed=True (insan onayli, bilerek birebir) haric yazilmaz —
@@ -481,6 +583,11 @@ class TranslationMemory:
         Returns:
             Eşleşme varsa çeviri bilgisi, yoksa None
         """
+        if not bellek_okuma_acik():
+            return None           # B3: "baştan çevir" bellekten okumaz
+        if _PLACEHOLDER_RE.search(source):
+            kapsam = self._kapsam()
+            return self._devam_getir(source, kapsam) if kapsam else None
         text_hash = self._hash_text(source)
 
         with self._lock:
@@ -625,6 +732,8 @@ class TranslationMemory:
         aynı sırada. Adaylar SQL'de boşluksuz metin eşitliğiyle ön süzülür
         (bkz. ``_equivalence_prefilter``); tarama SQLite içinde kalır.
         """
+        if not bellek_okuma_acik():
+            return None           # B3: "baştan çevir" bellekten okumaz
         key = memory_equivalence_key(source)
         packed = _equivalence_prefilter(source)
         if not key or not packed:
@@ -723,9 +832,75 @@ class TranslationMemory:
             cursor = self.conn.cursor()
             cursor.execute("DELETE FROM translations WHERE hash = ? AND project = ?",
                           (text_hash, self.project_name))
+            deleted = cursor.rowcount > 0
+            # B3 (K8): reddedilen çevirinin devam kaydı da (her kapsamda) düşer.
+            cursor.execute(f"DELETE FROM {DEVAM_TABLOSU} WHERE hash = ? AND project = ?",
+                           (text_hash, self.project_name))
+            deleted = deleted or cursor.rowcount > 0
 
             self.conn.commit()
-            return cursor.rowcount > 0
+            return deleted
+
+    # -- B3 (K8): devam kayıtları --------------------------------------------
+    def _kapsam(self) -> Optional[str]:
+        """Etkin devam kapsamı: örneğinki, yoksa süreç düzeyindeki."""
+        return self.devam_kapsami or etkin_devam_kapsami()
+
+    def _devam_ekle(self, source: str, target: str, kapsam: str) -> bool:
+        text_hash = self._hash_text(source)
+        with self._lock:
+            cursor = self.conn.cursor()
+            if self._devam_budanan != kapsam:
+                # Havuzun başka gövdeye ait (bayat) devam kayıtları: o gövde
+                # artık çevrilmiyor, okunmayacak; tablo büyümesin.
+                cursor.execute(f"DELETE FROM {DEVAM_TABLOSU} "
+                               "WHERE project = ? AND kapsam != ?",
+                               (self.project_name, kapsam))
+                self._devam_budanan = kapsam
+            cursor.execute(f"""
+                INSERT INTO {DEVAM_TABLOSU}
+                    (hash, project, kapsam, source_text, target_text)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(hash, project, kapsam) DO UPDATE SET
+                    source_text = excluded.source_text,
+                    target_text = excluded.target_text,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (text_hash, self.project_name, kapsam, source.strip(),
+                  target.strip()))
+            self.conn.commit()
+        return True
+
+    def _devam_getir(self, source: str, kapsam: str) -> Optional[dict]:
+        text_hash = self._hash_text(source)
+        with self._lock:
+            cursor = self.conn.cursor()
+            cursor.execute(f"SELECT source_text, target_text FROM {DEVAM_TABLOSU} "
+                           "WHERE hash = ? AND project = ? AND kapsam = ?",
+                           (text_hash, self.project_name, kapsam))
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        # Hash çakışmasına ve eski kayda karşı: kaynak birebir aynı olmalı,
+        # yer tutucular hedefte aynen bulunmalı.
+        if (row["source_text"] != source.strip()
+                or not devam_kaydi_uygun(row["source_text"], row["target_text"])
+                or self._untranslated(row["target_text"])):
+            return None
+        return {"source_text": row["source_text"], "target_text": row["target_text"],
+                "confirmed": 0, "usage_count": 1, "context": None,
+                "project": self.project_name, "devam": True}
+
+    def devam_kayit_sayisi(self, kapsam: Optional[str] = None) -> int:
+        """Bu havuzun (kapsam verilirse yalnız o kapsamın) devam kaydı sayısı."""
+        sql = f"SELECT COUNT(*) AS n FROM {DEVAM_TABLOSU} WHERE project = ?"
+        args: Tuple = (self.project_name,)
+        if kapsam:
+            sql += " AND kapsam = ?"
+            args += (kapsam,)
+        with self._lock:
+            cursor = self.conn.cursor()
+            cursor.execute(sql, args)
+            return int(cursor.fetchone()["n"])
 
     def clean_unknown_tokens(self) -> int:
         """

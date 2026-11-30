@@ -431,8 +431,12 @@ def _akis(a, is_: Path, cikti: Path, ev: Path, kok: Path, gunluk_dizini: Path, t
     kod, lm = api.istek("GET", "/api/lisans_metni?bilesen=pdf")
     sih["lisans_metni"] = {"http": kod, "dogrulandi": lm.get("dogrulandi"),
                            "url": lm.get("url"), "uzunluk": len(lm.get("metin") or "")}
-    kod, lm2 = api.istek("GET", "/api/lisans_metni?bilesen=hymt")
-    sih["hymt_lisans_metni"] = {"http": kod, "dogrulandi": lm2.get("dogrulandi")}
+    # A1 (17 Ekim 2026): çeviri modeli Hy-MT2 (Apache-2.0) onay istemez; kayıt
+    # yalnız bunu doğrular (eski "hymt" Tencent onay ekranı yok).
+    kod, durum_ = api.istek("GET", "/api/durum")
+    hymt2 = next((b for b in durum_.get("bilesenler") or [] if b.get("kimlik") == "hymt2"), {})
+    sih["hymt2_lisans"] = {"http": kod, "onay_gerekli": (hymt2.get("lisans") or {})
+                           .get("onay_gerekli")}
     sih["lisans_kabul"] = api.istek("POST", "/api/lisans", {"bilesen": "pdf", "kabul": True})[0]
     kod, plan = api.istek("POST", "/api/plan", {"tex": "tex-hafif", "istege_bagli": []})
     sih["plan_http"] = kod

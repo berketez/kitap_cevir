@@ -75,7 +75,7 @@ class TestQcAtlaninca:
             self, fake_llm_server, monkeypatch, pipeline_env):
         # Sözlük yalnız QC döngüsüne yarar: QC atlanırsa (istem desteği de
         # kapalıyken) terim çevirisi istenmez, dosya yazılmaz.
-        monkeypatch.delenv(ks.ISTEM_ORTAM_DEGISKENI, raising=False)
+        monkeypatch.setenv(ks.ISTEM_ORTAM_DEGISKENI, "0")  # kapalı kip (26 Eki: varsayılan açık)
         srv = fake_llm_server("ollama", models=[OLLAMA_MODEL], reply=_yanit)
         _point_sources(monkeypatch, ollama_url=srv.url)
         out = make_book(pipeline_env, GOVDE, "kitap_qcsiz")
@@ -88,7 +88,7 @@ class TestQcAtlaninca:
 class TestTazeKosu:
     def test_sozluk_cikarilir_cevrilir_yazilir(self, fake_llm_server, monkeypatch,
                                              pipeline_env):
-        monkeypatch.delenv(ks.ISTEM_ORTAM_DEGISKENI, raising=False)
+        monkeypatch.setenv(ks.ISTEM_ORTAM_DEGISKENI, "0")  # kapalı kip (26 Eki: varsayılan açık)
         srv, out, kod = _kos(fake_llm_server, monkeypatch, pipeline_env)
         assert kod in (0, 3), kod
         tsv = (out / ks.SOZLUK_DOSYA_ADI).read_text(encoding="utf-8")
@@ -106,7 +106,7 @@ class TestTazeKosu:
 
     def test_phase575_ve_qc_uyarisi(self, fake_llm_server, monkeypatch,
                                     pipeline_env):
-        monkeypatch.delenv(ks.ISTEM_ORTAM_DEGISKENI, raising=False)
+        monkeypatch.setenv(ks.ISTEM_ORTAM_DEGISKENI, "0")  # kapalı kip (26 Eki: varsayılan açık)
         _srv, out, _kod = _kos(fake_llm_server, monkeypatch, pipeline_env)
         # Phase 5.75 bellekteki gövdeyi düzeltir; son kitap book_tr.tex.
         govde = (out / "source" / "book_tr.tex").read_text(encoding="utf-8")
@@ -140,7 +140,7 @@ class TestTazeKosu:
 class TestSurdurme:
     def test_ikinci_kosu_dosyadan_yukler(self, fake_llm_server, monkeypatch,
                                          pipeline_env):
-        monkeypatch.delenv(ks.ISTEM_ORTAM_DEGISKENI, raising=False)
+        monkeypatch.setenv(ks.ISTEM_ORTAM_DEGISKENI, "0")  # kapalı kip (26 Eki: varsayılan açık)
         srv, out, _ = _kos(fake_llm_server, monkeypatch, pipeline_env)
         (out / "pipeline.log").unlink()
         srv.reset_requests()

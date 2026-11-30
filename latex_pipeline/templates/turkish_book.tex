@@ -325,10 +325,34 @@
 % kcfit ortamına alır: tablo \linewidth'ten gerçekten genişse sığacak kadar
 % küçültülür (hiç büyütülmez); eskiden sağdaki sütunlar sayfa dışında
 % kalıp görünmüyordu.
+% D3 (2026-11-10): çok geniş tablo (11+ sütunlu sayı ızgarası) sayfa
+% genişliğine küçültülünce okunmaz oluyordu (10 pt metin 4-5 pt'ye iniyordu).
+% Tablo \linewidth'in \kcfitdondur katından genişse önce yan yatırılmış hâli
+% ölçülür (genişlik en çok 0.82\textheight, yükseklik en çok \linewidth);
+% yan yatırmak tabloyu en az %15 daha büyük basıyorsa tablo 90 derece
+% döndürülür, değilse eskisi gibi küçültülür.
 \newsavebox{\kctablebox}
+\newsavebox{\kctableyanbox}
+\newcommand{\kcfitdondur}{1.6}
 \newenvironment{kcfit}{\begin{lrbox}{\kctablebox}}{\end{lrbox}%
   \ifdim\wd\kctablebox>\linewidth
-    \resizebox{\linewidth}{!}{\usebox{\kctablebox}}%
+    \ifdim\wd\kctablebox>\kcfitdondur\linewidth
+      \sbox{\kctableyanbox}{%
+        \ifdim\wd\kctablebox>0.82\textheight
+          \resizebox{0.82\textheight}{!}{\usebox{\kctablebox}}%
+        \else\usebox{\kctablebox}\fi}%
+      \ifdim\dimexpr\ht\kctableyanbox+\dp\kctableyanbox\relax>\linewidth
+        \sbox{\kctableyanbox}{%
+          \resizebox*{!}{\linewidth}{\usebox{\kctableyanbox}}}%
+      \fi
+      \ifdim\wd\kctableyanbox>1.15\linewidth
+        \rotatebox{90}{\usebox{\kctableyanbox}}%
+      \else
+        \resizebox{\linewidth}{!}{\usebox{\kctablebox}}%
+      \fi
+    \else
+      \resizebox{\linewidth}{!}{\usebox{\kctablebox}}%
+    \fi
   \else\usebox{\kctablebox}\fi}
 
 %% --- Code listings ---------------------------------------------------------
@@ -550,6 +574,48 @@ numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
 
 %% --- Custom commands (convenience) -----------------------------------------
 %% None yet -- add project-specific macros here.
+
+%% --- D2 (2026-11-10): uzun bölüm adı sayfa üst bilgisinden taşmasın ---------
+% Sınıfın "headings" üst bilgisi bölüm adını tek satıra, büyük harfle basar;
+% uzun ad sayfa numarasının üstüne taşıyordu ("BÖLÜM 2. SIVI YAKITLI … T").
+% Ad üst bilgiye sığmıyorsa yalnız bölüm (kısım) numarası basılır.
+\makeatletter
+\newif\ifkc@ustsigar
+\newcommand{\kc@ustolc}[1]{%
+  \settowidth{\@tempdima}{\normalfont\slshape #1}%
+  \ifdim\@tempdima>0.84\textwidth\kc@ustsigarfalse\else\kc@ustsigartrue\fi}
+\@ifundefined{chapter}{}{%
+  \g@addto@macro\ps@headings{%
+    \def\chaptermark#1{%
+      \kc@ustolc{\MakeUppercase{\@chapapp\ \thechapter.\ #1}}%
+      \ifkc@ustsigar
+        \if@twoside
+          \markboth{\MakeUppercase{\ifnum\c@secnumdepth>\m@ne
+            \if@mainmatter\@chapapp\ \thechapter.\ \fi\fi #1}}{}%
+        \else
+          \markright{\MakeUppercase{\ifnum\c@secnumdepth>\m@ne
+            \if@mainmatter\@chapapp\ \thechapter.\ \fi\fi #1}}%
+        \fi
+      \else
+        \if@twoside
+          \markboth{\MakeUppercase{\ifnum\c@secnumdepth>\m@ne
+            \if@mainmatter\@chapapp\ \thechapter\fi\fi}}{}%
+        \else
+          \markright{\MakeUppercase{\ifnum\c@secnumdepth>\m@ne
+            \if@mainmatter\@chapapp\ \thechapter\fi\fi}}%
+        \fi
+      \fi}%
+    \if@twoside
+      \def\sectionmark#1{%
+        \kc@ustolc{\MakeUppercase{\thesection.\ #1}}%
+        \ifkc@ustsigar
+          \markright{\MakeUppercase{\ifnum\c@secnumdepth>\z@\thesection.\ \fi #1}}%
+        \else
+          \markright{\MakeUppercase{\ifnum\c@secnumdepth>\z@\thesection\fi}}%
+        \fi}%
+    \fi}%
+  \pagestyle{headings}}
+\makeatother
 
 \begin{document}
 

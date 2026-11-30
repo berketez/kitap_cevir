@@ -528,7 +528,7 @@ class TestKurulumYonlendirmesi:
         assert hasattr(branding, "COMPONENTS_SCREEN"), PATCH_NOTU
         assert branding.COMPONENTS_SCREEN == "Bileşenler"
         assert branding.quoted(branding.COMPONENTS_SCREEN) in branding.MODEL_INSTALL_HINT_PACKAGED
-        assert "HY-MT" in branding.MODEL_INSTALL_HINT_PACKAGED
+        assert "Hy-MT2" in branding.MODEL_INSTALL_HINT_PACKAGED
 
     def test_paketli_kip_kart_nedeni(self, veri):
         assert hasattr(branding, "MODEL_INSTALL_HINT_PACKAGED"), PATCH_NOTU

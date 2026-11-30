@@ -20,6 +20,15 @@ kalır — bunu İngilizce kilit testi (``TestIngilizceKilit``) denetler:
     gövdeleri / istemler ve retranslator çıktısı aynı kaldı (önceki kilit iç
     denetim arşivinde).
 
+    Bilinçli değişiklik kaydı: 17 Ekim 2026 (A1) — varsayılan motor HY-MT 1.5
+    7B'den Hy-MT2 7B'ye geçti. ``mlx`` kilidi HY-MT 1.5'in (``hymt-7b``)
+    davranışıdır ve BİREBİR korunur (kimlik açıkça verilir; dosyadaki değer
+    değişmedi). Hy-MT2 (``hymt2-7b``, kartın tek kullanıcı mesajı) için ayrı
+    ``mlx_hymt2`` kilidi eklendi (istemler + çıktı + retranslator). Sahte
+    ``mlx_lm`` iki istem iskeletinden de metni çıkarır (HY-MT 1.5 dalı aynen).
+    Sahte model klasörü artık geçerli bir MLX klasörüdür: varsayılan olmayan
+    motorun erken model kontrolü (check_engine) koşar ve geçer.
+
 Model YÜKLENMEZ, gerçek Ollama / LM Studio'ya gidilmez; çeviri belleği geçici
 SQLite'tır (data/translation_memory*.db'ye dokunulmaz). Test girdileri
 sentetiktir (kitap metni kopyalanmadı).
@@ -194,8 +203,8 @@ def _server_requests(srv) -> list:
 
 class _FakeMlxModule(types.ModuleType):
     """``mlx_lm`` sahtesi: ``load`` + ``generate`` (``batch_generate`` YOK ->
-    sıralı üretim yolu). İstemleri kaydeder, HY-MT istem biçiminden metni
-    çıkarıp sahte Türkçe döndürür."""
+    sıralı üretim yolu). İstemleri kaydeder, HY-MT 1.5 ya da Hy-MT2 istem
+    biçiminden metni çıkarıp sahte Türkçe döndürür."""
 
     def __init__(self):
         super().__init__("mlx_lm")
@@ -206,7 +215,13 @@ class _FakeMlxModule(types.ModuleType):
 
         def generate(model, tokenizer, prompt="", max_tokens=0, **kwargs):
             self.prompts.append({"prompt": prompt, "max_tokens": max_tokens})
-            text = prompt.split("<|extra_4|>", 1)[-1].split("<|extra_0|>", 1)[0]
+            if "<|extra_4|>" in prompt:
+                # HY-MT 1.5: <|startoftext|>{talimat}<|extra_4|>{metin}<|extra_0|>
+                text = prompt.split("<|extra_4|>", 1)[-1].split("<|extra_0|>", 1)[0]
+            else:
+                # Hy-MT2 (A1): <|startoftext|>{talimat}\n\n{metin}<|extra_0|>
+                body = prompt.split("<|startoftext|>", 1)[-1].rsplit("<|extra_0|>", 1)[0]
+                text = body.split("\n\n", 1)[-1]
             return fake_turkish(text)
 
         self.load = load
@@ -215,13 +230,20 @@ class _FakeMlxModule(types.ModuleType):
 
 @pytest.fixture
 def fake_mlx(monkeypatch, tmp_path):
-    """Varsayılan motor (HY-MT, MLX) için sahte ``mlx_lm`` + sahte model klasörü."""
+    """HY-MT ailesi (MLX) için sahte ``mlx_lm`` + sahte model klasörü.
+
+    Klasör biçimce geçerli bir MLX klasörüdür (config.json + küçük
+    safetensors + tokenizer; ağırlık yok): varsayılan olmayan motorun (A1'den
+    beri hymt-7b) erken model kontrolü gerçek check_engine'den geçer.
+    """
     from core.mt_engines.hymt import HYMTFormatEngine
+    from tests.fakes import write_fake_mlx_dir
 
     mod = _FakeMlxModule()
     monkeypatch.setitem(sys.modules, "mlx_lm", mod)
-    model_dir = tmp_path / "sahte-mlx"
-    model_dir.mkdir()
+    model_dir = write_fake_mlx_dir(tmp_path / "sahte-mlx", "hunyuan_v1_dense")
+    monkeypatch.setattr(discovery, "mlx_arch_supported",
+                        lambda model_type: model_type == "hunyuan_v1_dense")
     monkeypatch.setattr(HYMTFormatEngine, "resolve_local_model_dir",
                         lambda self, models_dir: model_dir)
     import platform
@@ -275,14 +297,12 @@ def collect_openai(fake_llm_server, monkeypatch, root: Path) -> dict:
             "translated_body": _translated(out), "retranslator": rt}
 
 
-def collect_mlx(fake_mlx, root: Path) -> dict:
-    from core.mt_engines import registry
-
+def collect_mlx(fake_mlx, root: Path, engine: str) -> dict:
     out = make_book(root, EN_BODY, "kitap_mlx")
-    code = run_book(out, registry.DEFAULT_ENGINE)
+    code = run_book(out, engine)
     prompts = list(fake_mlx.prompts)
     fake_mlx.prompts.clear()
-    rt = _retranslate(registry.DEFAULT_ENGINE, EN_RETRANSLATE_BODY)
+    rt = _retranslate(engine, EN_RETRANSLATE_BODY)
     rt["prompts"] = list(fake_mlx.prompts)
     return {"exit_code": code, "prompts": prompts,
             "translated_body": _translated(out), "retranslator": rt}
@@ -331,10 +351,26 @@ class TestIngilizceKilit:
         _check_or_write("openai", got)
 
     def test_mlx_istemleri_ve_cikti_ayni(self, fake_mlx, pipeline_env):
-        got = collect_mlx(fake_mlx, pipeline_env)
+        # HY-MT 1.5 (hymt-7b; 17 Ekim 2026'ya dek varsayılan motor): kilit BİREBİR.
+        got = collect_mlx(fake_mlx, pipeline_env, "hymt-7b")
         assert got["exit_code"] == 0
         assert got["prompts"], "MLX'e hiç istem gitmedi"
+        assert all("<|extra_4|>" in p["prompt"] for p in got["prompts"])
         _check_or_write("mlx", got)
+
+    def test_mlx_hymt2_istemleri_ve_cikti_ayni(self, fake_mlx, pipeline_env):
+        # Hy-MT2 (hymt2-7b; varsayılan motor, A1): ayrı kilit. Kartın tek
+        # kullanıcı mesajı: <|startoftext|>{talimat}\n\n{metin}<|extra_0|>.
+        from core.mt_engines import registry
+
+        assert registry.DEFAULT_ENGINE == "hymt2-7b"
+        got = collect_mlx(fake_mlx, pipeline_env, registry.DEFAULT_ENGINE)
+        assert got["exit_code"] == 0
+        assert got["prompts"], "MLX'e hiç istem gitmedi"
+        assert not any("<|extra_4|>" in p["prompt"] for p in got["prompts"])
+        assert all(p["prompt"].startswith("<|startoftext|>")
+                   and p["prompt"].endswith("<|extra_0|>") for p in got["prompts"])
+        _check_or_write("mlx_hymt2", got)
 
 
 # ===========================================================================
@@ -558,7 +594,8 @@ class TestDilKapisi:
 
         monkeypatch.setattr("latex_pipeline.translator.LatexTranslator", _Spy)
         out = make_book(pipeline_env, EN_BODY, "elle")
-        assert run_book(out, "hymt-7b", source_lang="de") == 0
+        from core.mt_engines import registry
+        assert run_book(out, registry.DEFAULT_ENGINE, source_lang="de") == 0
         assert [k["source_lang"] for k in seen] == ["de"]
         log = _log(out)
         assert "Kaynak dil elle verildi (--kaynak-dil): Almanca" in log
@@ -585,8 +622,12 @@ class TestDilKapisi:
 # (4) İstemler: kaynak dil adı tek yerden, İngilizce aynen, hedef hep Türkçe
 # ===========================================================================
 class TestIstemler:
-    def test_mlx_istemi_almanca(self, fake_mlx, pipeline_env):
+    def test_mlx_istemi_almanca(self, fake_mlx, pipeline_env, monkeypatch):
         from core.translator import _PLACEHOLDER_CLAUSE
+
+        # Kilit yalnız dil adını ve temel istemi denetler; sözlük-önce (26 Eki'den
+        # beri varsayılan açık) terim bloğunu başa ekler, burada kapalı kip.
+        monkeypatch.setenv("KITAPCEVIR_SOZLUK_ISTEMI", "0")
 
         out = make_book(pipeline_env, DE_BODY, "mlx_de")
         assert run_book(out, "hymt-7b") == 0
@@ -605,6 +646,7 @@ class TestIstemler:
         assert not any("English" in p for p in prompts)
 
     def test_sohbet_istemi_rusca(self, fake_llm_server, monkeypatch, pipeline_env):
+        monkeypatch.setenv("KITAPCEVIR_SOZLUK_ISTEMI", "0")  # bkz. test_mlx_istemi_almanca
         srv = fake_llm_server("ollama", models=[OLLAMA_MODEL],
                               reply=fake_turkish_with_echo)
         _point_sources(monkeypatch, ollama_url=srv.url)
@@ -866,7 +908,7 @@ class TestSozlukVeBellek:
             bt.stats = {}
             bt.config = types.SimpleNamespace(
                 memory_db_path=str(tmp_path / "bellek.db"), project_name="kitap",
-                mt_engine=registry.DEFAULT_ENGINE, source_lang=lang)
+                mt_engine=registry.MEMORY_LEGACY_ENGINE, source_lang=lang)
             bt._init_memory()
             pools[lang] = bt.memory
         assert pools["en"].project_name == "kitap"          # İngilizce anahtar AYNEN

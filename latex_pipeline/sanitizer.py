@@ -211,9 +211,17 @@ _HEADING_CMD_OPEN_RE = re.compile(
 # Yıldızlı başlık da kapsam dışı: LaTeX onu numaralamaz, silinen önek
 # başlığın TEK numarasıdır ("\subsubsection*{§ 1.1. Terminoloji}" numarasız
 # kalıyordu — denetim 2026-09-24 M1#8); orada numara metnin parçasıdır.
+# Önek yalnız bölüm numarası BİÇİMİNDEKİ sayıdır: noktalı çok parçalı numara
+# ("1.1", "2.3.1.") ya da "§" işaretli numara. Tek parçalı sayı başlığın
+# kendi sözcüğü olabilir: yıl ("1984 Olayları"), sıra ("20. Yüzyıl",
+# "1. Dünya Savaşı" ve ardından "2. Dünya Savaşı"), adet ("12 Öfkeli Adam");
+# başlığa gömülen madde numarası ("1. Verileri topla") da içeriktir. Ardışık
+# olsalar bile silinmez: silinen sayı geri gelmez, kalan sayı en çok çift
+# numara ("1.1 1. Giriş") verir. QC bu deseni kaynağa da uyguladığı için
+# kural düzenli ifade olarak kalır (iki taraf aynı biçimi siler).
 SECTION_NUM_PREFIX_RE = re.compile(
     # "§ 1.1. Başlık" (Rusça/Almanca ders kitapları, 2026-09-24) de önektir.
-    r"(\\(?:sub)*section\{)\s*(?:§\s*)?\d+(?:\.\d+)*\.?\s+"
+    r"(\\(?:sub)*section\{)\s*(?:§\s*\d+(?:\.\d+)*|\d+(?:\.\d+)+)\.?\s+"
 )
 
 # ---------------------------------------------------------------------------
@@ -227,14 +235,6 @@ SECTION_NUM_PREFIX_RE = re.compile(
 # (denetim 2026-09-24 M1#1).
 # ---------------------------------------------------------------------------
 
-# Sahte chapter satırı: tam olarak "Chapter N" / "Bölüm N" / "Kısım N"
-# başlıklı \chapter. Bölüm etiketi kelimeleri patterns.py'de tek kaynak;
-# "Kısım" yalnız bu kuralda (2026-06-14 davranışı).
-_SPURIOUS_CHAPTER_RE = re.compile(
-    r"^[ \t]*\\chapter\*?\{\s*(?:" + CHAPTER_LABEL_WORDS + r"|K[ıi]s[ıi]m)"
-    r"\s+\d+\s*\}[ \t]*\r?\n",
-    re.MULTILINE,
-)
 # Bölüm etiketi başlığının "{Chapter 2}" kısmı + satır sonu. "Kısım/Part"
 # BİLEREK yok: kitap içi kısım adıdır (CEVIRI_TALIMATI "Kısım" kullanır),
 # birleştirilmez ve silinmez (denetim M1#2: "Kısım I" + başlık \chapter
@@ -249,6 +249,25 @@ _CHAPTER_LABEL_ARG = (
 _LABEL_LIKE_ARG = (
     r"\s*(?:" + CHAPTER_LABEL_WORDS + r"|K[ıi]s[ıi]m|(?i:Part))"
     r"\s+(?:\d+|[IVXLC]+)\s*\}"
+)
+# Sahte chapter satırı: tam olarak "Chapter N" / "Bölüm N" / "Kısım N"
+# başlıklı \chapter VE ardından (boş satırlar ve başka bu biçimde etiket
+# satırları atlanarak) etiket olmayan bir \chapter{Başlık} geliyor: Marker
+# gerçek başlıktan önce boş bir etiket bölümü üretir. Ardından gövde metni
+# ya da başka bir başlık türü geliyorsa etiket bölümün TEK başlığıdır
+# (bölümlerine ad vermeyen roman, "Chapter 1/2/3"): silinmez; eskiden
+# böyle bir kitabın bütün bölüm başlıkları PDF'den düşüyordu. Bölüm
+# etiketi kelimeleri patterns.py'de tek kaynak; "Kısım" yalnız bu kuralda
+# (2026-06-14 davranışı).
+_SPURIOUS_CHAPTER_LINE = (
+    r"[ \t]*\\chapter\*?\{\s*(?:" + CHAPTER_LABEL_WORDS + r"|K[ıi]s[ıi]m)"
+    r"\s+\d+\s*\}[ \t]*\r?\n"
+)
+_SPURIOUS_CHAPTER_RE = re.compile(
+    r"^" + _SPURIOUS_CHAPTER_LINE
+    + r"(?=(?:[ \t]*\r?\n|" + _SPURIOUS_CHAPTER_LINE + r")*"
+    r"[ \t]*\\chapter\*?\{(?!" + _LABEL_LIKE_ARG + r"))",
+    re.MULTILINE,
 )
 # (0a) "\section{Chapter 2}" + ardından AYNI (section) düzeyde numarasız,
 # etiket biçimli olmayan başlık -> tek \chapter{Başlık} (Marker'ın aynı-düzey
@@ -968,8 +987,9 @@ def fix_substack_rows(math: str) -> Tuple[str, int]:
 # ---------------------------------------------------------------------------
 # Marker '$…$' çevresine boşluk koyuyor; yer tutucu geri yazılınca boşluk
 # kalıyor: "$t^{1/3}$ ’nin", "Şekil 2.1 ’dan", "Denk. (1.3) ’ın". Türkçede
-# kesme işaretiyle ayrılan ekin önünde boşluk olmaz (TDK). Yalnız boşluk
-# silinir; ekin ünlü uyumu modelin işidir, dokunulmaz. Muhafazakâr kural:
+# kesme işaretiyle ayrılan ekin önünde boşluk olmaz (TDK). Burada yalnız
+# boşluk silinir; rakamla biten sayı / formülden sonraki ekin uyumunu
+# ``uyumla_sayi_ekleri`` (C4, 2026-11-11) düzeltir. Muhafazakâr kural:
 #   * önceki öğe satır içi formül / atıf (stash: '$…$', \ensuremath, \ref,
 #     \eqref, \cite …), rakam ya da kapanış ayracı (')' — '\)' dahil — ']');
 #   * kesmeden (’ ya da ') hemen sonra küçük harfle başlayan, en çok
@@ -1005,6 +1025,517 @@ def join_suffix_after_formula(body: str, stash: List[str]) -> Tuple[str, int]:
         return m.group(1)
 
     return _SUFFIX_AFTER_SPACE_RE.sub(_repl, body), count
+
+
+def _is_inline_math_zone(zone: str) -> bool:
+    """Stash bölgesi SATIR İÇİ matematik mi ('$…$' ya da \\ensuremath)?"""
+    return ((zone.startswith("$") and not zone.startswith("$$"))
+            or zone.startswith("\\ensuremath"))
+
+
+# ---------------------------------------------------------------------------
+# C4 (2026-11-11, Beta okuması B-6): satır içi matematik çevresinde boşluk.
+# ---------------------------------------------------------------------------
+# Marker '$…$' çevresine boşluk koyuyor: "sabit kalır ( $a \cdot b$ )",
+# "$r_A = p/(1-e)$ , so". PDF'te açılış ayracı satır sonunda yalnız kalıyor,
+# kapanış ayracı ya da virgül satır başına düşüyordu (bir model koşusunda
+# s.13 ve s.19). Türkçe (ve İngilizce) dizgide açılış ayracından sonra,
+# kapanış ayracından ve noktalamadan önce boşluk olmaz. Kapsam:
+#   * yalnız SATIR İÇİ matematik: stash'te '$…$' / \ensuremath ya da
+#     metindeki '\(…\)'. Display matematikten sonraki noktalama (B-1) C1
+#     kulvarının işidir; matematik olmayan ayraç ("( metin )") dokunulmaz;
+#   * anlamlı boşluk korunur: üç nokta ("$x_1$ ... $x_n$"), oran
+#     ("$a$ : $b$"), noktayla başlayan sayı ("$x$ .5");
+#   * boşluk en çok bir satır sonu içerir (boş satır paragraf sınırıdır).
+_MATH_WS = r"(?:[ \t]+(?:\n[ \t]*)?|\n[ \t]*)"
+_MATH_OPEN_PAREN_SPACE_RE = re.compile(
+    r"(?<!\\)\(" + _MATH_WS + r"(?=__SANSTASH_(\d+)__|\\\()")
+_MATH_CLOSE_SPACE_RE = re.compile(
+    r"(__SANSTASH_(\d+)__|(?<!\\)\\\))" + _MATH_WS
+    + r"(?=\)|[,;!?]|\.(?![.\d])|:(?![ \t]*(?:__SANSTASH_|\\\(|\d)))")
+
+
+def tighten_inline_math_spacing(body: str,
+                                stash: List[str]) -> Tuple[str, int]:
+    """Stash'li gövdede satır içi matematik ile ayraç/noktalama arasındaki
+    boşluğu sil (bkz. C4 B-6). ``(yeni gövde, sayı)``."""
+    count = 0
+
+    def _inline(idx: Optional[str]) -> bool:
+        if idx is None:          # metindeki '\(…\)'
+            return True
+        i = int(idx)
+        return i < len(stash) and _is_inline_math_zone(stash[i])
+
+    def _open(m: "re.Match[str]") -> str:
+        nonlocal count
+        if not _inline(m.group(1)):
+            return m.group(0)
+        count += 1
+        return "("
+
+    def _close(m: "re.Match[str]") -> str:
+        nonlocal count
+        if not _inline(m.group(2)):
+            return m.group(0)
+        count += 1
+        return m.group(1)
+
+    body = _MATH_OPEN_PAREN_SPACE_RE.sub(_open, body)
+    body = _MATH_CLOSE_SPACE_RE.sub(_close, body)
+    return body, count
+
+
+# ---------------------------------------------------------------------------
+# C4 (2026-11-11, Beta okuması B-13): dipnot işaretinden önce boşluk.
+# ---------------------------------------------------------------------------
+# Çeviri zinciri yer tutucuyu geri yazarken '\footnote' önüne boşluk
+# bırakıyor ("iletkenliğidir. \footnote[2]{…}"); PDF'te işaret sözcükten
+# ayrı basılıyordu ("iletkenliğidir. ²", "adlandırılır, ¹"). Kaynakta boşluk
+# yok. İşaret: \footnote, \footnotemark, dipnot gibi kullanılan
+# \textsuperscript{N} ve tabanı olmayan matematik üst simgesi ('$^1$',
+# '${}^{2}$'). Yalnız sayı ya da dipnot simgesi (*, †, ‡): '$^{\circ}$C'
+# derece işaretidir, sayı ile birim arasındaki boşluk korunur. Dokunulmaz:
+# paragraf başı (dipnot TANIMI; B-20, C5), denetim sözcüğünden sonraki
+# boşluk ('\item \footnote'; TeX zaten yutar), tablo hücresi ayracı ('&'),
+# \footnotetext (tanım).
+_FOOTNOTE_MARK_SYMBOL = (r"(?:\d{1,3}|\*{1,3}|\\ast|\\dag(?:ger)?"
+                         r"|\\ddag(?:ger)?|[†‡])")
+_FOOTNOTE_MARK_SPACE_RE = re.compile(
+    r"(?<=[^\s\\&{\[])" + _MATH_WS
+    + r"(?=\\footnote(?:mark)?(?![A-Za-z])"
+    r"|\\textsuperscript\s*\{\s*" + _FOOTNOTE_MARK_SYMBOL + r"\s*\}"
+    r"|__SANSTASH_(\d+)__)")
+_MATH_FOOTNOTE_MARK_RE = re.compile(
+    r"\$\s*(?:\{\s*\})?\^\s*(?:\{\s*" + _FOOTNOTE_MARK_SYMBOL
+    + r"\s*\}|\d)\s*\$")
+_TRAILING_CONTROL_WORD_RE = re.compile(r"\\[A-Za-z]+\*?$")
+# Denetim sözcüğü aranırken geriye bakılan en çok karakter (en uzun
+# LaTeX komut adlarından uzun; tüm gövdeyi taramamak için).
+_CONTROL_WORD_LOOKBACK = 64
+
+
+def join_footnote_marks(body: str, stash: List[str]) -> Tuple[str, int]:
+    """Dipnot işaretinden önceki boşluğu sil (bkz. C4 B-13).
+    ``(yeni gövde, sayı)``."""
+    count = 0
+
+    def _repl(m: "re.Match[str]") -> str:
+        nonlocal count
+        idx = m.group(1)
+        if idx is not None:
+            i = int(idx)
+            if i >= len(stash) or not _MATH_FOOTNOTE_MARK_RE.fullmatch(
+                    stash[i].strip()):
+                return m.group(0)
+        before = m.string[max(0, m.start() - _CONTROL_WORD_LOOKBACK):
+                          m.start()]
+        if _TRAILING_CONTROL_WORD_RE.search(before):
+            return m.group(0)
+        count += 1
+        return ""
+
+    return _FOOTNOTE_MARK_SPACE_RE.sub(_repl, body), count
+
+
+# ---------------------------------------------------------------------------
+# C4 (2026-11-11): rakamla biten sayı / göndermeden sonraki ekin uyumu.
+# ---------------------------------------------------------------------------
+# Model eki rakamın değil yazının sesine göre seçiyor: "(2.1)'ya",
+# "Tablo 1.1'a", "Denk. (1.5)'den", "(1.1)'teki", "$P_{1}$'dan" (üç model
+# koşusunda 10+ yer). Türkçede sayıya gelen ek, sayının OKUNUŞUNUN son
+# sözcüğüne uyar (TDK): 1 "bir" -> 'e, 'den; 5 "beş" -> 'e, 'ten; 10 "on" ->
+# 'a, 'dan; 2.1 "iki nokta bir" -> 'e. Belirlenimci kural:
+#   * okunuşun son sözcüğü son rakam öbeğinden çıkar ("2.6.1" -> bir,
+#     "0,0123" -> yüz yirmi üç -> üç, "398600" -> yüz). Belirsizse
+#     dokunulmaz: sıfırla biten öbek ("2.0" sürüm mü, "10.000" binlik mi),
+#     baştaki sıfır ("007"), kesir ("1/7": "yedide bir" / "bir bölü yedi");
+#   * ek, bilinen ek dizilerinden birine çözümlenir (hal ekleri, -ki, çoğul,
+#     iyelik + hal, ek-fiil, sıra sayısı, -li/-lik) ve uyum yeniden kurulur.
+#     Çözümlenemeyen ya da iki çözümü farklı sonuç veren ek (ünlüyle biten
+#     okunuşta "'i": belirtme 'yi mi, iyelik 'si mi?) dokunulmaz;
+#   * yer: rakamdan, gönderme ayracından ("(2.1)", "[12]") ya da rakamla
+#     biten satır içi formülden ("$n-1$", "$m_{1}$"; üst simge "$x^2$" ve
+#     "$t^{1/3}$" HARİÇ: "kare", "küp" okunur) hemen sonraki kesmeli ek;
+#   * kesmesiz, boşlukla ayrılmış ek ("Şekil 2.1 ten") YALNIZ Türkçe
+#     gönderme sözcüğünden (Şekil, Tablo, Denklem, Bölüm …) sonra ve yalnız
+#     sözcük sanılamayan biçimlerde: "de/da" bağlaç, "ya da" bağlaç olabilir
+#     (dokunulmaz); kaynak dilde kalan metin (kaynakça) gönderme sözcüğü
+#     taşımaz. Eksik ek eklenmez ("(1.4) göre" olduğu gibi kalır).
+# \ref / \eqref göndermesinin numarası derlemede belli olur: dokunulmaz.
+_RAKAM_SOZCUK = ("sıfır", "bir", "iki", "üç", "dört", "beş", "altı", "yedi",
+                 "sekiz", "dokuz")
+_ONLUK_SOZCUK = ("", "on", "yirmi", "otuz", "kırk", "elli", "altmış",
+                 "yetmiş", "seksen", "doksan")
+# Okunuşu "... bin", "... milyon", "... milyar" ile biten sayılar (küçükten
+# büyüğe; trilyon ve üstü metinde ekle pek geçmez, dokunulmaz).
+_BUYUK_BASAMAK = ((10 ** 3, "bin"), (10 ** 6, "milyon"), (10 ** 9, "milyar"))
+_BASAMAK_GRUBU = 1000
+_SAYI_BICIMI_RE = re.compile(r"\d+(?:[.,:]\d+)*")
+_SAYI_AYIRICI_RE = re.compile(r"[.,:]")
+
+
+def sayi_son_sozcugu(sayi: str) -> Optional[str]:
+    """Rakamla yazılmış sayının Türkçe okunuşunun SON sözcüğü ("2.1" ->
+    "bir", "40" -> "kırk"); okunuş belirsizse ``None`` (bkz. C4 ek uyumu)."""
+    if not _SAYI_BICIMI_RE.fullmatch(sayi or ""):
+        return None
+    gruplar = _SAYI_AYIRICI_RE.split(sayi)
+    son = gruplar[-1]
+    n = int(son)
+    if len(gruplar) > 1:
+        if n == 0:                    # "2.0", "10.000": belirsiz
+            return None
+    elif len(son) > 1 and son[0] == "0":
+        return None                   # "007"
+    if n == 0:
+        return "sıfır"
+    if n % 10:
+        return _RAKAM_SOZCUK[n % 10]
+    if n // 10 % 10:
+        return _ONLUK_SOZCUK[n // 10 % 10]
+    if n // 100 % 10:
+        return "yüz"
+    for basamak, ad in _BUYUK_BASAMAK:
+        if n // basamak % _BASAMAK_GRUBU:
+            return ad
+    return None
+
+
+_KALIN_UNLU = "aıou"
+_INCE_UNLU = "eiöü"
+_UNLULER = _KALIN_UNLU + _INCE_UNLU
+_SERT_UNSUZ = "çfhkpsşt"
+_DORTLU_UNLU = {"a": "ı", "ı": "ı", "o": "u", "u": "u",
+                "e": "i", "i": "i", "ö": "ü", "ü": "ü"}
+
+
+def _son_unlu(govde: str) -> str:
+    for ch in reversed(govde):
+        if ch in _UNLULER:
+            return ch
+    return "e"   # okunuş sözcüklerinin hepsinde ünlü var; erişilmez
+
+
+def _ek_I(g: str) -> str:
+    return _DORTLU_UNLU[_son_unlu(g)]
+
+
+def _ek_A(g: str) -> str:
+    return "a" if _son_unlu(g) in _KALIN_UNLU else "e"
+
+
+def _ek_D(g: str) -> str:
+    return "t" if g[-1] in _SERT_UNSUZ else "d"
+
+
+def _kaynastirma(g: str, harf: str) -> str:
+    return harf if g[-1] in _UNLULER else ""
+
+
+# Ek biçimbirimleri: (gözlenen biçimin düzenli ifadesi — her uyum ve
+# kaynaştırma biçimini kabul eder, üretici — gövdeye göre doğru biçim).
+_EK_BIRIMLERI: Dict[str, Tuple[str, Callable[[str], str]]] = {
+    "COGUL": (r"l[ae]r", lambda g: "l" + _ek_A(g) + "r"),
+    "ILGI": (r"n?[ıiuü]n", lambda g: _kaynastirma(g, "n") + _ek_I(g) + "n"),
+    "BELIRTME": (r"y?[ıiuü]", lambda g: _kaynastirma(g, "y") + _ek_I(g)),
+    "IYELIK": (r"s?[ıiuü]", lambda g: _kaynastirma(g, "s") + _ek_I(g)),
+    "YONELME": (r"y?[ae]", lambda g: _kaynastirma(g, "y") + _ek_A(g)),
+    "BULUNMA": (r"[dt][ae]", lambda g: _ek_D(g) + _ek_A(g)),
+    "AYRILMA": (r"[dt][ae]n", lambda g: _ek_D(g) + _ek_A(g) + "n"),
+    "KI": (r"ki", lambda g: "ki"),
+    "VASITA": (r"y?l[ae]", lambda g: _kaynastirma(g, "y") + "l" + _ek_A(g)),
+    "EKFIIL": (r"[dt][ıiuü]r", lambda g: _ek_D(g) + _ek_I(g) + "r"),
+    "HIKAYE": (r"y?[dt][ıiuü]",
+               lambda g: _kaynastirma(g, "y") + _ek_D(g) + _ek_I(g)),
+    "SIRA": (r"[ıiuü]?nc[ıiuü]",
+             lambda g: ("" if g[-1] in _UNLULER else _ek_I(g))
+             + "nc" + _ek_I(g)),
+    "LI": (r"l[ıiuü]", lambda g: "l" + _ek_I(g)),
+    "LIK": (r"l[ıiuü]k", lambda g: "l" + _ek_I(g) + "k"),
+    # İyelikten sonra 'n' kaynaştırmalı hal ekleri ("2.1'ine", "'sinde").
+    "N_YONELME": (r"n[ae]", lambda g: "n" + _ek_A(g)),
+    "N_BELIRTME": (r"n[ıiuü]", lambda g: "n" + _ek_I(g)),
+    "N_ILGI": (r"n[ıiuü]n", lambda g: "n" + _ek_I(g) + "n"),
+    "N_BULUNMA": (r"n[dt][ae]", lambda g: "nd" + _ek_A(g)),
+    "N_AYRILMA": (r"n[dt][ae]n", lambda g: "nd" + _ek_A(g) + "n"),
+}
+# Sayıdan sonra beklenen ek dizileri (başka dizi çözümlenmez, dokunulmaz).
+_EK_DIZILERI: Tuple[Tuple[str, ...], ...] = (
+    ("ILGI",), ("ILGI", "KI"), ("BELIRTME",), ("IYELIK",), ("YONELME",),
+    ("BULUNMA",), ("BULUNMA", "KI"), ("BULUNMA", "EKFIIL"), ("AYRILMA",),
+    ("VASITA",), ("EKFIIL",), ("HIKAYE",), ("SIRA",), ("LI",), ("LIK",),
+    ("IYELIK", "N_YONELME"), ("IYELIK", "N_BELIRTME"), ("IYELIK", "N_ILGI"),
+    ("IYELIK", "N_BULUNMA"), ("IYELIK", "N_AYRILMA"),
+    ("IYELIK", "N_BULUNMA", "KI"),
+    ("COGUL",), ("COGUL", "BELIRTME"), ("COGUL", "ILGI"),
+    ("COGUL", "YONELME"), ("COGUL", "BULUNMA"), ("COGUL", "AYRILMA"),
+    ("COGUL", "BULUNMA", "KI"), ("COGUL", "VASITA"), ("COGUL", "EKFIIL"),
+)
+_EK_DIZISI_RE = tuple(
+    (dizi, re.compile("".join("(" + _EK_BIRIMLERI[b][0] + ")" for b in dizi)))
+    for dizi in _EK_DIZILERI)
+
+
+def ek_uyumla(sozcuk: str, ek: str) -> Optional[str]:
+    """*sozcuk* (okunuşun son sözcüğü) ile uyumlu ek biçimi: ("bir", "ya")
+    -> "e", ("beş", "den") -> "ten". Ek bilinen dizilere çözümlenemezse ya
+    da çözümler farklı sonuç verirse ``None`` (bkz. C4 ek uyumu)."""
+    sonuclar = set()
+    for dizi, desen in _EK_DIZISI_RE:
+        if not desen.fullmatch(ek):
+            continue
+        govde = sozcuk
+        for birim in dizi:
+            govde += _EK_BIRIMLERI[birim][1](govde)
+        sonuclar.add(govde[len(sozcuk):])
+    if len(sonuclar) != 1:
+        return None
+    return sonuclar.pop()
+
+
+_EK_HARFLERI = "a-zçğıöşü"
+_EK_SONU = r"(?![’'\w])"
+# (1) Rakam ya da gönderme ayracı + kesme + ek. Rakam öncesi: rakam,
+# kesir çizgisi, üst/alt simge işareti, ayırıcı değil ("1/7'si", ".5'ten").
+_SAYI_KESME_EK_RE = re.compile(
+    r"(?<![\d/^_.,:])(?P<sayi>\d+(?:[.,:]\d+)*)(?P<ayrac>[)\]]?)"
+    r"(?P<kesme>[’'])(?P<ek>[" + _EK_HARFLERI + r"]+)" + _EK_SONU)
+# (2) Satır içi formül (stash) ya da '\(…\)' + kesme + ek.
+_FORMUL_KESME_EK_RE = re.compile(
+    r"(?:__SANSTASH_(?P<idx>\d+)__"
+    r"|(?<!\\)\\\((?P<ic>(?:(?!\\[()]|\n[ \t]*\n).)*?)\\\))"
+    r"(?P<kesme>[’'])(?P<ek>[" + _EK_HARFLERI + r"]+)" + _EK_SONU, re.DOTALL)
+# (3) Kesmesiz, boşlukla ayrılmış ek — yalnız Türkçe gönderme sözcüğünden
+# sonra ve sözcük sanılamayan biçimler ("de/da", "ya" bağlaç olabilir).
+_GONDERME_SOZCUGU = (r"(?:Şekil|şekil|Şek\.|şek\.|Tablo|tablo|Tab\.|tab\."
+                     r"|Denklem|denklem|Denk\.|denk\.|Eşitlik|eşitlik"
+                     r"|Bölüm|bölüm|Kısım|kısım|Altbölüm|altbölüm|Kesim"
+                     r"|kesim|Sayfa|sayfa|§)")
+_SAYI_AYRIK_EK_RE = re.compile(
+    r"(?P<on>" + _GONDERME_SOZCUGU + r"[ \t~]*\(?)"
+    r"(?P<sayi>\d+(?:[.,:]\d+)*)(?P<ayrac>[)\]]?)[ \t]+"
+    r"(?P<ek>[dt][ae]n|[dt][ae]ki|n[ıiuü]n|y[ıiuü]|yl[ae]|t[ae])"
+    + _EK_SONU)
+# Formül sonundaki rakam: düz sayı ("n-1", "= 398600") ya da alt simge
+# ("m_1", "P_{1}"). Üst simge, kesir, ayraç sonu dokunulmaz.
+_FORMUL_SON_RAKAM_RE = re.compile(
+    r"(?:(?<![\w^_{}\\/.,])(\d+(?:[.,]\d+)*)|_\{?\s*(\d+)\s*\}?)$")
+_FORMUL_SON_BOSLUK_RE = re.compile(r"(?:\\[,;:! ]|~|\s)+$")
+# Kesmesiz eke eklenen kesme işareti (tipografik; LaTeX'te ' ile aynı
+# basılır, EPUB'da doğru görünür).
+_EK_KESME_ISARETI = "’"
+
+
+def _formul_son_sozcugu(icerik: str) -> Optional[str]:
+    """Satır içi formül rakamla bitiyorsa okunuşunun son sözcüğü."""
+    m = _FORMUL_SON_RAKAM_RE.search(_FORMUL_SON_BOSLUK_RE.sub("", icerik))
+    if not m:
+        return None
+    return sayi_son_sozcugu(m.group(1) or m.group(2))
+
+
+def _stash_formul_icerigi(zone: str) -> Optional[str]:
+    if zone.startswith("$") and not zone.startswith("$$"):
+        return zone[1:-1] if len(zone) >= 2 and zone.endswith("$") else None
+    m = re.match(r"\\ensuremath\s*\{(.*)\}$", zone, re.DOTALL)
+    return m.group(1) if m else None
+
+
+def uyumla_sayi_ekleri(body: str, stash: List[str]) -> Tuple[str, int]:
+    """Stash'li gövdede sayı / göndermeden / rakamla biten formülden sonraki
+    ekin uyumunu düzelt (bkz. C4 ek uyumu). ``(yeni gövde, sayı)``."""
+    count = 0
+
+    def _duzelt(sozcuk: Optional[str], ek: str) -> Optional[str]:
+        if sozcuk is None:
+            return None
+        yeni = ek_uyumla(sozcuk, ek)
+        return None if yeni is None or yeni == ek else yeni
+
+    def _sayi(m: "re.Match[str]") -> str:
+        nonlocal count
+        yeni = _duzelt(sayi_son_sozcugu(m.group("sayi")), m.group("ek"))
+        if yeni is None:
+            return m.group(0)
+        count += 1
+        return m.group("sayi") + m.group("ayrac") + m.group("kesme") + yeni
+
+    def _formul(m: "re.Match[str]") -> str:
+        nonlocal count
+        if m.group("idx") is not None:
+            i = int(m.group("idx"))
+            icerik = (_stash_formul_icerigi(stash[i])
+                      if i < len(stash) else None)
+        else:
+            icerik = m.group("ic")
+        if icerik is None:
+            return m.group(0)
+        yeni = _duzelt(_formul_son_sozcugu(icerik), m.group("ek"))
+        if yeni is None:
+            return m.group(0)
+        count += 1
+        bas = m.group(0)[:m.start("kesme") - m.start()]
+        return bas + m.group("kesme") + yeni
+
+    def _ayrik(m: "re.Match[str]") -> str:
+        nonlocal count
+        sozcuk = sayi_son_sozcugu(m.group("sayi"))
+        yeni = ek_uyumla(sozcuk, m.group("ek")) if sozcuk else None
+        if yeni is None:
+            return m.group(0)
+        count += 1
+        return (m.group("on") + m.group("sayi") + m.group("ayrac")
+                + _EK_KESME_ISARETI + yeni)
+
+    body = _SAYI_AYRIK_EK_RE.sub(_ayrik, body)
+    body = _SAYI_KESME_EK_RE.sub(_sayi, body)
+    body = _FORMUL_KESME_EK_RE.sub(_formul, body)
+    return body, count
+
+
+# ---------------------------------------------------------------------------
+# C4 (2026-11-11, Beta okuması B-5): düzyazı tırnakları.
+# ---------------------------------------------------------------------------
+# XeLaTeX'in TeX bağlamaları düz '"' karakterini KAPANIŞ tırnağı (”) basar:
+# '"Gök Düzeni"' PDF'te '”Gök Düzeni”' çıkıyordu (her model koşusunda).
+# Türkçe dizgide çift tırnak “…”, tek tırnak ‘…’ (TDK). Kurallar:
+#   * Çift tırnakta birim paragraftır (boş satır). Paragraftaki her çift
+#     tırnak işareti (" “ ” „) bağlamından açılış (önünde boşluk/ayraç,
+#     ardında boşluk olmayan) ya da kapanış (önünde boşluk olmayan,
+#     ardında boşluk/noktalama) diye sınıflanır. Sıra açılış-kapanış diye
+#     dönüşümlü değilse (iç içe, tek kalmış, inç işareti 5") ya da bir
+#     işaretin yönü belirsizse paragrafa DOKUNULMAZ. Almanca „…“ ve yönü
+#     ters basılmış ”…” de “…” olur.
+#   * Tek tırnak yalnız kesin çiftte: boşluk/ayraç sonrası açılan, içinde
+#     kesme işareti geçmeyen, boşluk/noktalamayla kapanan tek satırlık öbek
+#     ('ideal', ‚ideal‘, ’ideal’). Kesme işareti (Kepler'in, Ankara 'da)
+#     çift kuramaz; LaTeX tırnakları (``…'') olduğu gibi kalır.
+#   * Matematik, \cite/\ref/\label anahtarı, kod (verbatim, \verb — stash'te),
+#     \texttt, URL (\url, \href hedefi, çıplak adres), dosya yolu
+#     (\includegraphics, \input; yol biçimli öbek "/usr/bin/x"), \char"201C
+#     ve yorum satırı dışında. Değişim karakter karakter (uzunluk korunur).
+_TIRNAK_KORUNAN_RE = re.compile(
+    r"\\(?:url|path|nolinkurl|texttt|includegraphics|input|include"
+    r"|hyperlink|hypertarget|lstinline|href)\*?(?:\s*\[[^\]\n]*\])?"
+    r"\s*\{(?:[^{}]|\{[^{}]*\})*\}"
+    r"|\\(?:char|symbol)\s*(?:\{[^{}\n]*\}|[\"'`]?[0-9A-Fa-f]+)"
+    r"|(?<!\\)%[^\n]*"
+    r"|(?:https?://|www\.)[^\s{}]+")
+_TIRNAK_MASKE = "\x01"
+_PARAGRAF_SINIRI_RE = re.compile(r"\n[ \t]*\n")
+_CIFT_TIRNAKLAR = "\"“”„"
+_ACILIS_ONCESI = "([{—–-~"
+_KAPANIS_SONRASI = ".,;:!?)]}…—–-'’\\~"
+_KAPANIS_ONCESI_DEGIL = "([{"
+# Açılış tırnağından hemen sonra gelemeyen (kapanış bağlamı) noktalama.
+_ACILIS_SONRASI_DEGIL = ".,;:!?)]}…"
+# Yol biçimli tırnak içi: boşluksuz ve '/' içeren öbek ya da Windows yolu
+# ("C:\dizin"). Ters bölü tek başına yol sayılmaz (LaTeX komutu olabilir).
+_YOL_BICIMI_RE = re.compile(r"[^\s]*/[^\s]*|[A-Za-z]:\\[^\s]*")
+# Tek tırnaklı öbeğin en çok uzunluğu (kısa alıntı / terim; uzun aralık
+# kesme işaretleri arasında yanlış eşleşme riskini büyütür).
+_TEK_TIRNAK_EN_COK = 120
+_TEK_TIRNAK_RE = re.compile(
+    r"(?:(?<=[\s(\[{—–“\"])|^)([’'‚])"
+    r"([^\s'’‘‚\x01](?:[^'’‘‚\n\x01]{0," + str(_TEK_TIRNAK_EN_COK)
+    + r"}[^\s'’‘‚\x01])?)"
+    r"([’'‘])(?=[\s.,;:!?)\]}…—–\\\"”]|$)", re.MULTILINE)
+
+
+# İşaretlenmemiş kod izi: dizgi tırnaklı çağrı / atama / indis
+# ("torch.device('cuda:0' if …)", "x = 'a'", "df['sütun']"). Marker satır
+# içi kodu \texttt'siz bırakabiliyor (bir model koşusu: dl160); böyle bir
+# paragrafın tırnaklarına dokunulmaz.
+_KOD_IZI_RE = re.compile(
+    r"[\w.\]]\(\s*['\"]|\w\[\s*['\"]|\w\s*[=!]=?\s*['\"]")
+_TUM_TIRNAKLAR_RE = re.compile("[\"“”„'’‘‚]")
+
+
+def _tirnak_maskesi(text: str) -> str:
+    """Tırnak dönüşümünün dokunmayacağı aralıklar maskelenmiş kopya
+    (uzunluk aynı). Kod izi taşıyan paragrafın tırnakları da maskelenir."""
+    masked = _TIRNAK_KORUNAN_RE.sub(
+        lambda m: _TIRNAK_MASKE * len(m.group(0)), text)
+    if not _KOD_IZI_RE.search(masked):
+        return masked
+    parcalar: List[str] = []
+    bas = 0
+    for sinir in list(_PARAGRAF_SINIRI_RE.finditer(masked)) + [None]:
+        son = sinir.start() if sinir else len(masked)
+        para = masked[bas:son]
+        if _KOD_IZI_RE.search(para):
+            para = _TUM_TIRNAKLAR_RE.sub(_TIRNAK_MASKE, para)
+        parcalar.append(para)
+        if sinir:
+            parcalar.append(sinir.group(0))
+            bas = sinir.end()
+    return "".join(parcalar)
+
+
+def _cift_tirnak_paragraf(chars: List[str], masked: str,
+                          bas: int, son: int) -> int:
+    """[bas, son) paragrafındaki çift tırnakları Türkçe yap; değişen çift
+    sayısı. Belirsiz / dengesiz paragrafa dokunmaz."""
+    konumlar = [i for i in range(bas, son) if masked[i] in _CIFT_TIRNAKLAR]
+    if not konumlar:
+        return 0
+    roller: List[str] = []
+    for i in konumlar:
+        once = masked[i - 1] if i > bas else ""
+        sonra = masked[i + 1] if i + 1 < son else ""
+        acilis = ((not once or once.isspace() or once in _ACILIS_ONCESI)
+                  and bool(sonra) and not sonra.isspace()
+                  and sonra not in _ACILIS_SONRASI_DEGIL)
+        # Kapanıştan sonra küçük harf: tırnaklı ifadeye gelen ek (TDK:
+        # kesme işaretsiz, “Çalıkuşu”nu).
+        kapanis = (bool(once) and not once.isspace()
+                   and once not in _KAPANIS_ONCESI_DEGIL
+                   and (not sonra or sonra.isspace()
+                        or sonra in _KAPANIS_SONRASI
+                        or sonra in _CIFT_TIRNAKLAR
+                        or (sonra.isalpha() and sonra.islower())))
+        if acilis == kapanis:
+            return 0
+        roller.append("a" if acilis else "k")
+    if len(roller) % 2 or any(r != ("a" if j % 2 == 0 else "k")
+                              for j, r in enumerate(roller)):
+        return 0
+    degisen = 0
+    for j in range(0, len(konumlar), 2):
+        a, k = konumlar[j], konumlar[j + 1]
+        if _YOL_BICIMI_RE.fullmatch("".join(chars[a + 1:k])):
+            continue
+        if chars[a] != "“" or chars[k] != "”":
+            chars[a], chars[k] = "“", "”"
+            degisen += 1
+    return degisen
+
+
+def turkce_tirnaklar(body: str) -> Tuple[str, int]:
+    """Düzyazıdaki düz / Almanca / yönü ters tırnakları Türkçe “…” ve ‘…’
+    yap (bkz. C4 B-5). ``(yeni gövde, değişen çift sayısı)``."""
+    if not any(ch in body for ch in "\"„”'’‚"):
+        return body, 0
+    masked = _tirnak_maskesi(body)
+    chars = list(body)
+    count = 0
+    bas = 0
+    for sinir in list(_PARAGRAF_SINIRI_RE.finditer(masked)) + [None]:
+        son = sinir.start() if sinir else len(masked)
+        count += _cift_tirnak_paragraf(chars, masked, bas, son)
+        bas = sinir.end() if sinir else son
+    for m in _TEK_TIRNAK_RE.finditer(masked):
+        acan, kapayan = m.group(1), m.group(3)
+        if kapayan == "‘" and acan != "‚":
+            continue
+        if _YOL_BICIMI_RE.fullmatch(m.group(2)):
+            continue
+        a, k = m.start(1), m.start(3)
+        if chars[a] != "‘" or chars[k] != "’":
+            chars[a], chars[k] = "‘", "’"
+            count += 1
+    return "".join(chars), count
 
 
 def _math_wrap(name: str, char: str) -> str:
@@ -1188,7 +1719,16 @@ del _char, _name
 _EPUB_AT_PLACEHOLDER_RE = re.compile(r"@@[A-Z]+(?:\d+@@)?")
 
 # @Bilinmeyen0000, @Unknown123 -- EPUB unknown reference placeholders
-_EPUB_NAMED_PLACEHOLDER_RE = re.compile(r"@[A-Za-z]+\d+\b")
+# (çeviri modelinin bozduğu ad koruma yer tutucusu: @@UNKNOWN0000@@ ->
+# "@Bilinmeyen0000"). Yalnız yer tutucu kategori sözcükleri (core/
+# ner_protector.py) ve önünde harf/rakam/nokta/@ YOKKEN: eski "@harf+rakam"
+# deseni e-posta alan adını ("ad@web3.example" -> "ad.org"), kullanıcı adını
+# ("@gozlemci2020") ve sürüm etiketini ("paket@v4") \url / \href içinde
+# bile siliyordu.
+_EPUB_NAMED_PLACEHOLDER_RE = re.compile(
+    r"(?<![\w.@])@(?i:unknown|known|bilinmeyen|bilinmiyor|person|org"
+    r"|kurum|work|eser|term|terim)_?\d+\b"
+)
 
 # kindle:embed:XXXX -- Kindle-specific embed URLs
 _EPUB_KINDLE_EMBED_RE = re.compile(
@@ -1227,31 +1767,43 @@ _PUBLISHER_PATTERNS: List[re.Pattern] = [
     ),
     # Textual "Check for updates" (standalone line)
     re.compile(r"^\s*Check\s+for\s+updates\s*$", re.MULTILINE | re.IGNORECASE),
-    # Creative Commons boilerplate (multi-line)
-    re.compile(
-        r"This\s+(chapter|article|work)\s+is\s+licensed\s+under\s+"
-        r"(a\s+)?Creative\s+Commons.*?(?=\n\n|\Z)",
-        re.DOTALL | re.IGNORECASE,
-    ),
-    # Open Access notice
-    re.compile(
-        r"Open\s+Access\s+This\s+(chapter|article|book).*?(?=\n\n|\Z)",
-        re.DOTALL | re.IGNORECASE,
-    ),
-    # Copyright line: "(c) The Author(s) YYYY" or "Copyright (c) YYYY Springer"
-    re.compile(
-        r"^\s*(?:\\textcopyright|\(c\)|©)\s+(?:The\s+Author|Springer|"
-        r"[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*).*?\d{4}.*$",
-        re.MULTILINE | re.IGNORECASE,
-    ),
-    # Springer Nature link (bare DOI boilerplate). NOT \href{}/\url{} icindeki
-    # DOI'lere dokunma (kaynakca citation'lari mesru) ve { } sinirini ASLA asma
-    # (yoksa \href{doi}{text} yapisinin kapanis parantezleri yenir -> brace
-    # dengesizligi -> XeLaTeX belgeyi yutar). Sadece bare/standalone DOI silinir.
-    re.compile(
-        r"(?<![{/=])https?://doi\.org/10\.\d{4,5}/[^\s}{]+",
-    ),
+    # 2026-11-11 (Berke: "kesin gereksiz olduklarından emin ol, ona göre sil"):
+    # bu listeden üç desen ÇIKARILDI, çünkü kesin gereksiz olmayanı siliyorlardı:
+    # - çıplak DOI: kaynakçadaki makale DOI'lerini siliyordu (AI/ML kitabında
+    #   313 DOI'den 162'si). DOI artık kalır; _wrap_raw_urls onu \url{} içine alır.
+    # - Creative Commons / "Open Access This chapter ..." lisans metni: lisans
+    #   gereği çeviride korunması gerekebilir; kalır (külliyatta örneği yok).
+    # - telif satırı: künye sayfasındaki satır künyenin parçasıdır. Yalnız ilk
+    #   bölümden SONRA metne sızmış telif alt bilgisi silinir; ayrı adım:
+    #   _remove_leaked_copyright_footer (aşağıdaki _COPYRIGHT_LINE_RE).
 ]
+
+# Telif satırı: "(c) The Author(s) YYYY", "© Springer Nature ... YYYY".
+# 2026-11-11 (kayıpsızlık): eski desen IGNORECASE ile "(c)"den sonraki her
+# sözcüğü yayıncı adı sayıyor, dört basamak şartını da satırdaki matematiğin
+# geçici yer tutucusu (__SANSTASH_1411__) karşılıyordu; "(c) ..." diye başlayan
+# gerçek bir liste maddesi siliniyordu (160 sayfalık derin öğrenme çevirisi).
+# Artık satırda yazar/yayıncı işareti ve gerçek bir yıl (19xx ya da 20xx;
+# rakama ya da alt çizgiye bitişik değil) şart; satır sınırı aşılmaz. İşaretten
+# hemen sonra büyük harfli ad gelmesi şartı eski desenden aynen kalır.
+_COPYRIGHT_LINE_RE = re.compile(
+    r"^[ \t]*(?:\\textcopyright|\(c\)|©)[ \t]+"
+    r"(?=[^\n]*?(?i:author|yazar|editor|editör|springer|elsevier|wiley|"
+    r"nature|verlag|press|publish|ltd\b|gmbh|\bag\b|\binc\b|"
+    r"all\s+rights\s+reserved|licen[cs]e|lisans))"
+    r"(?:The[ \t]+Author|Springer|"
+    r"[A-ZÇĞİÖŞÜ][a-zçğıöşü]+(?:[ \t]+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)*)"
+    r"[^\n]*?(?<![\d_])(?:19|20)\d{2}(?![\d_])[^\n]*$",
+    re.MULTILINE,
+)
+# İzin/alıntı künyesi içeriktir (şekil altındaki "Reprinted with permission"):
+# telif işareti taşısa da silinmez.
+_COPYRIGHT_CREDIT_RE = re.compile(
+    r"(?i:reprint|reproduc|permission|courtesy|adapted|used\s+with|"
+    r"izniyle|izin|uyarlan|alıntı)"
+)
+# Künye sayfasını gövdeden ayıran ilk bölüm başlığı.
+_FIRST_HEADING_RE = re.compile(r"\\(?:part|chapter|section)\*?\s*[\[{]")
 
 # --- PDF page header artifacts ---
 # Patterns like "2 1 Introduction", "88 6 Operator Networks", "xvi Contents"
@@ -1306,6 +1858,10 @@ _DATE_LINE_RE = re.compile(
 # --- MT prompt leakage patterns ---
 # Imported from patterns.py (DRY -- single source of truth)
 _PROMPT_LEAK_PATTERNS = PROMPT_LEAK_PATTERNS
+# Yalnız noktalamadan oluşan dolu satır (sızıntı artığı temizliğinin
+# karakter kümesi). Gövdede önceden duranlar içeriktir, korunur.
+_PUNCT_ONLY_LINE_RE = re.compile(
+    r"^[ \t]*[.,;:!?\-–—]+[ \t]*$", re.MULTILINE)
 
 # --- CJK character artifact patterns ---
 # HY-MT 7B training data artifacts: Chinese/Japanese/Korean characters
@@ -1319,6 +1875,8 @@ _CJK_ARTIFACT_RE = re.compile(
     r"\uff00-\uffef"         # Halfwidth/Fullwidth Forms (CJK punctuation)
     r"]+"
 )
+# Sızıntı kalıbı listesinde CJK silen kalıbı tanımak için örnek dizi.
+_CJK_PROBE = "改善看板"
 
 # --- Broken href patterns ---
 # \href{#page-XXX-0}{\[ NNN}] from Marker PDF extraction.
@@ -1411,22 +1969,46 @@ _HTML_EM_RE = re.compile(r"<em>(.*?)</em>", re.IGNORECASE | re.DOTALL)
 # <strong>text</strong> -> \textbf{text}
 _HTML_STRONG_RE = re.compile(r"<strong>(.*?)</strong>", re.IGNORECASE | re.DOTALL)
 
-# Phase 2: Strip all remaining HTML tags.
-# This single pattern catches ALL HTML open/close/self-closing tags.
-# Handles tags with attributes: <div class="foo">, <col style="width:10%"/>, etc.
-# The + quantifier on the outer group ensures we catch repetition bursts
-# (e.g. 1400 consecutive </colgroup> tags) in one pass.
-_HTML_TAG_STRIP_RE = re.compile(
-    r"(?:"
-    r"</?(?:colgroup|tbody|thead|tfoot|tr|td|th|table|div|span|p|br|hr|ul|ol|li"
+# Phase 2: Strip structural HTML tags.
+# Tek etiket (açılış/kapanış/kendini kapatan, öznitelikli: <div class="foo">,
+# <col style="width:10%"/>). Büyük/küçük harf DUYARLI: model ve Marker
+# artıkları küçük harflidir; "<Object>", "<Label, Source>" tür adıdır.
+_HTML_ONE_TAG_RE = re.compile(
+    r"<(/?)(colgroup|tbody|thead|tfoot|tr|td|th|table|div|span|p|br|hr|ul|ol|li"
     r"|dd|dt|dl|nav|header|footer|section|article|aside|main|figure|figcaption"
     r"|blockquote|pre|code|img|input|button|form|select|option|textarea"
     r"|label|fieldset|legend|details|summary|dialog|template|slot|canvas"
     r"|video|audio|source|track|embed|object|param|iframe|link|meta|style"
-    r"|script|noscript|col)\b[^>]*/?>)"
-    r"+",  # Greedy + to eat repetition bursts in one match
-    re.IGNORECASE,
+    r"|script|noscript|col)\b[^<>\n]*?(/?)>"
 )
+
+
+def _structural_html_tag_spans(text: str,
+                               pairs: bool = True) -> List[Tuple[int, int]]:
+    """Silinecek HTML etiketlerinin aralıkları (sıralı).
+
+    Yapısal sayılan etiket: (a) başka bir etiketle arasında yalnız boşluk
+    olan (yığın: "</colgroup></colgroup>", "<ul><li>"), (b) *pairs* ise
+    aynı satırda eşiyle açılıp kapanan ("<span …>metin</span>"; model
+    çıktısı). Tek başına anılan etiket düzyazıdır, kalır."""
+    tags = list(_HTML_ONE_TAG_RE.finditer(text))
+    keep_out = set()
+    for k in range(1, len(tags)):
+        if not text[tags[k - 1].end():tags[k].start()].strip():
+            keep_out.update((k - 1, k))
+    if not pairs:
+        return [(tags[k].start(), tags[k].end()) for k in sorted(keep_out)]
+    open_by_line: Dict[Tuple[int, str], List[int]] = {}
+    for k, m in enumerate(tags):
+        line = text.count("\n", 0, m.start())
+        if m.group(3):                       # kendini kapatan: eşi olmaz
+            continue
+        key = (line, m.group(2))
+        if not m.group(1):
+            open_by_line.setdefault(key, []).append(k)
+        elif open_by_line.get(key):
+            keep_out.update((open_by_line[key].pop(), k))
+    return [(tags[k].start(), tags[k].end()) for k in sorted(keep_out)]
 
 # Phase 3: HTML entities -> proper characters or LaTeX.
 _HTML_ENTITY_MAP: Dict[str, str] = {
@@ -1936,6 +2518,42 @@ def _code_spans(text: str) -> List[Tuple[int, int]]:
 
 def _in_spans(start: int, end: int, spans: List[Tuple[int, int]]) -> bool:
     return any(s < end and start < e for s, e in spans)
+
+
+# Satır içi kod: \texttt{…} (iç içe parantez dengeli) ve \lstinline (ayraçlı
+# ya da parantezli). \verb ve kod ortamları genel stash'tedir; bunlar
+# değildir, ama içleri kod olduğu için metin temizliği kurallarının (bağ
+# kalıntısı, HTML etiketi) dışındadır.
+_INLINE_CODE_OPEN_RE = re.compile(
+    r"\\texttt\s*(?=\{)|\\lstinline\s*(?:\[[^\]\n]*\])?\s*(?=[^\sA-Za-z*])")
+
+
+# Markdown bağ kalıntısının hedefi adres görünümündedir: şema ("https:",
+# "mailto:"), "www.", "#çapa", kök ya da göreli yol, ya da boşluksuz ve
+# nokta / eğik çizgi taşıyan ad ("ornek.org", "ek/tablo.html"). Hedefi böyle
+# olmayan "[…](…)" ("a[i](x, y)", "[a-z](\d+)") metindir, silinmez.
+_LINK_TARGET_RE = re.compile(
+    r"(?:[A-Za-z][A-Za-z0-9+.-]*:|www\.|#|\.{0,2}/)\S*$"
+    r"|[^\s\\{}]*[./][^\s\\{}]*$")
+
+
+def _inline_code_spans(text: str) -> List[Tuple[int, int]]:
+    """``\\texttt{…}`` ve ``\\lstinline…`` aralıkları (kapanmayan dahil
+    edilmez)."""
+    spans: List[Tuple[int, int]] = []
+    for m in _INLINE_CODE_OPEN_RE.finditer(text):
+        pos = m.end()
+        if pos >= len(text):
+            continue
+        if text[pos] == "{":
+            close = _brace_group_end(text, pos)
+        else:
+            close = text.find(text[pos], pos + 1)
+            if text.find("\n", pos, close if close >= 0 else None) >= 0:
+                close = -1
+        if close >= 0:
+            spans.append((m.start(), close + 1))
+    return spans
 
 
 def _is_wrapped_float(text: str, m: "re.Match[str]") -> bool:
@@ -2520,6 +3138,39 @@ def _balanced_chunks(math: str, cuts: List[int],
     return [c for c in chunks if c]
 
 
+# Matematik içindeki ortamlar (matris, dizi, cases, aligned ...) satır ve
+# sütun yapısı taşır: bölücü içlerine '\\' koyarsa ya da hizalayıcı '&'
+# eklerse matrisin satır/sütun sayısı değişir, terimler başka hücreye kayar
+# ve XeLaTeX hata vermez. Bölme ve hizalama adayları yalnız bu ortamların
+# DIŞINDA aranır.
+_MATH_INNER_ENV_TOKEN_RE = re.compile(r"\\(begin|end)\s*\{[^{}]*\}")
+
+
+def _math_env_spans(math: str) -> List[Tuple[int, int]]:
+    """Matematik metnindeki en dıştaki ``\\begin{X}…\\end{X}`` aralıkları.
+
+    Kapanmayan ortam metnin sonuna kadar sürer (şüphede korunur)."""
+    spans: List[Tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for m in _MATH_INNER_ENV_TOKEN_RE.finditer(math):
+        if m.group(1) == "begin":
+            if depth == 0:
+                start = m.start()
+            depth += 1
+        elif depth:
+            depth -= 1
+            if depth == 0:
+                spans.append((start, m.end()))
+    if depth:
+        spans.append((start, len(math)))
+    return spans
+
+
+def _pos_in_spans(pos: int, spans: List[Tuple[int, int]]) -> bool:
+    return any(a <= pos < b for a, b in spans)
+
+
 # Satır genişliği (em) ve bölme eşiği.
 # Tahmin gerçeğin en çok %12 altında kaldı (oran ≥ 0,88): tahmin
 # 0,88 × satır genişliğini aşmıyorsa denklem gerçekten sığar. Eşiği aşan
@@ -2639,13 +3290,18 @@ class LatexSanitizer:
     # G3a-3: sanitize() çağrısı başına metin satırının em genişliği (yalnız
     # tam belgede önsözden okunur; None = bilinmiyor).
     _math_line_em: Optional[float] = None
+    # Kaynak gövde (çevrilen metnin aslı). Verilirse yerel model kipinde
+    # yalnız kaynakta GEÇMEYEN Çince/Japonca/Korece dizi silinir; verilmezse
+    # hiçbiri silinmez, sayısı raporlanır.
+    source_body: Optional[str] = None
 
     def __init__(self, source_lang: Optional[str] = None,
                  target_lang: str = "tr",
                  manual_translation: bool = False,
                  user_defined_envs=None,
                  source_format: Optional[str] = None,
-                 image_dirs: Optional[Iterable] = None):
+                 image_dirs: Optional[Iterable] = None,
+                 source_body: Optional[str] = None):
         # source_lang verilmezse eski varsayım ("en") sürer; YALNIZ açıkça
         # verilen dil "bilinen" sayılır (F2-05: İngilizce kaynağa özgü dizgi
         # kuralı tahminle uygulanmaz — Yol A'da kaynak dil ölçülmez).
@@ -2671,6 +3327,7 @@ class LatexSanitizer:
         # ajanin BILINCLI biraktigi Ingilizceyi (alinti, kaynakca) bozuyordu.
         # Gercek cevrilmemis kalinti QC raporunda gorunur, sessizce ezilmez.
         self.manual_translation = manual_translation
+        self.source_body = source_body
 
     def sanitize(self, latex_body: str) -> Tuple[str, SanitizeReport]:
         """Main entry point.  Returns ``(cleaned_body, report)``.
@@ -2744,6 +3401,7 @@ class LatexSanitizer:
         # --- Pre-translation cleanup ---
         body = self._clean_epub_artifacts(body, report)    # EPUB placeholders
         body = self._remove_publisher_artifacts(body, report)
+        body = self._remove_leaked_copyright_footer(body, report)
         body = self._remove_check_updates_logo(body, report)
         body = self._fix_double_backslash_artifacts(body, report)
         body = self._fix_unbalanced_inline_math_parens(body, report)
@@ -2802,11 +3460,33 @@ class LatexSanitizer:
         # G3a-6 (mt okuma MT-22): \substack koşulları alt alta (kod bölgesi
         # hariç; \(...\) genel stash'te olmadığı için gövdeye de uygulanır).
         stash, body = self._fix_substack_rows(stash, body, report)
+        # C4 B-6 (2026-11-11): "( $x$ )" -> "($x$)", "$x$ ," -> "$x$,".
+        body, n_mspace = tighten_inline_math_spacing(body, stash)
+        if n_mspace:
+            report.details.append(
+                f"Satır içi matematik çevresindeki boşluk silindi ({n_mspace}x)")
         # G3a-5 (mt okuma MT-21): "$x$ ’nin" -> "$x$’nin" (yalnız boşluk).
         body, n_suffix = join_suffix_after_formula(body, stash)
         if n_suffix:
             report.details.append(
                 f"Space before apostrophe suffix removed ({n_suffix}x)")
+        # C4 (2026-11-11): sayı / gönderme / formülden sonraki ekin uyumu
+        # ("(2.1)'ya" -> "(2.1)'e", "Şekil 2.1 ten" -> "Şekil 2.1’den").
+        body, n_ek = uyumla_sayi_ekleri(body, stash)
+        if n_ek:
+            report.details.append(
+                f"Sayıdan sonraki ekin uyumu düzeltildi ({n_ek}x)")
+        # C4 B-13 (2026-11-11): "iletkenliğidir. \footnote{…}" -> bitişik.
+        body, n_fn = join_footnote_marks(body, stash)
+        if n_fn:
+            report.details.append(
+                f"Dipnot işaretinden önceki boşluk silindi ({n_fn}x)")
+        # C4 B-5 (2026-11-11): '"…"' / „…“ -> “…”, '…' -> ‘…’ (stash açıkken:
+        # matematik, kod, \cite/\ref/\label yer tutucuda).
+        body, n_quote = turkce_tirnaklar(body)
+        if n_quote:
+            report.details.append(
+                f"Tırnaklar Türkçe dizgiye çevrildi ({n_quote} çift)")
 
         # --- B7: Math balance preflight (WARN-only, autofix YOK) ---
         # Stash ÖNCESİ restore yok — legitimate math zaten __SANSTASH_N__
@@ -2870,6 +3550,9 @@ class LatexSanitizer:
             # metni kalır; hedef \label ise \hyperref (yalnız tam belge:
             # QC'nin \href sayımı Phase 5.5 gövdesini okur).
             body = self._resolve_internal_links(body, report)
+            # Display'den sonra tek başına satırda kalan noktalama display'e
+            # alınır (yalnız tam belge: QC kaynakla aynı satırı görür).
+            body = self._attach_lone_display_punctuation(body, report)
 
         # --- B24: Multi-line equation* → align* (2026-05-09) ---
         # equation* is single-line; multi-line content gets shrunk to
@@ -2907,11 +3590,82 @@ class LatexSanitizer:
         # disina tasiyor; \url{} (template'te xurl ile) her yerden kirilabilir.
         body = self._wrap_raw_urls(body, report)
         body = self._add_short_chapter_headers(body, report)
+        # D1 (2026-11-10): başlıktaki matematikte ASCII dışı harf
+        # ("$\\tau_{\\text{п}}$") PDF yer imi dönüşümünü kırıyordu (7 TeX
+        # hatası); matematik \texorpdfstring ile sarılır (yalnız tam belge).
+        if full_document:
+            body = self._protect_heading_math(body, report)
         # G3a-2 (2026-10-05): düzyazı kod kutusu -> alıntı (yalnız
         # tam belge; en son: alıntı metnine bu koşuda başka geçiş dokunmaz).
         if full_document:
             body = self._prose_listings_to_quote(body, report)
         return body
+
+    _HEADING_INLINE_MATH_RE = re.compile(r"(?<![\\$])\$([^$\n]+)\$(?!\$)")
+
+    @staticmethod
+    def _heading_math_plain(math: str) -> str:
+        """Başlık matematiğinin PDF yer imi için düz metin karşılığı
+        ("\\tau_{\\text{п}}" -> "τп"). Bilinen simge komutları Unicode'a
+        çevrilir; kalan komut, ayraç ve alt/üst simge işaretleri atılır."""
+        out = re.sub(r"\\(?:text|textrm|mathrm|mathbf|mathit|mathsf|operatorname)"
+                     r"\s*\{([^{}]*)\}", r"\1", math)
+        out = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"\1/\2", out)
+        out = re.sub(
+            r"\\([A-Za-z]+)(?![A-Za-z])",
+            lambda m: LATEX_SYMBOL_TO_UNICODE.get(m.group(1), ""), out)
+        out = re.sub(r"\\.", "", out)
+        out = re.sub(r"[{}_^$~]", "", out)
+        return re.sub(r"\s+", " ", out).strip()
+
+    def _protect_heading_math(
+        self, body: str, report: SanitizeReport
+    ) -> str:
+        r"""Başlık argümanındaki ASCII dışı harfli satır içi matematiği
+        ``\texorpdfstring{$…$}{düz metin}`` ile sar (D1).
+
+        hyperref başlığı PDF yer imine çevirirken matematikteki ASCII dışı
+        harfi (``$\tau_{\text{п}}$``: Kiril indis, Türkçe harfli ``\text``)
+        işleyemiyor: "Missing number", "Extra \else", "Improper alphabetic
+        constant". Yalnız ASCII matematik (``$x^2$``, ``$\frac{a}{b}$``)
+        sorunsuzdur, ona dokunulmaz. Zaten ``\texorpdfstring`` içindeki
+        matematik yeniden sarılmaz.
+        """
+        spans = _heading_arg_spans(body)
+        if not spans:
+            return body
+        parts: List[str] = []
+        pos = 0
+        count = 0
+        for start, end in spans:
+            if start < pos:
+                continue
+            arg = body[start:end]
+            if "$" not in arg:
+                continue
+
+            def _wrap(m: "re.Match") -> str:
+                nonlocal count
+                math = m.group(1)
+                if math.isascii():
+                    return m.group(0)
+                if arg[:m.start()].rstrip().endswith("\\texorpdfstring{"):
+                    return m.group(0)
+                count += 1
+                return "\\texorpdfstring{$%s$}{%s}" % (
+                    math, self._heading_math_plain(math))
+
+            new_arg = self._HEADING_INLINE_MATH_RE.sub(_wrap, arg)
+            if new_arg != arg:
+                parts.append(body[pos:start])
+                parts.append(new_arg)
+                pos = end
+        if not count:
+            return body
+        parts.append(body[pos:])
+        report.details.append(
+            f"Heading math wrapped in \\texorpdfstring ({count}x)")
+        return "".join(parts)
 
     def _escape_stray_percent(
         self, body: str, report: SanitizeReport
@@ -3137,7 +3891,7 @@ class LatexSanitizer:
     # kuralları kaynağa da uygular: SECTION_NUM_PREFIX_RE,
     # apply_chapter_label_rules).
     _SPURIOUS_CHAPTER_RE = _SPURIOUS_CHAPTER_RE
-    # Section başlığı başındaki numara prefix'i: "1.1 ", "2 ", "3.4.5 "
+    # Section başlığı başındaki numara öneki: "1.1 ", "§ 2 ", "3.4.5 "
     _SECTION_NUM_PREFIX_RE = SECTION_NUM_PREFIX_RE
     _LABEL_SECTION_THEN_TITLE_RE = _LABEL_SECTION_THEN_TITLE_RE
     _LABEL_SECTION_BEFORE_CHAPTER_RE = _LABEL_SECTION_BEFORE_CHAPTER_RE
@@ -3993,7 +4747,10 @@ class LatexSanitizer:
         B22/B24 hizalama '&'i eskiden naif find('=') ile yerlestiriliyordu;
         '\\sum_{i=1}' gibi alt-indis icindeki '='e '&' enjekte edilip
         'Misplaced alignment tab' derleme hatasi uretiyordu (#33/#78).
+        Matris/dizi ortamının içindeki '=' de sayılmaz: oraya giren '&'
+        matrise yeni bir sütun ekler.
         """
+        env_spans = _math_env_spans(s)
         depth = 0
         i = 0
         n = len(s)
@@ -4006,7 +4763,8 @@ class LatexSanitizer:
                 depth += 1
             elif c in ")}":
                 depth -= 1
-            elif c == "=" and depth == 0:
+            elif (c == "=" and depth == 0
+                  and not _pos_in_spans(i, env_spans)):
                 return i
             i += 1
         return -1
@@ -4069,10 +4827,13 @@ class LatexSanitizer:
             i += 1
         depth_at[n] = depth
 
+        # Matris/dizi ortamının içindeki ayraç ortamın kendi yapısıdır.
+        env_spans = _math_env_spans(math)
         parts: List[str] = []
         last = 0
         for m in all_matches:
-            if depth_at[m.start()] == 0:
+            if (depth_at[m.start()] == 0
+                    and not _pos_in_spans(m.start(), env_spans)):
                 parts.append(math[last:m.start()])
                 last = m.end()
         parts.append(math[last:])
@@ -4139,6 +4900,12 @@ class LatexSanitizer:
                 candidates.append(i)
             i += 1
 
+        # Matris/dizi ortamının içindeki işleç bölme adayı değildir:
+        # multline* satır sonu orada matris satır sonu olur (3x3 matris
+        # 5 satırlı yanlış bir matrise dönüşür).
+        env_spans = _math_env_spans(math)
+        candidates = [c for c in candidates
+                      if not _pos_in_spans(c, env_spans)]
         if not candidates:
             return None
 
@@ -4146,9 +4913,16 @@ class LatexSanitizer:
         # kural kaynak uzunluğuydu: 110-160 karakter; kısa kaynaklı geniş
         # denklemde hiç parça çıkmıyor, denklem taşıyordu). Satır sayısı en
         # az olacak, satırlar olabildiğince eşit genişlikte olacak.
-        chunks = _balanced_chunks(math, candidates,
-                                  self._math_chunk_limit_em())
+        limit = self._math_chunk_limit_em()
+        chunks = _balanced_chunks(math, candidates, limit)
         if chunks is None or len(chunks) < 2:
+            return None
+        # Ortamı taşıyan parça bölmeden sonra da satıra sığmıyorsa bölme
+        # taşmayı gidermez, yalnız denklemi dağıtır: denklem olduğu gibi
+        # kalır (içeriği değiştirmeyen tek güvenli yol).
+        if env_spans and any(
+                _math_env_spans(c) and display_math_width_em(c) > limit
+                for c in chunks):
             return None
 
         # Append trailing \tag to the last line
@@ -4316,6 +5090,39 @@ class LatexSanitizer:
                     "Removed %d publisher artifact(s) matching: %s",
                     count, pat.pattern[:60],
                 )
+        return body
+
+    def _remove_leaked_copyright_footer(
+        self, body: str, report: SanitizeReport
+    ) -> str:
+        """Metne sızmış telif alt bilgisini sil; künye sayfasındakine dokunma.
+
+        2026-11-11 (Berke: yalnız kesin gereksiz olan silinir). Silinen: ilk
+        bölüm başlığından SONRA gelen telif satırı (bölüm ya da dizin sayfasının
+        alt bilgisi metne sızmış; sayfalama artığı). Kalan: ilk başlıktan
+        önceki telif satırı (künye sayfasının parçası), başlığı hiç olmayan
+        belgedeki telif satırı (künye mi alt bilgi mi ayırt edilemez) ve izin
+        künyesi ("Reprinted with permission"). Silinen her satır sayılır.
+        """
+        ilk_baslik = _FIRST_HEADING_RE.search(body)
+        if ilk_baslik is None:
+            return body
+        silinen: List[str] = []
+
+        def _degistir(m: re.Match) -> str:
+            if m.start() < ilk_baslik.start() or _COPYRIGHT_CREDIT_RE.search(m.group(0)):
+                return m.group(0)
+            silinen.append(m.group(0).strip())
+            return ""
+
+        body = _COPYRIGHT_LINE_RE.sub(_degistir, body)
+        if silinen:
+            report.artifacts_removed += len(silinen)
+            report.details.append(
+                f"Sızmış telif alt bilgisi silindi ({len(silinen)}x): "
+                f"{silinen[0][:60]}"
+            )
+            logger.debug("Removed %d leaked copyright footer(s).", len(silinen))
         return body
 
     def _remove_check_updates_logo(
@@ -4730,6 +5537,18 @@ class LatexSanitizer:
         notu/alıntısı silinmez. Modül sabiti tam listedir (Yol B sözleşmesi).
         """
         from latex_pipeline.patterns import PROMPT_LEAK_PATTERNS_MT_ONLY
+        # Gövdede ZATEN yalnız noktalamadan oluşan satırlar ("...", "?",
+        # "—", şiirde atlanan dizeyi gösteren nokta dizisi) içeriktir:
+        # aşağıdaki artık satır temizliği yalnız sızıntı silinince boş ya da
+        # noktalamaya inen satırlar içindir. Eskiden temizlik bütün gövdeye
+        # uygulanıyor, bu paragraflar sayaçsız ve raporsuz siliniyordu.
+        kept_lines: List[str] = []
+
+        def _keep_line(m: "re.Match[str]") -> str:
+            kept_lines.append(m.group(0))
+            return f"__SANPUNCT_{len(kept_lines) - 1}__"
+
+        body = _PUNCT_ONLY_LINE_RE.sub(_keep_line, body)
         _patterns = list(_PROMPT_LEAK_PATTERNS)
         if self.manual_translation:
             # Karşılaştırma pattern STRING'i ile (reviewer R2): id() kıyası
@@ -4737,6 +5556,10 @@ class LatexSanitizer:
             # nesnelere ayrışınca MT-only kalıplar manuel modda geri geliyordu).
             _mt_only = {p.pattern for p in PROMPT_LEAK_PATTERNS_MT_ONLY}
             _patterns = [p for p in _patterns if p.pattern not in _mt_only]
+        # Çince/Japonca/Korece dizi sızıntı kalıbıyla silinmez: kaynakta da
+        # duran dizi (terim, ad, eser adı) içeriktir; kararı kaynağa bakan
+        # _clean_cjk_artifacts verir.
+        _patterns = [p for p in _patterns if not p.search(_CJK_PROBE)]
         for pat in _patterns:
             matches = pat.findall(body)
             if matches:
@@ -4755,14 +5578,55 @@ class LatexSanitizer:
         # Residual cleanup: lines that became empty or trivial after
         # prompt leak removal (only whitespace, commas, periods, colons).
         # This prevents orphan lines like ", ." or "  " from remaining.
+        # Kaynaktaki noktalama satırları yukarıda yer tutucuya alındı;
+        # burada silinen her dolu satır sızıntı artığıdır ve sayılır.
+        residue = len(_PUNCT_ONLY_LINE_RE.findall(body))
         body = re.sub(
             r"^\s*[.,;:!?\-\u2013\u2014]*\s*$",
             "",
             body,
             flags=re.MULTILINE,
         )
+        if residue:
+            report.prompt_leaks_fixed += residue
+            report.details.append(
+                f"Prompt leak residue lines removed ({residue}x)")
+        for idx in range(len(kept_lines) - 1, -1, -1):
+            body = body.replace(f"__SANPUNCT_{idx}__", kept_lines[idx])
         # Collapse 3+ consecutive blank lines into 2
         body = re.sub(r"\n{3,}", "\n\n", body)
+        return body
+
+    # Display kapanışından sonra (araya yalnız boş satır girerek) kendi
+    # satırında duran tek noktalama: Marker cümlenin noktasını denklemden
+    # ayırıp ayrı paragraf yapıyor; PDF'de satır başında tek "." kalıyordu.
+    _LONE_DISPLAY_PUNCT_RE = re.compile(
+        r"[ \t]*(?:\n[ \t]*)+([.,;:])[ \t]*(?=\n|\Z)")
+
+    def _attach_lone_display_punctuation(
+        self, body: str, report: SanitizeReport,
+    ) -> str:
+        """Display'den sonraki satırda tek başına duran noktalamayı
+        display'in sonuna al (``\\]`` ve ``\\tag`` / ``\\label`` kuyruğundan
+        önce). Kayıpsız: işaret silinmez, yalnız yeri değişir; display
+        başka bir noktalamayla bitiyorsa satıra dokunulmaz. Yalnız tam
+        belgede (derlemeden hemen önce) çağrılır."""
+        from latex_pipeline.yerel_display import (
+            display_bloklari, display_sonuna_al)
+        moved = 0
+        for start, end in reversed(display_bloklari(body)):
+            m = self._LONE_DISPLAY_PUNCT_RE.match(body, end)
+            if m is None:
+                continue
+            status, new = display_sonuna_al(body[start:end], "", m.group(1))
+            if status != "moved" or new is None:
+                continue
+            body = body[:start] + new + body[m.end():]
+            moved += 1
+        if moved:
+            report.details.append(
+                f"Display sonrası tek başına noktalama denkleme alındı "
+                f"({moved}x)")
         return body
 
     # ------------------------------------------------------------------
@@ -4784,8 +5648,25 @@ class LatexSanitizer:
         4. Removes lines that were entirely HTML (no real text content)
 
         All operations are idempotent -- running on clean LaTeX is a no-op.
+
+        Satır içi kod (\\texttt, \\lstinline) bu geçişin dışındadır: HTML
+        anlatan kitapta "\\texttt{<table>}" ve "\\texttt{\\&amp;}" kodun
+        kendisidir (dönüştürücü de kod parçasındaki varlığı çözmez).
         """
         total_cleaned = 0
+        code_zones: List[str] = []
+
+        def _hide_code(text: str) -> str:
+            out, prev = [], 0
+            for start, end in _inline_code_spans(text):
+                out.append(text[prev:start])
+                code_zones.append(text[start:end])
+                out.append(f"__SANCODE_{len(code_zones) - 1}__")
+                prev = end
+            out.append(text[prev:])
+            return "".join(out)
+
+        body = _hide_code(body)
 
         # --- Phase 1: Convert meaningful HTML to LaTeX ---
         # <sup>X</sup> -> \textsuperscript{X}
@@ -4823,21 +5704,25 @@ class LatexSanitizer:
             total_cleaned += len(anchor_matches)
             logger.debug("Stripped %d <a> tags, kept link text.", len(anchor_matches))
 
-        # --- Phase 2: Strip all remaining HTML tags ---
-        # Count individual tags before stripping (the + quantifier groups
-        # consecutive tags into one match, but we want the real count).
-        tag_count = len(re.findall(
-            r"</?(?:colgroup|tbody|thead|tfoot|tr|td|th|table|div|span|p|br|hr"
-            r"|ul|ol|li|dd|dt|dl|nav|header|footer|section|article|aside|main"
-            r"|figure|figcaption|blockquote|pre|code|img|input|button|form"
-            r"|select|option|textarea|label|fieldset|legend|details|summary"
-            r"|dialog|template|slot|canvas|video|audio|source|track|embed"
-            r"|object|param|iframe|link|meta|style|script|noscript|col"
-            r")\b[^>]*/?>",
-            body, re.IGNORECASE
-        ))
+        # --- Phase 2: Strip structural HTML tags ---
+        # Yalnız YAPISAL etiket silinir: art arda gelen etiket yığını (modelin
+        # yineleme döngüsü "</colgroup>" x 1400; Marker'ın tablo hücresindeki
+        # "<ul><li>…</li></ul>") ya da aynı satırda açılıp kapanan çift
+        # ("<span …>metin</span>"; yalnız yerel model çıktısında: elle
+        # çeviride "<p> ile başlar, </p> ile biter" anlatımı metindir).
+        # Düzyazıda tek başına anılan etiket ("<form> ögesi bir <input>
+        # taşır") ve büyük harfli tür/bileşen adı ("List<Object>",
+        # "Map<Label, Source>", JSX "<Kutu>") metindir.
+        spans = _structural_html_tag_spans(
+            body, pairs=not self.manual_translation)
+        tag_count = len(spans)
         if tag_count > 0:
-            body = _HTML_TAG_STRIP_RE.sub("", body)
+            out, prev = [], 0
+            for start, end in spans:
+                out.append(body[prev:start])
+                prev = end
+            out.append(body[prev:])
+            body = "".join(out)
             total_cleaned += tag_count
             logger.debug("Stripped %d HTML tags.", tag_count)
 
@@ -4872,6 +5757,9 @@ class LatexSanitizer:
             body = "\n".join(cleaned_lines)
             # Collapse excessive blank lines (from stripped HTML blocks)
             body = re.sub(r"\n{4,}", "\n\n\n", body)
+
+        for idx in range(len(code_zones) - 1, -1, -1):
+            body = body.replace(f"__SANCODE_{idx}__", code_zones[idx])
 
         if total_cleaned > 0:
             report.html_tags_cleaned += total_cleaned
@@ -4968,32 +5856,47 @@ class LatexSanitizer:
         - Does NOT touch stash placeholders ``__SANSTASH_N__``
         """
         total_cleaned = 0
+        # Satır içi koddaki "[…](…)" kodun kendisidir ("isleyici[olay](veri)",
+        # "[a-z](\d+)"): \texttt / \lstinline içi atlanır (her desenden önce
+        # aralıklar yeniden ölçülür; önceki desen metni kısaltır).
+        code_spans: List[Tuple[int, int]] = []
+
+        def _outside_code(repl):
+            def _sub(m: "re.Match[str]") -> str:
+                nonlocal total_cleaned
+                if _in_spans(m.start(), m.end(), code_spans):
+                    return m.group(0)
+                new = repl(m)
+                if new is None:
+                    return m.group(0)
+                total_cleaned += 1
+                return new
+            return _sub
 
         # Pattern 1: [number](#anchor) -> number
         # e.g. [7](#sayfa-251-0), [8](#sayfa-251-1), [12](#page-42)
         p1 = re.compile(r"\[(\d+(?:,\s*\d+)*)\]\(#[^)]+\)")
-        matches = p1.findall(body)
-        if matches:
-            body = p1.sub(r"\1", body)
-            total_cleaned += len(matches)
+        code_spans = _inline_code_spans(body)
+        body = p1.sub(_outside_code(lambda m: m.group(1)), body)
 
         # Pattern 2: [text](#internal-anchor) -> text
         # e.g. [Chapter 3](#chapter-3), [bir sonraki bolum](#bolum-5)
         # But NOT ![alt](src) which starts with !
         p2 = re.compile(r"(?<!!)\[([^\]]{1,120})\]\(#[^)]+\)")
-        matches = p2.findall(body)
-        if matches:
-            body = p2.sub(r"\1", body)
-            total_cleaned += len(matches)
+        code_spans = _inline_code_spans(body)
+        body = p2.sub(_outside_code(lambda m: m.group(1)), body)
 
         # Pattern 3: [text](http...) or [text](relative-url) -> text
         # External links -- keep text, drop URL.  Skip stash placeholders.
         # Add trailing space only if URL is immediately followed by an
         # alphanumeric character; skip space before punctuation.
         _PUNCT_AFTER = frozenset(".,;:!?)]}'\"\u2019\u201D")
-        p3 = re.compile(r"(?<!!)\[([^\]]{1,120})\]\([^)]+\)")
+        p3 = re.compile(r"(?<!!)\[([^\]]{1,120})\]\(([^)]+)\)")
 
-        def _p3_replace(m: re.Match) -> str:
+        def _p3_replace(m: re.Match) -> Optional[str]:
+            # Hedef adres görünümünde değilse ("a[i](x, y)") bağ değildir.
+            if not _LINK_TARGET_RE.match(m.group(2).strip()):
+                return None
             text = m.group(1)
             end = m.end()
             # Check what character follows the match in the original body.
@@ -5005,10 +5908,8 @@ class LatexSanitizer:
                     return text + " "
             return text
 
-        count3 = len(p3.findall(body))
-        if count3:
-            body = p3.sub(_p3_replace, body)
-            total_cleaned += count3
+        code_spans = _inline_code_spans(body)
+        body = p3.sub(_outside_code(_p3_replace), body)
 
         # Clean up: collapse any accidental double+ spaces.
         if total_cleaned > 0:
@@ -5249,18 +6150,39 @@ class LatexSanitizer:
         """Remove CJK character artifacts from HY-MT 7B training data.
 
         The HY-MT model occasionally leaks Chinese/Japanese/Korean
-        characters into Turkish output (e.g. ``如图de``).  These are
-        training data artifacts and never belong in a Turkish LaTeX
-        document.
+        characters into Turkish output (e.g. ``如图de``).
+
+        Yalnız kaynakta GEÇMEYEN dizi uydurmadır ve silinir; kaynakta da
+        duran dizi (Japonca terim, Çince eser adı) çevirinin parçasıdır.
+        Kaynak gövde verilmemişse hiçbir dizi silinmez (hangisinin uydurma
+        olduğu bilinemez), sayısı raporlanır.
         """
         matches = _CJK_ARTIFACT_RE.findall(body)
-        if matches:
-            count = len(matches)
-            body = _CJK_ARTIFACT_RE.sub("", body)
+        if not matches:
+            return body
+        if self.source_body is None:
+            report.details.append(
+                f"CJK karakteri korundu ({len(matches)}x): kaynak gövde "
+                f"verilmedi, uydurma olup olmadığı bilinemiyor")
+            logger.warning(
+                "CJK: %d dizi korundu (kaynak gövde verilmedi).", len(matches))
+            return body
+        source = self.source_body
+        count = 0
+
+        def _repl(m: "re.Match[str]") -> str:
+            nonlocal count
+            if m.group(0) in source:
+                return m.group(0)
+            count += 1
+            return ""
+
+        body = _CJK_ARTIFACT_RE.sub(_repl, body)
+        if count:
             report.cjk_cleaned += count
             report.details.append(
                 f"CJK artifact removed ({count}x): "
-                f"Chinese/Japanese/Korean characters"
+                f"Chinese/Japanese/Korean characters not in source"
             )
             logger.debug(
                 "Removed %d CJK artifact(s).", count,

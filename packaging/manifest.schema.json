@@ -192,7 +192,8 @@
             "required": ["tur"],
             "properties": {
               "tur": {"enum": ["uv_kur", "tekerlek_kur", "arsiv_ac", "dosya_yerlestir", "tectonic_isit",
-                               "mactex_pkg_ac", "tex_algila_sina", "lisans_yaz", "surya_manifest_yaz"]}
+                               "mactex_pkg_ac", "tex_algila_sina", "lisans_yaz", "surya_manifest_yaz",
+                               "mlx_nicemle"]}
             }
           }
         },

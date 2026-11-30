@@ -89,10 +89,12 @@ class TestHtmlVarligi:
 
 
 class TestSanitizerVarlik:
+    # C4 B-5 (2026-11-11): çözülen düz tırnak çifti Türkçe dizgiye geçer
+    # ('"…"' -> “…”, "'…'" -> ‘…’; tests/test_C4_dizgi_20261111.py).
     @pytest.mark.parametrize("girdi, beklenen", [
-        (r"\&quot;\textbf{X}\_Y\&quot; son", r'"\textbf{X}\_Y" son'),
+        (r"\&quot;\textbf{X}\_Y\&quot; son", "“\\textbf{X}\\_Y” son"),
         (r"A \&amp; B", r"A \& B"),
-        (r"\&\#39;tek\&\#39;", "'tek'"),
+        (r"\&\#39;tek\&\#39;", "‘tek’"),
         (r"yüzde \&\#37; oran", r"yüzde \% oran"),
         (r"satır\\&quot;son", r'satır\\"son'),
     ])

@@ -974,6 +974,9 @@ def pipeline_env(monkeypatch, tmp_path, restore_root_logger):
 
 class TestDevreKesiciUctanUca:
     def test_translate_book_cikis_5(self, fake_llm_server, monkeypatch, pipeline_env):
+        # İstek sayısı yalnız segment çevirisini sayar; sözlük-önce (26 Eki'den
+        # beri varsayılan açık) çeviriden önce terim istekleri ekler.
+        monkeypatch.setenv("KITAPCEVIR_SOZLUK_ISTEMI", "0")
         import translate_book as tb
         from core.mt_engines import discovery
         from core.mt_engines.contracts import SourcesConfig

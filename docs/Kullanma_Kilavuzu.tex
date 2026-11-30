@@ -88,7 +88,7 @@
 \vspace{0.5cm}
 {\small Durum: bakım modu --- yalnız hata düzeltmeleri.\par}
 \vspace{0.3cm}
-{\small Ekim 2026\par}
+{\small Sürüm 1.1.1 · Kasım 2026\par}
 \vspace{1cm}
 \end{titlepage}
 
@@ -133,13 +133,13 @@ donanımına bağlıdır. Hedef dil her zaman Türkçedir.
 \renewcommand{\arraystretch}{1.4}
 \noindent\begin{tabular}{@{}L{3.0cm}L{6.1cm}L{5.8cm}@{}}
 \toprule
- & \textbf{\color{vurgu}PDF'den TeX çıkar} (önerilen) & \textbf{Yerel model ile çevir} (Beta) \\
+ & \textbf{\color{vurgu}PDF'den TeX çıkar} (önerilen) & \textbf{Yerel model ile çevir} \\
 \midrule
-\textbf{Çeviriyi kim yapar} & Siz ya da yapay zekâ asistanınız (ör.\ Claude Code) & Bu Mac'teki yerel çeviri modeli; önerilen model HY-MT 1.5 7B (MLX). MLX klasörü, Ollama, LM Studio ya da GGUF dosyasındaki bir model de seçilebilir (beta, daha az sınandı) \\
-\textbf{Kaynak dil} & İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca & İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca (İngilizceden başka kaynak dillerde çeviri kalitesi seçilen modele bağlıdır; HY-MT 1.5 7B ile bu dillerden yalnız kısa Almanca ve Rusça deneme belgeleri sınandı) \\
-\textbf{Çeviri modeli} & Gerekmez & Gerekir (HY-MT 1.5 7B diskte yaklaşık 15 GB) \\
+\textbf{Çeviriyi kim yapar} & Siz ya da yapay zekâ asistanınız (ör.\ Claude Code) & Bu Mac'teki yerel çeviri modeli; önerilen model Hy-MT2 7B (MLX). MLX klasörü, GGUF dosyası, Ollama, LM Studio ya da OpenAI uyumlu yerel sunucudaki bir model de seçilebilir (desteklenir; kalite seçilen modele bağlıdır) \\
+\textbf{Kaynak dil} & İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca & İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca (İngilizceden başka kaynak dillerde çeviri kalitesi seçilen modele bağlıdır; Hy-MT2 7B ile bu dillerden yalnız kısa Almanca ve Rusça deneme belgeleri sınandı) \\
+\textbf{Çeviri modeli} & Gerekmez & Gerekir (Hy-MT2 7B diskte yaklaşık 16 GB) \\
 \textbf{Donanım} & Her Apple Silicon Mac & Güçlü donanım ister (Bölüm~\ref{sec:donanim}) \\
-\textbf{Kalite} & Çeviriyi yapana bağlı; en iyi sonuç bu yoldadır & Ön okuma / taslak kalitesi \\
+\textbf{Kalite} & Çeviriyi yapana bağlı; en iyi sonuç bu yoldadır & Seçilen modele bağlı; çıktı gözden geçirilmemiş makine çevirisidir \\
 \textbf{Akış} & Uygulama TeX'i çıkarır, siz çevirirsiniz, uygulama PDF'yi dizer & Uygulama baştan sona kendisi çevirir ve dizer \\
 \bottomrule
 \end{tabular}
@@ -153,13 +153,13 @@ sonucu verir. Çeviriyi bir yapay zekâ asistanına yaptırmak için arayüz, Te
 \end{notkutu}
 
 \begin{notkutu}
-\textbf{Yerel model hakkında dürüst not:} ``Yerel model ile çevir'' beta
-aşamasındadır: çeviri modelin gücüne bağlıdır ve çıktı gözden geçirilmemiş bir
-taslaktır. Eylül 2026'daki karşılaştırmalı denemede bu yolun çevirisi, TeX
-yolunda yapay zekâ asistanıyla yapılan çeviriden belirgin biçimde düşük
-kalitede çıktı. Bu yol gözetimsiz ve çevrim dışı çalışır; ön okuma ve taslak
-için uygundur. Yerel model kullanacaksanız en çok sınanan model olan
-\textbf{HY-MT 1.5 7B}'yi seçmenizi öneririz.
+\textbf{Yerel model hakkında dürüst not:} ``Yerel model ile çevir'' yolunda
+çevirinin kalitesi seçilen modele bağlıdır ve çıktı, bir insanın gözden
+geçirmediği makine çevirisidir. Eylül 2026'daki karşılaştırmalı denemede bu
+yolun çevirisi, TeX yolunda yapay zekâ asistanıyla yapılan çeviriden belirgin
+biçimde düşük kalitede çıktı. Bu yol gözetimsiz ve çevrim dışı çalışır; en iyi
+sonuç için ``PDF'den TeX çıkar'' yolu önerilir. Yerel model kullanacaksanız en
+çok sınanan model olan \textbf{Hy-MT2 7B}'yi seçmenizi öneririz.
 \end{notkutu}
 
 Bu yolun PDF ve EPUB çıktısının başında kısa bir \textbf{makine çevirisi
@@ -190,8 +190,9 @@ geliştiriciler ve komut satırı kullanımı için).
         duyduğunda onu indirir).
   \item \textbf{Disk:} PDF desteği (Marker, torch ve Marker modelleri) birkaç
         GB yer tutar; Marker modelleri tek başına yaklaşık 3,5 GB'tır. Yerel
-        model kullanılacaksa model için ayrıca yer gerekir (HY-MT 1.5 7B
-        yaklaşık 15 GB; başka bir model seçilirse o modelin boyutu). Kurulum
+        model kullanılacaksa model için ayrıca yer gerekir (Hy-MT2 7B
+        yaklaşık 16 GB, 8 bit sürümü yaklaşık 8 GB; başka bir model seçilirse
+        o modelin boyutu). Kurulum
         sihirbazı seçilen bileşenlerin boyutunu gösterir, boş diski ölçer ve
         yer yetmiyorsa kurulumu başlatmaz.
   \item \textbf{Bellek (yalnızca yerel model için):} Model çeviri sırasında
@@ -205,9 +206,31 @@ geliştiriciler ve komut satırı kullanımı için).
 
 \subsection{Donanım gereksinimi}\label{sec:donanim}
 ``PDF'den TeX çıkar'' her Apple Silicon Mac'te çalışır. ``Yerel model ile
-çevir'' \textbf{güçlü donanım ister}: önerilen HY-MT 1.5 7B ile 20 sayfalık bir
-kitabın çevirisinde ölçülen tepe bellek kullanımı yaklaşık 26 GB'tı (36 GB
-belleği olan bir Mac'te, 29 Eylül 2026).
+çevir'' \textbf{güçlü donanım ister}:
+
+\begin{itemize}
+  \item \textbf{Önerilen Hy-MT2 7B'nin tam (bf16) sürümü en az 32 GB belleği
+        olan bir Mac ister.} Aşağıdaki hesaba göre model en az yaklaşık 20 GB
+        kullanılabilir bellek gerektirir (model listesi \textasciitilde19,6 GB,
+        kurulum sihirbazı \textasciitilde20,9 GB gösterir: sihirbaz indirilecek
+        ağırlık dosyalarının tamamını sayar, uygulama ise modelin yüklemediği
+        1,05 GB'lık bir kopyayı düşer); 16, 18 ve 24 GB'lık Mac'lere sığmaz.
+  \item \textbf{16--24 GB'lık Mac için Hy-MT2 7B'nin 8 bit nicemlenmiş sürümü
+        önerilir.} Aynı modelin daha az bellek isteyen sürümüdür: diskte
+        \textasciitilde8 GB tutar, çeviride en az \textasciitilde10,8 GB
+        kullanılabilir bellek ister (hesaba göre 16 GB'lık Mac'te dar sığar,
+        aynı anda en çok 3 parça çevrilir; 24 GB'ta rahattır). Tam model
+        sığmadığında uygulama bu sürümü kendisi önerir. Kurulumu:
+        Bölüm~\ref{sec:sekizbit}. 8 bit sürümün çeviri kalitesi tam sürümle
+        karşılaştırılarak ölçülmedi.
+  \item \textbf{Başka modeller de seçilebilir:} ``Yerel model ile çevir''
+        kartı daha az bellekli Mac'te de açılır; \dosya{models/} klasörüne
+        bırakılan daha küçük ya da nicemlenmiş bir MLX klasörü ya da GGUF
+        dosyası, Ollama, LM Studio ya da OpenAI uyumlu yerel bir sunucudaki
+        bir model seçilebilir (Bölüm~\ref{sec:modeller}).
+  \item \textbf{8 GB'lık Mac'te yerel model önerilmez;} formüle göre kart bu
+        Mac'lerde kapalıdır (aşağıda ``Genel kapı'').
+\end{itemize}
 
 Uygulama bu Mac'in belleğini \textbf{ölçer}: MLX'in bildirdiği, Metal'in
 önerdiği çalışma kümesi (\dosya{max\_recommended\_working\_set\_size};
@@ -230,11 +253,16 @@ KV başlığı, başlık boyutu) kesin formülle hesaplanan \textbf{KV önbelle�
         model için yetersiz: en az \ldots{} GB kullanılabilir bellek gerekir,
         bu Mac'te \ldots{} GB.'' Formüle göre bu 8 GB'lık Mac'lerde olur.
         ``PDF'den TeX çıkar'' kartı normal çalışır. Kurulum sihirbazında da
-        HY-MT ve GGUF seçenekleri bu durumda kapalıdır.
+        Hy-MT2 ve GGUF seçenekleri bu durumda kapalıdır.
   \item \textbf{Model başına kapı:} Toplu iş 1 ile bile sığmayan model
         listede ``bu Mac'e sığmaz (gerekli \textasciitilde\ldots{} GB,
         kullanılabilir \ldots{} GB)'' diye görünür; seçilirse \dugme{Çevir}
-        soluk kalır. Formüle göre HY-MT 1.5 7B 16 GB'lık Mac'e sığmaz.
+        soluk kalır. Formüle göre Hy-MT2 7B'nin tam sürümü 16, 18 ve 24
+        GB'lık Mac'lere sığmaz; 32 GB'lık Mac'te sığar. Tam model sığmıyor
+        ama 8 bit sürümü sığıyorsa nedenin yanına ``Bu Mac için Hy-MT2 7B 8
+        bit önerilir: aynı modelin daha az bellek isteyen sürümü.'' yazar; 8
+        bit sürüm kuruluysa listeden seçilebileceğini, kurulu değilse kurulum
+        komutunu ekler (Bölüm~\ref{sec:sekizbit}).
   \item \textbf{Uyarlanır toplu iş:} Bellek darsa aynı anda çevrilen parça
         sayısı sığacak kadar küçültülür; bellek yetiyorsa hiçbir ayar
         değişmez.
@@ -326,7 +354,7 @@ TeX dağıtımı (birini seçin) & Hafif TeX (tectonic) & Varsayılan. Paketleri
  & Tam TeX (MacTeX) & Büyük indirme; macOS Yükleyici açılır ve yönetici parolası ister \\
  & Kurulu olanı kullan & Yalnızca bu Mac'te XeLaTeX içeren bir TeX bulunursa görünür; seçilmeden önce şablon onunla derlenerek sınanır \\
 \midrule
-İsteğe bağlı & HY-MT 1.5 7B & Önerilen yerel çeviri modeli (yaklaşık 15 GB). Tencent lisansının kabulü gerekir; bu Mac'e sığmıyorsa seçilemez ve nedeni yazar \\
+İsteğe bağlı & Hy-MT2 7B çeviri modeli (Tencent) & Önerilen yerel çeviri modeli (yaklaşık 16 GB). Lisansı Apache-2.0'dır, onay istemez; lisans metni modelle birlikte iner. Bu Mac'e sığmıyorsa seçilemez ve nedeni yazar; 16--24 GB'lık Mac'te 8 bit sürüm önerilir (Bölüm~\ref{sec:sekizbit}) \\
  & GGUF desteği & llama-cpp-python (Metal); GGUF dosyalarını doğrudan açmak için \\
 \bottomrule
 \end{tabular}
@@ -344,7 +372,7 @@ açar. Tabloda her bileşenin durumu, sürümü ve diskte kapladığı yer
 \begin{itemize}
   \item \dugme{Onar}: bileşenin dosyalarını SHA-256 ile doğrular, bozuk ya da
         eksik olanları yeniden indirir ve yeniden kurar.
-  \item \dugme{İndir} / \dugme{Kaldır}: HY-MT 1.5 7B ve GGUF desteği sonradan
+  \item \dugme{İndir} / \dugme{Kaldır}: Hy-MT2 7B ve GGUF desteği sonradan
         indirilebilir ya da kaldırılabilir. Kaldırırken kitaplarınız ve çeviri
         belleğiniz silinmez.
   \item \dugme{Türünü değiştir\ldots}: Hafif TeX, Tam TeX ve kurulu TeX
@@ -359,9 +387,9 @@ açar. Tabloda her bileşenin durumu, sürümü ve diskte kapladığı yer
   \item \dugme{Kitapçevir'i kaldır\ldots}: silinecek klasörler boyutlarıyla
         listelenir. Varsayılan olarak \dosya{veri/} klasörü \textbf{korunur}:
         kitaplarınız, çeviri belleğiniz ve modeller (sihirbazın kurduğu
-        HY-MT 1.5 7B dahil; panel adını ve diskte kapladığı gerçek yeri
-        ayrıca gösterir). Yalnız HY-MT'yi silmek için ``Şunu da sil: HY-MT
-        \ldots'' kutusunu, verinin tamamını silmek için ``Kitaplarımı,
+        Hy-MT2 7B dahil; panel adını ve diskte kapladığı gerçek yeri ayrıca
+        gösterir). Yalnız çeviri modelini silmek için ``Şunu da sil: Hy-MT2
+        7B çeviri modeli (Tencent) \ldots'' kutusunu, verinin tamamını silmek için ``Kitaplarımı,
         belleği ve modeller klasörünün tamamını da sil'' kutusunu
         işaretleyin. Kaldırma bitince uygulamayı kapatıp (Komut + Q) Uygulamalar
         klasöründen Çöp Sepeti'ne sürüklersiniz. MacTeX sistem geneline
@@ -399,7 +427,7 @@ Kaynak koddan kurulumda aynı klasörler proje klasörünün içindedir.
 \textbf{İçerik} & \textbf{DMG kurulumu} (\dosya{Kitapçevir/} altında) & \textbf{Kaynak koddan} (proje klasöründe) \\
 \midrule
 Kitap klasörleri & \dosya{veri/output/\allowbreak<kitap\_adı>/} & \dosya{output/\allowbreak<kitap\_adı>/} \\
-Kendi eklediğiniz modeller (MLX klasörleri, GGUF dosyaları); HY-MT de buraya iner & \dosya{veri/models/} & \dosya{models/} \\
+Kendi eklediğiniz modeller (MLX klasörleri, GGUF dosyaları); Hy-MT2 de buraya iner & \dosya{veri/models/} & \dosya{models/} \\
 Çeviri belleği & \dosya{veri/data/\allowbreak translation\_memory.db} & \dosya{data/\allowbreak translation\_memory.db} \\
 İsteğe bağlı ayar dosyaları & \dosya{veri/config/} & \dosya{config/} \\
 \bottomrule
@@ -426,20 +454,83 @@ kullanır. PDF çıkarım motoru Marker, ilk PDF'de kendi modellerini (yaklaşı
 Bu modellerin ağırlıkları Datalab'ın model lisansıyla sunulur; metin:
 \url{https://github.com/datalab-to/marker} (\dosya{MODEL\_LICENSE}).
 
-\textbf{Yalnızca ``Yerel model ile çevir'' için} önerilen modeli indirip MLX
-biçimine dönüştürün (yaklaşık 15 GB):
+\textbf{Yalnızca ``Yerel model ile çevir'' için} önerilen modeli (Hy-MT2 7B,
+Tencent, Apache-2.0) indirin (yaklaşık 16 GB). MLX, Hugging Face'teki bf16
+ağırlıkları doğrudan yükler, dönüştürme gerekmez:
 
 \begin{komut}
-./venv/bin/mlx\_lm.convert --hf-path tencent/HY-MT1.5-7B \textbackslash\\
-\ \ --mlx-path models/hymt-7b-mlx
+./venv/bin/hf download tencent/Hy-MT2-7B \textbackslash\\
+\ \ --revision 9b0eb4e8f001def3e5ff6469a0ac96fdb39ec223 \textbackslash\\
+\ \ --local-dir models/hymt2-7b
 \end{komut}
+
+Model kurulu değilken kartta gösterilen
+\dosya{mlx\_lm.convert -{}-hf-path tencent/\allowbreak Hy-MT2-7B -{}-mlx-path models/\allowbreak hymt2-7b}
+komutu da aynı klasörü hazırlar. Tam sürüm en az 32 GB bellek ister;
+16--24 GB'lık Mac'te 8 bit sürümü kurun (Bölüm~\ref{sec:sekizbit}).
 
 \begin{notkutu}
 \textbf{Yalnızca TeX yolunu kullanacaksanız bu adımı atlayın.} TeX yolu
 çeviri modeli gerektirmez; PDF çıkarımı (Marker) ve XeLaTeX yeterlidir.
 Başka bir model kullanacaksanız (MLX klasörü, Ollama, LM Studio ya da GGUF
-dosyası) HY-MT'yi indirmek gerekmez; hazırlık Bölüm~\ref{sec:modeller}'de
+dosyası) Hy-MT2'yi indirmek gerekmez; hazırlık Bölüm~\ref{sec:modeller}'de
 anlatılır.
+\end{notkutu}
+
+\subsection{16–24 GB Mac'te Hy-MT2 7B (8 bit sürüm)}\label{sec:sekizbit}
+Hy-MT2 7B'nin tam sürümü 16, 18 ve 24 GB'lık Mac'lere sığmaz
+(Bölüm~\ref{sec:donanim}). Bu Mac'ler için aynı modelin 8 bit nicemlenmiş
+sürümü önerilir: diskte \textasciitilde8 GB tutar, çeviride en az
+\textasciitilde10,8 GB kullanılabilir bellek ister. Kurulum sihirbazı bu
+sürümü kurmaz; tek bir komutla siz kurarsınız. Komutu Terminal'e yapıştırın
+(satır sonlarındaki ters bölü işaretleri komutun sürdüğünü gösterir; tek
+satır olarak da yazılabilir).
+
+\textbf{DMG kurulumunda:}
+
+\begin{komut}
+{\footnotesize
+"\$HOME/Library/Application Support/Kitapçevir/venv/bin/mlx\_lm.convert" \textbackslash\\
+\ \ --hf-path tencent/Hy-MT2-7B \textbackslash\\
+\ \ --mlx-path "\$HOME/Library/Application Support/Kitapçevir/veri/models/hymt2-7b-8bit" \textbackslash\\
+\ \ -q --q-bits 8 --q-group-size 64\par}
+\end{komut}
+
+\textbf{Kaynak koddan kurulumda} (proje klasöründe):
+
+\begin{komut}
+./venv/bin/mlx\_lm.convert --hf-path tencent/Hy-MT2-7B \textbackslash\\
+\ \ --mlx-path models/hymt2-7b-8bit -q --q-bits 8 --q-group-size 64
+\end{komut}
+
+Komut ne yapar:
+\begin{enumerate}
+  \item Özgün modeli (\textasciitilde16 GB) Hugging Face'ten Hugging Face
+        önbelleğine (\dosya{\textasciitilde/.cache/\allowbreak huggingface})
+        indirir.
+  \item Ondan 8 bit sürümü (\textasciitilde8 GB) üretir ve
+        \dosya{models/hymt2-7b-8bit} klasörüne (DMG kurulumunda
+        \dosya{veri/models/hymt2-7b-8bit}) yazar. Dönüştürme sırasında ikisi
+        birlikte diskte durur: yaklaşık 24 GB boş yer gerekir.
+  \item Bitince arayüzde \dugme{Modelleri tara}'ya basın: listede
+        \textbf{``Hy-MT2 7B 8 bit''} görünür; onu seçip çevirin.
+\end{enumerate}
+
+Önbellekteki özgün dosyalar sonra silinebilir; 8 bit sürüm onlara gerek
+duymaz. Klasörü:
+\dosya{\textasciitilde/.cache/\allowbreak huggingface/\allowbreak hub/\allowbreak models-{}-tencent-{}-\allowbreak Hy-MT2-7B}. Tam model bu Mac'te zaten kuruluysa
+(\dosya{models/hymt2-7b}) uygulamanın gösterdiği komut kaynak olarak o klasörü
+kullanır, özgün model yeniden inmez.
+
+Uygulama aynı komutu kendisi de gösterir: tam model bu Mac'e sığmadığında
+model listesindeki nedenin yanında 8 bit sürüm önerilir ve komut yazılır.
+Kurulum sihirbazı da tam modeli seçtirmediği Mac'te bu sürümü önerir ve bu
+kılavuza yönlendirir.
+
+\begin{notkutu}
+\textbf{Dürüst not:} 8 bit sürüm daha az bellek ister. Çeviri kalitesinin tam
+sürüme göre farkı, dönüştürmenin süresi ve dönüştürme sırasındaki bellek
+kullanımı bu sürümde ölçülmedi.
 \end{notkutu}
 
 %% ===================== ARAYÜZ ===========================================
@@ -477,8 +568,8 @@ kurulumunda \dugme{Bileşenler} bağlantısı (Bölüm~\ref{sec:bilesenler}).
 \dugme{Kaynak kodu} bağlantısı. \\
 \textbf{Orta, ``Çeviri''} & Kitap yükleme alanı (PDF ya da EPUB). Kitap
 yüklenince dosya kartı (biçim, boyut, PDF'de sayfa sayısı) ve iki çeviri
-kartı görünür: \dugme{PDF'den TeX çıkar} ve \dugme{Yerel model ile çevir}
-(Beta). İş sürerken ilerleme paneli, iş bitince sonuç burada görünür. \\
+kartı görünür: \dugme{PDF'den TeX çıkar} ve \dugme{Yerel model ile
+çevir}. İş sürerken ilerleme paneli, iş bitince sonuç burada görünür. \\
 \textbf{Sağ, ``Araçlar''} & \dugme{Terimler}, \dugme{Bellek} ve
 \dugme{Karşılaştırma} sekmeleri (bkz.\ Bölüm~\ref{sec:araclar}). \\
 \bottomrule
@@ -568,7 +659,7 @@ Kaynak koddan kurulumda proje klasöründe Claude Code'u açıp yalnızca
 kendisi yürütür.
 
 %% ===================== YEREL MODEL ======================================
-\section{Yerel Model ile Çevir (Beta)}
+\section{Yerel Model ile Çevir}
 
 \begin{enumerate}
   \item Orta alana kitabı (PDF ya da EPUB) yükleyin. Kitap bu yolun
@@ -579,7 +670,7 @@ kendisi yürütür.
         Tespit belirsizse \dugme{Çevir}den önce dili seçmeniz istenir; tespit
         yanlışsa dili buradan değiştirin.
   \item \dugme{Model} listesinden çeviri modelini seçin (önerilen ve
-        varsayılan: HY-MT 1.5 7B; listede ``önerilen'' diye işaretlidir). Liste, arayüz ilk açıldığında bir kez
+        varsayılan: Hy-MT2 7B; listede ``önerilen'' diye işaretlidir). Liste, arayüz ilk açıldığında bir kez
         kendiliğinden taranır; bir modeli yeni hazırladıysanız ya da bir
         sunucuyu yeni açtıysanız \dugme{Modelleri tara} düğmesine basın
         (Bölüm~\ref{sec:modeller}). Kullanılamayan bir model seçiliyse
@@ -594,6 +685,12 @@ kendisi yürütür.
         olarak kaydedilir.
 \end{enumerate}
 
+Kitap sözlüğünü çeviriden önce gözden geçirmek isterseniz 4. adımdan önce
+\dugme{Sözlüğü hazırla} düğmesine basın (Bölüm~\ref{sec:sozluk}). Çeviri
+yarıda kalırsa (iptal, kapanan uygulama, kopan sunucu) aynı kitabı yeniden
+seçtiğinizde \dugme{Çevir}in yerinde \dugme{Kaldığı yerden devam} ve
+\dugme{Baştan çevir} düğmeleri çıkar (Bölüm~\ref{sec:devam}).
+
 \begin{notkutu}
 \textbf{Makine çevirisi künyesi:} Bu yolun PDF ve EPUB çıktısının başında
 (kitabın özgün kapağı basıldıysa onun arkasında) kısa bir künye bulunur:
@@ -604,10 +701,33 @@ paylaşacaksanız künyeyi silmeyin ve kullandığınız modelin lisansındaki
 koşullara bakın (lisans metinlerinin bağlantıları: Bölüm~\ref{sec:lisans}).
 \end{notkutu}
 
-Bu yolun çıktısı ön okuma ve taslak içindir (bkz.\ Bölüm~\ref{sec:ikiyol}'deki
-dürüst not). Kalite denetiminin eşikleri HY-MT 1.5 7B'ye göre ayarlıdır; başka
-bir modelle çevrilen ilk kitapta \dosya{qc\_report.txt} dosyasını gözden
-geçirin.
+Kalite beklentisi için Bölüm~\ref{sec:ikiyol}'deki dürüst nota bakın: kalite
+seçilen modele bağlıdır ve çıktı gözden geçirilmemiş makine çevirisidir.
+Kalite denetimi her modelde aynı kurallarla çalışır; her çeviriden sonra kitap
+klasöründeki \dosya{qc\_report.txt} dosyasını, özellikle ``KAYIPSIZLIK
+DENETİMİ'' bölümünü gözden geçirin (Bölüm~\ref{sec:ilerleme}).
+
+\subsection{Kaldığı yerden devam ve baştan çeviri}\label{sec:devam}
+Çeviri yarıda kaldıysa (iptal, kapanan uygulama, kopan sunucu) kitap yeniden
+seçildiğinde kart bunu ``Bu kitabın çevirisi yarıda kalmış (\ldots)'' diye,
+yarım işin modeli ve son kayıt anıyla yazar; çeviri bitmiş ama kalite
+denetimi ve dizgi yarıda kalmışsa bunu ayrıca söyler. \dugme{Çevir}in yerinde
+iki düğme çıkar:
+\begin{itemize}
+  \item \dugme{Kaldığı yerden devam}: bitmiş parçalar çeviri belleğinden
+        gelir, modele yalnız kalan parçalar gider; çeviri bitmişse kalite
+        denetimi ve dizgiden devam edilir. Kitap sözlüğü korunur. Devam
+        yalnızca \textbf{aynı modelle} olur, iki modelin çevirisi karışmasın
+        diye: başka bir model seçiliyse düğme soluk kalır ve kart nedenini
+        yazar.
+  \item \dugme{Baştan çevir}: çeviri belleğini okumadan kitabı seçili modelle
+        baştan çevirir; bütün parçalar modele gider. Kitap sözlüğü korunur.
+\end{itemize}
+Komut satırındaki karşılıkları \dosya{-{}-resume} ve \dosya{-{}-bastan}'dır
+(Bölüm~\ref{sec:komut}). Klasördeki çeviri başka bir modelle yapılmışsa
+\dosya{-{}-resume} hiçbir dosyaya dokunmadan \textbf{çıkış kodu 6} ile durur;
+arayüz ``Kaldığı yerden devam edilmedi: klasördeki çeviri başka bir modelle
+yapılmış.'' der.
 
 \subsection{Dil denetimi}\label{sec:dil}
 Yerel model kitabın dilini iki kapıda ölçer:
@@ -648,12 +768,15 @@ olduğunda kullanılır.
 %% ===================== MODEL KAYNAKLARI =================================
 \section{Model Kaynakları}\label{sec:modeller}
 
-Önerilen ve varsayılan çeviri modeli \textbf{HY-MT 1.5 7B}'dir (MLX, kimliği
-\dosya{hymt-7b}): en çok sınanan model budur ve kalite denetiminin eşikleri
-onun çıktısına göre ayarlıdır. DMG kurulumunda Bileşenler ekranından, kaynak
-koddan kurulumda Bölüm~\ref{sec:kaynak}'teki komutla kurulur. Onun yerine dört
-kaynaktan bir model seçilebilir; bu kaynaklar desteklenir ama \textbf{beta
-düzeyindedir ve daha az sınanmıştır}. Her kaynakta akış aynıdır:
+Önerilen ve varsayılan çeviri modeli \textbf{Hy-MT2 7B}'dir (Tencent,
+Apache-2.0; MLX, kimliği \dosya{hymt2-7b}): en çok sınanan model budur. DMG
+kurulumunda Bileşenler ekranından, kaynak koddan kurulumda
+Bölüm~\ref{sec:kaynak}'teki komutla kurulur. Tam (bf16) sürümü en az 32 GB
+bellek ister; 16--24 GB'lık Mac için 8 bit sürümü (kimliği
+\dosya{hymt2-7b-8bit}) önerilir (Bölüm~\ref{sec:sekizbit}). Onun yerine dört
+kaynaktan bir model seçilebilir. Bu kaynaklar desteklenir: boru hattı (kalite
+denetimi, kayıpsızlık denetimi, dizgi) her modelde aynı çalışır, çeviri
+kalitesi ise seçilen modele bağlıdır. Her kaynakta akış aynıdır:
 \textbf{hazırla} \(\rightarrow\) \dugme{Modelleri tara} \(\rightarrow\)
 \textbf{seç} \(\rightarrow\) \dugme{Çevir}.
 
@@ -694,10 +817,12 @@ vLLM gibi OpenAI uyumlu başka bir yerel sunucu da kullanılabilir: adresi
   \item Listede yalnızca taramada gerçekten bulunan modeller görünür.
         Sunucusu kapalı bir kaynaktan model listelenmez; kartta o kaynağın
         durumu yazar (ör.\ ``Ollama sunucusu kapalı ya da erişilemiyor
-        (\ldots)''). Yerleşik HY-MT 1.5 7B listede her zaman bulunur.
+        (\ldots)''). Yerleşik Hy-MT2 7B listede her zaman bulunur (kurulu
+        değilse nedeniyle); 8 bit sürümü kuruluysa ``Hy-MT2 7B 8 bit'' diye
+        görünür.
   \item Her seçenekte modelin adı ve kaynağı, düşünme durumu, biliniyorsa
-        ayrıntısı (parametre sayısı, niceleme, mimari) ve boyutu yazar; HY-MT
-        1.5 7B ``önerilen'' diye işaretlidir. Kullanılamayan
+        ayrıntısı (parametre sayısı, niceleme, mimari) ve boyutu yazar;
+        Hy-MT2 7B ``önerilen'' diye işaretlidir. Kullanılamayan
         model ``kullanılamaz'' diye işaretlidir; seçilirse \dugme{Çevir}
         soluk kalır ve nedeni altında yazar.
   \item Seçim hatırlanır. Son seçilen model bir sonraki taramada
@@ -738,7 +863,7 @@ CMAKE\_ARGS="-DGGML\_METAL=on" ./venv/bin/pip install llama-cpp-python
 \subsection{Düşünen modeller}
 Qwen3, gpt-oss gibi modeller yanıttan önce ``düşünür''. Kural şudur:
 \textbf{düşünme resmî yolla kapatılabiliyorsa kapatılır; kapatılamıyorsa model
-düşünerek çevirir.} HY-MT 1.5 7B düşünmeyen bir modeldir.
+düşünerek çevirir.} Hy-MT2 7B düşünmeyen bir modeldir.
 \begin{itemize}
   \item \textbf{Kapatılabiliyorsa:} model düşünmeden çevirir (ör.\ Ollama'da
         isteğe düşünmeyi kapatan alan eklenir, LM Studio'da düşünme kapalı
@@ -769,8 +894,8 @@ Ayrıntı ve ayarlar: \dosya{docs/\allowbreak YENI\_MODEL\_EKLEME.md}, Bölüm~6
         Bölüm~\ref{sec:ikiyol}'deki tabloda yazar; dil kapıları her modelde
         aynen çalışır.
   \item \textbf{Çeviri belleği model başına ayrıdır:} her model yalnızca
-        kendi önceki çevirilerini kullanır; HY-MT'nin mevcut kayıtları olduğu
-        gibi korunur.
+        kendi önceki çevirilerini kullanır; eski HY-MT 1.5 kurulumlarının
+        kayıtları olduğu gibi korunur, Hy-MT2 onları görmez.
   \item \textbf{Bellek:} Ollama / LM Studio'da yüklü modeller, uygulamanın
         kendi sürecindeki model ve PDF çıkarımı aynı birleşik belleği
         paylaşır; kullanmadığınız modelleri sunucuda boşaltın.
@@ -789,7 +914,7 @@ Kimlik biçimlerinin, ayar alanlarının ve bütün hata iletilerinin ayrıntıl
 anlatımı: \dosya{docs/\allowbreak YENI\_MODEL\_EKLEME.md}.
 
 %% ===================== İLERLEME =========================================
-\section{İlerleme, İptal ve Sonuç}
+\section{İlerleme, İptal ve Sonuç}\label{sec:ilerleme}
 
 \begin{itemize}
   \item \textbf{İlerleme paneli} işin adını (``TeX çıkarılıyor'', ``Çeviri
@@ -804,6 +929,24 @@ anlatımı: \dosya{docs/\allowbreak YENI\_MODEL\_EKLEME.md}.
   \item \textbf{Kalite eşiği altında:} ``PDF üretildi ama kalite denetimi
         eşiğin altında kaldı'' iletisi çıkar. PDF yine açılabilir; ayrıntı
         kitap klasöründeki \dosya{qc\_report.txt} dosyasındadır.
+  \item \textbf{Kayıpsızlık denetimi:} \dosya{qc\_report.txt}'teki
+        ``KAYIPSIZLIK DENETİMİ'' bölümü, kanıtı bulunan her içerik kaybını
+        (ör.\ atlanmış paragraf, sayıya dönmüş formül) ve kaynakta olmayan
+        eklenmiş içeriği (ör.\ modelin ön sözü ya da açıklama notu)
+        konumuyla yazar: bölüm, çeviri satırı, kaynak satırı ve kaynaktan bir
+        parça. Tek bir kayıp, kitap uzunluğundan bağımsız olarak puanı eşiğin
+        altına indirir. Sayfalama artıkları (sayfa numarası, sızmış üst
+        bilgi, devam eden tablonun yinelenen başlığı) ayrı sayılır ve puanı
+        etkilemez. Kayıp ya da artık yoksa bölüm yazılmaz.
+  \item \textbf{Kayıp onarımı (yerel model ile çeviride):} Denetimin
+        kaybını bulduğu paragraf, çeviriden sonra kaynağından yeniden
+        çevrilir (en çok üç farklı bölmeyle). Yeni çeviri ancak aynı
+        denetimi geçerse eskisinin yerine yazılır; onarılamayan kayıp
+        raporda kalır. Tablo, şekil, başlık ve kod bloğu kayıpları ile ayrı
+        satır denklemi içeren ya da ona komşu paragraflar onarılmaz.
+        Onarımın süresi sınırlıdır (kitap
+        başına en çok 15 dakika); sonucu \dosya{pipeline.log}'da
+        ``Kayıp onarımı'' satırlarında yazar.
   \item \textbf{Hata:} Hata iletisi ve ``Son çıktı'' bölümünde işin son
         satırları gösterilir. Tam kayıt kitap klasöründeki
         \dosya{pipeline.log} dosyasındadır.
@@ -814,10 +957,17 @@ anlatımı: \dosya{docs/\allowbreak YENI\_MODEL\_EKLEME.md}.
 
 \begin{description}[style=nextline]
   \item[Terimler] Seçili kitabın kendi sözlüğünü (kitap klasöründeki
-        \dosya{glossary\_shared.tsv}; bkz.\ Bölüm~\ref{sec:sozluk}) gösterir.
-        Kaynak dildeki terimde ya da Türkçe karşılıkta arar; tam eşleşme yoksa
-        en yakın terimi benzerlik oranıyla önerir. Kitap seçilmemişse ya da
-        kitabın sözlüğü henüz yoksa sekme bunu söyler.
+        \dosya{glossary\_shared.tsv}; bkz.\ Bölüm~\ref{sec:sozluk}) gösterir ve
+        düzenletir: tabloda karşılığı değiştirin, satır silin ya da yeni satır
+        ekleyin, sonra \dugme{Sözlüğü kaydet}e basın. Kaydedilen sözlük
+        çeviride üzerine yazılmadan kullanılır. Çeviri başladıktan sonra
+        değiştirirseniz bitmiş parçalar eski karşılığı korur; yeni karşılığın
+        bütün kitaba girmesi için \dugme{Baştan çevir}i kullanın
+        (Bölüm~\ref{sec:devam}). İş sürerken sözlük düzenlenemez. Arama
+        kutusu kaynak dildeki terimde ya da Türkçe karşılıkta arar; tam
+        eşleşme yoksa en yakın terimi benzerlik oranıyla önerir (arama sonucu
+        yalnız gösterilir, düzenlemek için aramayı temizleyin). Kitap
+        seçilmemişse ya da kitabın sözlüğü henüz yoksa sekme bunu söyler.
   \item[Bellek] Çeviri belleğindeki kayıt ve onaylı kayıt sayısını gösterir;
         yazdığınız metne benzeyen kayıtları (en çok beş) kaynak ve
         çevirisiyle listeler. Bu sekme belleğe yalnızca bakar, bir şey
@@ -843,19 +993,31 @@ kitabın kendi dilindedir. İki yol aynı biçimi kullanır.
         zekâ asistanı, kitaba özel \dosya{CEVIRI\_TALIMATI.md} gereği
         çeviriden önce kitabın tekrar eden teknik terimlerini (50--100 terim)
         bu dosyaya yazar ve bütün parçalarda kullanır.
-  \item \textbf{Yerel model ile çevir:} Kitap klasöründe sözlük yoksa
-        uygulama, çeviri bittikten sonra kitabın sık geçen terimlerini kaynak
-        dilde (altı dilin hepsinde) çıkarır, her terimi bir kez, geçtiği
-        cümleyle birlikte seçili modele çevirtir ve dosyaya yazar. Kaynak dili
-        İngilizce olan kitapta, elle doğrulanmış başlangıç terimlerinden
-        (\dosya{glossary/\allowbreak curated.json}) kitapta geçenler önce
-        gelir. Ardından çeviri bu sözlükle denetlenir: çıktıda özgün dilinde
-        kalmış terim sözlükteki karşılığıyla değiştirilir; aynı terimin
-        farklı çevrildiği yerler kalite raporunda düşük önemli uyarı olarak
-        görünür.
+  \item \textbf{Yerel model ile çevir (sözlük önce):} Kitap klasöründe sözlük
+        yoksa uygulama, çeviriden \textbf{önce} kitabın sık geçen terimlerini
+        kaynak dilde (altı dilin hepsinde) çıkarır, her terimi bir kez,
+        geçtiği cümleyle birlikte seçili modele çevirtir ve dosyaya yazar.
+        Kaynak dili İngilizce olan kitapta, elle doğrulanmış başlangıç
+        terimlerinden (\dosya{glossary/\allowbreak curated.json}) kitapta
+        geçenler önce gelir. Çeviri sırasında bir parçada geçen terimler
+        karşılıklarıyla birlikte modele verilir. Çeviri bittikten sonra metin
+        bu sözlükle ayrıca denetlenir: çıktıda özgün dilinde kalmış terim
+        sözlükteki karşılığıyla değiştirilir; aynı terimin farklı çevrildiği
+        yerler kalite raporunda düşük önemli uyarı olarak görünür.
+  \item \textbf{Sözlük raporu:} Sözlük kurulurken modelin bozuk, cümle
+        hâlinde, başka dilde ya da sözlüğün kendisiyle çelişen karşılıkları
+        elenir. Eleme nedenleriyle birlikte kitap klasöründeki
+        \dosya{glossary\_shared.\allowbreak rapor.json} dosyasına yazılır;
+        sözlük dosyasının biçimi değişmez.
+  \item \dugme{Sözlüğü hazırla}: Kartın bu düğmesi (komut satırında
+        \dosya{-{}-sozluk-hazirla}) yalnız kitap sözlüğünü seçili modelle
+        hazırlar, çeviri yapmaz. Sözlüğü Terimler sekmesinde gözden geçirip
+        düzeltin, sonra çeviriyi başlatın: düzenlediğiniz sözlük çeviride
+        üzerine yazılmadan kullanılır.
   \item \textbf{Var olan sözlük korunur:} Dosya zaten varsa (sizin, TeX
         yolunun ya da önceki bir çevirinin yazdığı) üzerine yazılmaz, olduğu
-        gibi kullanılır.
+        gibi kullanılır. Sözlük başka bir kaynak dosya için hazırlanmışsa
+        Terimler sekmesi bunu uyarır.
 \end{itemize}
 
 %% ===================== KOMUT SATIRI =====================================
@@ -886,13 +1048,23 @@ python translate\_book.py kitap.epub \ \ \ \# EPUB \(\rightarrow\) Türkçe PDF 
 Sık kullanılan seçenekler:
 \begin{itemize}
   \item \dosya{-{}-name "Kitap Adı"}: çıktı klasörünün ve PDF'nin adı.
-  \item \dosya{-{}-resume}: çökme sonrasında kaldığı yerden devam eder.
+  \item \dosya{-{}-resume}: kesilen çeviriyi kaldığı yerden sürdürür;
+        bitmiş parçalar çeviri belleğinden gelir, modele yalnız kalan
+        parçalar gider. Yalnızca aynı modelle; klasördeki çeviri başka bir
+        modelle yapılmışsa hiçbir dosyaya dokunmadan \textbf{çıkış kodu 6} ile
+        durur (Bölüm~\ref{sec:devam}).
+  \item \dosya{-{}-bastan}: kitabı baştan çevirir; çeviri belleği okunmaz,
+        bütün parçalar modele gider. Çıkarım ve kitap sözlüğü yeniden
+        kullanılır. \dosya{-{}-resume} ile birlikte verilemez.
+  \item \dosya{-{}-sozluk-hazirla}: yalnızca kitap sözlüğünü
+        (\dosya{glossary\_shared.tsv}) hazırlar ve durur; çeviri yapmaz
+        (Bölüm~\ref{sec:sozluk}).
   \item \dosya{-{}-book-type}: kitap türü; türe göre kuralları (ör.\ kalite
         denetimi) etkiler.
   \item \dosya{-{}-skip-compile}: yalnızca \dosya{.tex} üretir, PDF derlemez.
   \item \dosya{-{}-batch}: birden çok kitabı sırayla işler.
   \item \dosya{-{}-mt-engine KİMLİK}: çeviri modelini seçer (varsayılan
-        \dosya{hymt-7b}); ör.\ \dosya{ollama:qwen3:8b}. Biçimler:
+        \dosya{hymt2-7b}, Hy-MT2 7B); ör.\ \dosya{ollama:qwen3:8b}. Biçimler:
         Bölüm~\ref{sec:modeller}. Arayüzün son seçimini okumaz.
   \item \dosya{-{}-dil-kontrolu-yok}: kaynak dilin iki kapısını birden
         (çıkarımdan önceki ön kapı ve çıkarımdan sonraki tam kapı) atlar ve
@@ -908,12 +1080,16 @@ Kitabın desteklenmeyen bir dilde olduğu güvenle ölçülürse
 \dosya{translate\_book.py} çeviriye başlamadan \textbf{çıkış kodu 4} ile
 durur.
 Çıktı \dosya{output/<ad>/} altında toplanır: \dosya{source/} (ara dosyalar),
-\dosya{compiled/} (PDF), \dosya{qc\_report.txt} (kalite raporu),
-\dosya{pipeline.log} (iş kaydı).
+\dosya{compiled/} (PDF), \dosya{qc\_report.txt} (kalite raporu; kayıpsızlık
+denetimi dahil), \dosya{pipeline.log} (iş kaydı), \dosya{glossary\_shared.tsv}
+(kitap sözlüğü) ve \dosya{glossary\_shared.\allowbreak rapor.json} (sözlük
+kurulumunun raporu: elenen terimler ve nedenleri). Taranmış kitapta OCR
+onarımları ve şüpheli yerler varsa \dosya{ocr\_onarim.json}'a, kaynak PDF'yle
+uyuşmayan formüller \dosya{matematik\_supheli.json}'a yazılır.
 
 Seçili model kullanılamıyorsa (kimlik geçersiz, sunucu kapalı, model yok,
-bu Mac'in belleği yetmiyor, çeviri sırasında sunucu bağlantısı koptu ya da
-düşünen model parçaların çoğunda cevap üretemedi) \dosya{translate\_book.py}
+bu Mac'in belleği yetmiyor, çeviri sırasında sunucu bağlantısı koptu, sunucu
+art arda zaman aşımına düştü ya da düşünen model parçaların çoğunda cevap üretemedi) \dosya{translate\_book.py}
 \textbf{çıkış kodu 5} ile durur; model ve bellek çıkarımdan önce denetlendiği
 için uzun PDF çıkarımı boşuna beklenmez (bellek: Bölüm~\ref{sec:donanim}).
 Model seçerek çeviri ve bulunan modellerin listesi:
@@ -947,12 +1123,16 @@ Sihirbaz: ``Datalab model lisansı kabul edilmeden kurulum sürdürülemez'' &
 PDF desteği zorunlu bileşendir ve modelleri olmadan çalışmaz. Kurulumu
 sürdürmek için lisansı okuyup kabul edin. \\
 Sihirbaz: ``Boş disk: \ldots{} Yetmiyor: \ldots{} daha gerekiyor.'' & Yer
-açın ya da isteğe bağlı bileşenleri (ör.\ HY-MT) seçmeden kurun; onları sonra
+açın ya da isteğe bağlı bileşenleri (ör.\ Hy-MT2 7B) seçmeden kurun; onları sonra
 Bileşenler ekranından ekleyebilirsiniz. \\
 Sihirbaz: ``Bağlantı yok.'' & İnternet bağlantısını açıp \dugme{Yeniden
 dene}'ye basın. Yarım inen dosyalar saklanır. \\
-Sihirbazda HY-MT seçilemiyor & Bu Mac'in belleği HY-MT'ye yetmiyor
-(Bölüm~\ref{sec:donanim}). ``PDF'den TeX çıkar'' yolunu kullanın. \\
+Sihirbazda Hy-MT2 7B seçilemiyor & Bu Mac'in belleği Hy-MT2 7B'nin tam
+sürümüne yetmiyor; en az 32 GB gerekir (Bölüm~\ref{sec:donanim}). 16--24
+GB'lık Mac'te sihirbaz 8 bit sürümü önerir: kurulum bitince
+Bölüm~\ref{sec:sekizbit}'deki komutla kurun. Başka bir modeli de kendiniz
+ekleyebilirsiniz (Bölüm~\ref{sec:modeller}) ya da ``PDF'den TeX çıkar''
+yolunu kullanın. \\
 ``Kurulum başlatılamadı'' ekranı & Ekrandaki iletiyi ve günlüğü okuyun
 (\dugme{Göster} günlük dosyasını açar). Günlükler
 \dosya{\textasciitilde/Library/\allowbreak Logs/\allowbreak Kitapçevir/}
@@ -963,9 +1143,9 @@ Kaynak koddan kurulumda Apple Silicon Mac'te bile bu ileti çıkıyorsa Python
 Rosetta altında (x86\_64) çalışıyordur; sanal ortamı arm64 Python ile yeniden
 kurun. \\
 \dugme{Çevir} soluk, seçili model ``kullanılamaz'' & Nedeni kartta yazar.
-HY-MT kurulu değilse DMG kurulumunda Bileşenler ekranından indirin; kaynak
-koddan kurulumda \dosya{mlx\_lm.convert} komutunu çalıştırın
-(Bölüm~\ref{sec:kaynak}); diğer modeller için Bölüm~\ref{sec:modeller}. \\
+Hy-MT2 7B kurulu değilse DMG kurulumunda Bileşenler ekranından indirin;
+kaynak koddan kurulumda indirme komutunu çalıştırın (Bölüm~\ref{sec:kaynak});
+diğer modeller için Bölüm~\ref{sec:modeller}. \\
 Ollama ya da LM Studio modeli listede yok & Sunucu kapalıdır; kartta durumu
 yazar. Ollama uygulamasını açın (ya da \dosya{ollama serve}) veya LM
 Studio'da yerel sunucuyu başlatın (\dosya{lms server start}), sonra
@@ -981,11 +1161,18 @@ desteğini indirin; kaynak koddan kurulumda komutla kurun ya da dosyayı
 Ollama / LM Studio üzerinden kullanın. \\
 Çıkış kodu 5, ``Seçili model kullanılamadı; nedeni aşağıda.'' & Model
 çeviriden önce ya da çeviri sırasında kullanılamaz hâle geldi (sunucu kapalı,
-model yok, bağlantı koptu). Nedeni iletinin altında ve \dosya{pipeline.log}
-dosyasında yazar. \\
+model yok, bağlantı koptu, sunucu art arda yanıt vermedi). Nedeni iletinin
+altında ve \dosya{pipeline.log}
+dosyasında yazar. Çeviri yarıda kaldıysa \dugme{Kaldığı yerden devam} bitmiş
+parçaları yeniden çevirmez (Bölüm~\ref{sec:devam}). \\
+``Kaldığı yerden devam edilmedi: klasördeki çeviri başka bir modelle
+yapılmış.'' (çıkış kodu 6) & Yarım iş başka bir modelle yapılıyordu; iki
+modelin çevirisi karışmasın diye devam yalnız aynı modelle olur. Hiçbir
+dosyaya dokunulmadı. Aynı modeli seçin ya da \dugme{Baştan çevir}i kullanın
+(komut satırında \dosya{-{}-bastan}). \\
 ``Bu model düşünmesini bitirip çeviri üretemiyor: \ldots'' (çıkış kodu 5) &
 Düşünmesi kapatılamayan model parçaların çoğunda cevap üretemedi. İletide
-önerilen modeli (HY-MT 1.5 7B) ya da düşünmeyen başka bir model seçin. \\
+önerilen modeli (Hy-MT2 7B) ya da düşünmeyen başka bir model seçin. \\
 ``Yalnız bu bilgisayardaki sunuculara bağlanılır; \ldots'' & Başka bir
 bilgisayardaki sunucu desteklenmez; adres \dosya{127.0.0.1},
 \dosya{localhost} ya da \dosya{::1} olmalı. \\
@@ -1024,8 +1211,11 @@ Mac 4 bit bir 7B modeli bile rahat çalıştıramaz
 kullanın. \\
 Model listede ``bu Mac'e sığmaz (gerekli \textasciitilde\ldots{} GB,
 kullanılabilir \ldots{} GB)'' & Modelin tahmini gereksinimi bu Mac'in
-kullanılabilir belleğini aşıyor. Daha küçük ya da daha çok nicemlenmiş
-(ör.\ 4 bit) bir model seçin (Bölüm~\ref{sec:modeller}). \\
+kullanılabilir belleğini aşıyor (Hy-MT2 7B'nin tam sürümü en az 32 GB'lık Mac
+ister). Hy-MT2 7B için ``Bu Mac için Hy-MT2 7B 8 bit önerilir'' yazıyorsa 8
+bit sürümü kurun (Bölüm~\ref{sec:sekizbit}). Başka bir modelde daha küçük ya
+da daha çok nicemlenmiş (ör.\ 4 bit) bir model seçin
+(Bölüm~\ref{sec:modeller}). \\
 \bottomrule
 \end{longtable}
 
@@ -1050,10 +1240,10 @@ metinleridir.
         AGPL-3.0-or-later). Kaynak kodları ve lisans metinleri:
         \url{https://github.com/pymupdf/PyMuPDF} ve
         \url{https://github.com/aerkalov/ebooklib}.
-  \item \textbf{HY-MT 1.5 7B} (isteğe bağlı çeviri modeli): Tencent HY
-        Community License; metin:
-        \url{https://huggingface.co/tencent/HY-MT1.5-7B}
-        (\dosya{License.txt}). Kitapçevir, Berke Tezgöçen tarafından
+  \item \textbf{Hy-MT2 7B} (isteğe bağlı çeviri modeli, Tencent):
+        Apache-2.0; lisans metni modelle birlikte iner (\dosya{LICENSE.txt}),
+        model sayfası: \url{https://huggingface.co/tencent/Hy-MT2-7B}.
+        Kitapçevir, Berke Tezgöçen tarafından
         geliştirilen bağımsız bir projedir; Tencent ile bağlantılı değildir,
         Tencent tarafından desteklenmez ya da onaylanmaz.
   \item \textbf{DejaVu yazı tipleri} (\dosya{fonts/}): lisans metni
@@ -1066,7 +1256,8 @@ metinleridir.
 
 Bileşenler ekranındaki \dugme{Lisanslar} bağlantısı uygulamanın lisans
 klasörünü açar: Kitapçevir'in GPL metni, kaynak kodu bağlantıları, Datalab
-ve Tencent lisanslarının resmî metinleri, DMG'deki Python'un
+model lisansının resmî metni, standart lisans metinleri (Apache-2.0 dahil),
+DMG'deki Python'un
 (python-build-standalone; içine derlenen OpenSSL, SQLite, Tcl/Tk gibi
 kitaplıklar dahil) ve kurulumda inen uv, tectonic ve GGUF bileşenlerinin
 kendi lisans dosyaları; \dosya{00\_OKU.txt} hepsini sıralar. Kurulan Python

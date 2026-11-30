@@ -50,6 +50,21 @@ HARMONY_MARK = _HARMONY_MARK = "<|channel|>"
 HARMONY_FINAL_RE = _HARMONY_FINAL_RE = re.compile(
     r"<\|channel\|>\s*final\s*<\|message\|>", re.IGNORECASE)
 _HARMONY_TOKEN_RE = re.compile(r"<\|[a-z_]{1,32}\|>", re.IGNORECASE)
+# Gemma 4 düşünme kanalı (B4, 2026-11-11; kanıt: LM Studio'daki
+# gemma-4-26B-A4B-it MLX klasörünün chat_template.jinja'sı, 11 Kas 2026):
+# "<|channel>thought\n…<channel|>". Şablon düşünme kapalıyken istemin sonuna
+# BOŞ kanal koyar; model yine de kanal açarsa (ya da ham uç onu metne
+# bırakırsa) kanal çeviriye sızmaz. Harmony'nin "<|channel|>"ından farklı dizgi.
+GEMMA_CHANNEL_OPEN = "<|channel>"
+GEMMA_CHANNEL_CLOSE = "<channel|>"
+_GEMMA_CHANNEL_BLOCK_RE = re.compile(r"<\|channel>.*?<channel\|>", re.DOTALL)
+# Sohbet şablonlarının tur sonu belirteçleri: sunucu / ham uç bunları metne
+# bırakırsa çıktının SONUNDA kalır (ChatML, Gemma 2-3, Gemma 4, Llama 3,
+# Phi, gpt-oss, Mistral/Llama 2). Yalnız sondaki ve kaynakta geçmeyenler silinir.
+TURN_END_TOKENS = ("<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<turn|>",
+                   "<|eot_id|>", "<|end|>", "<|return|>", "</s>")
+_TRAILING_TURN_END_RE = re.compile(
+    r"(?:\s*(?:" + "|".join(re.escape(t) for t in TURN_END_TOKENS) + r"))+\s*$")
 # Qwen3 "yumuşak anahtarı" (model kartı, Hugging Face Qwen/Qwen3-8B, 28 Eyl
 # 2026): kullanıcı ya da sistem mesajındaki "/no_think" o turda düşünmeyi
 # kapatır. Yalnız sert kapatmalı yeniden denemede sistem mesajı olarak eklenir
@@ -133,6 +148,7 @@ def _strip_reasoning(text: str, source: str) -> str:
         text = _HARMONY_TOKEN_RE.sub("", text[finals[-1].end():])
     if source_has_think(source):
         return text
+    text = _strip_gemma_channel(text, source)
     text = _THINK_BLOCK_RE.sub("", text)
     close = _THINK_CLOSE_RE.search(text)
     if close is not None:
@@ -140,6 +156,35 @@ def _strip_reasoning(text: str, source: str) -> str:
     if _THINK_OPEN_RE.search(text):
         return ""
     return text.strip()
+
+
+def _strip_gemma_channel(text: str, source: str) -> str:
+    """Gemma 4 düşünme kanalını kaldır (kaynakta kanal işareti yoksa).
+
+    Kapalı ``<|channel>…<channel|>`` blokları silinir; kapanmamış kanal ->
+    boş çıktı (bütçe düşünmeye gitmiş; ``<think>`` kuralıyla aynı: çağıran
+    "boş çıktı" öğe hatası sayar, yarım düşünce çeviri diye kabul edilmez).
+    """
+    src = source or ""
+    if GEMMA_CHANNEL_OPEN in src or GEMMA_CHANNEL_CLOSE in src:
+        return text
+    if GEMMA_CHANNEL_OPEN not in text and GEMMA_CHANNEL_CLOSE not in text:
+        return text
+    text = _GEMMA_CHANNEL_BLOCK_RE.sub("", text)
+    if GEMMA_CHANNEL_OPEN in text:
+        return ""
+    close = text.find(GEMMA_CHANNEL_CLOSE)
+    if close >= 0:   # açılışı istemde kalan kanal: kapanışa kadar düşünce
+        text = text[close + len(GEMMA_CHANNEL_CLOSE):]
+    return text.strip()
+
+
+def _strip_turn_end(text: str, source: str) -> str:
+    """Çıktının sonunda kalan tur sonu belirteçleri (kaynakta geçmiyorsa)."""
+    src = source or ""
+    if any(token in src for token in TURN_END_TOKENS):
+        return text
+    return _TRAILING_TURN_END_RE.sub("", text)
 
 
 def _strip_switch(text: str, source: str) -> str:
@@ -268,13 +313,15 @@ class ChatTemplateEngine(MTEngine):
     def clean_output(self, raw: str, source: str = "") -> str:
         """Sohbet modeli çıktısını temizle (TASARIM G).
 
-        Sıra: 1) taban temizlik (strip_tokens) 2) düşünme blokları
+        Sıra: 1) taban temizlik (strip_tokens) 2) düşünme blokları (``<think>``,
+        harmony, Gemma 4 kanalı) ve sondaki tur sonu belirteçleri (B4)
         3) önsöz 4) sona eklenen not 5) sarmalayıcı tırnak / kod çiti.
         3-5 kaynağa bakar; ``source`` verilmezse (bugünkü MLX çağrısı)
         yalnız 1-2 uygulanır — kaynak görülmeden meşru tırnak/etiket silinmez.
         """
         result = super().clean_output(raw, source)
         result = _strip_reasoning(result, source)
+        result = _strip_turn_end(result, source)
         if source and source.strip() and result:
             result = _strip_switch(result, source)
             result = _strip_preamble(result, source)

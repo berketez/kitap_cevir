@@ -68,15 +68,32 @@ MACTEX_TUG_SAYFASI = "https://tug.org/mactex/mactex-download.html"
 MACTEX_XELATEX = "/Library/TeX/texbin/xelatex"   # adimlar/tex.py TEXBIN_XELATEX ile aynı yol
 
 # ---------------------------------------------------------------------------
-# HY-MT 1.5 7B (isteğe bağlı, ÖNERİLEN yerel model; KARAR 29). Ağırlıklar ÖLÇÜM
-# İÇİN İNDİRİLMEZ: boyut ve LFS SHA-256'ları HF ağacından gelir (TASARIM G.1-7).
+# Hy-MT2 7B (isteğe bağlı, ÖNERİLEN yerel model; A1, 17 Ekim 2026 — HY-MT 1.5
+# 7B'nin yerine). Hugging Face'teki özgün bf16 depo; MLX doğrudan yükler
+# (dönüştürme yok). Ağırlıklar ÖLÇÜM İÇİN İNDİRİLMEZ: boyut ve LFS SHA-256'ları
+# HF ağacından gelir (TASARIM G.1-7).
+# Claim: depo tencent/Hy-MT2-7B, lisans Apache-2.0 (deponun LICENSE.txt'si);
+#   Tencent HY Community License onay kapısı ve bölge kısıtı bu bileşende YOK.
+# Evidence: https://huggingface.co/tencent/Hy-MT2-7B/blob/9b0eb4e8f001def3e5ff6469a0ac96fdb39ec223/README.md
+#   ("license: apache-2.0") ve aynı revizyonun LICENSE.txt'si ("Hy-MT2-7B is
+#   licensed under the Apache License, Version 2.0").
+# Date checked: 2026-10-17
 # ---------------------------------------------------------------------------
-HYMT_DEPO = "mlx-community/HY-MT1.5-7B-bf16"
-HYMT_COMMIT = "5c83644a4a3d4dc0e2b2498e42556ffeafdccc1a"
-HYMT_KLASORU = "veri/models/hymt-7b-mlx"       # lisans K6: klasör adı korunur
-TENCENT_LISANS_DEPO = "tencent/HY-MT1.5-7B"
-TENCENT_LISANS_COMMIT = "397085d46158ad0b437ffd74228499e8c2a35c76"
-TENCENT_LISANS_DOSYASI = "License.txt"
+# Manifest bileşen kimliği. Eski sürümlerin "hymt" bileşeni (HY-MT 1.5,
+# veri/models/hymt-7b-mlx) kurulu kayıtlarda AYRI kalır; yönetici onu kendi
+# kaydıyla kaldırabilir (yeni kimlik eski klasörü sahipsiz bırakmaz).
+HYMT_BILESEN = "hymt2"
+HYMT_DEPO = "tencent/Hy-MT2-7B"
+HYMT_COMMIT = "9b0eb4e8f001def3e5ff6469a0ac96fdb39ec223"
+# core/mt_engines/registry.py yerleşik "hymt2-7b" kaydının local_dir'i ile aynı ad
+# (uygulama modeli <veri>/models/hymt2-7b'de arar).
+HYMT_KLASORU = "veri/models/hymt2-7b"
+HYMT_LISANS_DOSYASI = "LICENSE.txt"            # deponun Apache-2.0 metni (modelle iner)
+HYMT_LISANS_SPDX = "Apache-2.0"
+# Ağaçta olup çeviri için gerekmeyenler: eğitim yapılandırmaları (train/ altında
+# DeepSpeed / LLaMA-Factory JSON'ları) ve git üst verisi. Bu öneklerle başlayan
+# yollar manifeste girmez.
+HYMT_AGAC_DISLANANLAR = ("train/", ".gitattributes")
 HF_KOKU = "https://huggingface.co"
 # bf16 ağırlık: KV önbelleğinde öğe başına bayt (core.hardware formülünün girdisi).
 HYMT_KV_OGE_BAYT = 2
@@ -85,9 +102,33 @@ HYMT_KV_OGE_BAYT = 2
 # ikisi geliştirici kurulumunun models/ klasörü (proje ~/kitapcevir'de).
 HYMT_YENIDEN_KULLAN = (
     f"~/.cache/huggingface/hub/models--{HYMT_DEPO.replace('/', '--')}/snapshots/{HYMT_COMMIT}",
-    "~/kitapcevir/models/hymt-7b-mlx",
-    "~/kitapcevir/models/hymt-7b-mlx.nosync",
+    "~/kitapcevir/models/hymt2-7b",
+    "~/kitapcevir/models/hymt2-7b.nosync",
 )
+
+# ---------------------------------------------------------------------------
+# Nicemli Hy-MT2 (B5, 11 Kasım 2026): 16 ve 24 GB Mac için isteğe bağlı bileşen.
+# KARAR (16 Kasım 2026): sihirbaz seçeneği KAPALI; uygulama 8 bit sürümü yalnız önerir. Bayrak
+# kapalıyken manifeste bu bileşenler GİRMEZ; kod hazır ve sınanmış
+# (packaging/testler/test_nicemleme.py). Seçenek (a): bf16 ağırlıklar indirilir
+# (bf16 kuruluysa klonla yeniden kullanılır), kullanıcının Mac'inde mlx-lm ile
+# nicemlenir ("mlx_nicemle" adımı), kaynak dosyalar silinir.
+# Kimlik, motor, klasör, bit ve grup core/mt_engines/hymt.py HYMT2_QUANT_VARIANTS
+# ve registry'deki yerleşik kayıtlarla AYNI (test denetler).
+# ---------------------------------------------------------------------------
+HYMT_NICEMLI_ACIK = False
+HYMT_NICEMLI_SECENEKLER = (
+    {"kimlik": "hymt2-8bit", "motor": "hymt2-7b-8bit", "klasor": "veri/models/hymt2-7b-8bit",
+     "kaynak": "indirilen/hymt2-8bit-kaynak", "bit": 8, "grup": 64,
+     "ad": "Hy-MT2 7B 8 bit (bu Mac'te nicemlenir)"},
+    {"kimlik": "hymt2-4bit", "motor": "hymt2-7b-4bit", "klasor": "veri/models/hymt2-7b-4bit",
+     "kaynak": "indirilen/hymt2-4bit-kaynak", "bit": 4, "grup": 64,
+     "ad": "Hy-MT2 7B 4 bit (bu Mac'te nicemlenir)"},
+)
+# Nicemlemenin kaynağı olarak kurulu bf16 klasörü (kabuğun varsayılan kökü
+# ~/Library/Application Support/Kitapçevir; yonetici.UYGULAMA_KLASOR_ADI): varsa
+# aynı SHA'lı dosyalar klonlanır, ikinci kez indirilmez.
+HYMT_KURULU_KLASORU_YENIDEN = f"~/Library/Application Support/Kitapçevir/{HYMT_KLASORU}"
 
 # ---------------------------------------------------------------------------
 # Surya/Marker modelleri (PDF desteği). Klasör listesi ve adres kilitteki
@@ -167,7 +208,8 @@ GGUF_SDIST_LISANSLARI = {
 # ---------------------------------------------------------------------------
 # Kilit grupları ve ölçüm sırası: ortak bağımlılık ilk kuran gruba yazılır.
 KILIT_GRUPLARI = ("cekirdek", "mlx", "pdf", "gguf")
-# Bileşenlerin ölçüm sırası (C.1-3). hymt ölçülmez (15 GB; boyut HF ağacından).
+# Bileşenlerin ölçüm sırası (C.1-3). Çeviri modeli (HYMT_BILESEN) ölçülmez
+# (16 GB; boyut HF ağacından).
 OLCUM_SIRASI = ("cekirdek", "mlx", "pdf", "tex-hafif", "gguf")
 # Desteklenen macOS ana sürümleri: en düşük 14 (MLX tekerlekleri); 16–25 yok.
 # Son sürüm koşulda "26+" (26 ve sonrası) yazılır.
@@ -179,7 +221,7 @@ PYPI_JSON_URL = "https://pypi.org/pypi/{ad}/{surum}/json"
 
 # ---------------------------------------------------------------------------
 # Bileşen tanımları (ad ve açıklama ekrana gider; E.3 maketinin metinleri).
-# HY-MT'nin açıklaması ui/branding.py adlarıyla sürüm betiğinde kurulur.
+# Çeviri modelinin açıklaması ui/branding.py adlarıyla sürüm betiğinde kurulur.
 # ---------------------------------------------------------------------------
 BILESEN_METINLERI = {
     "cekirdek": ("Çekirdek", "Python, arayüz, EPUB yolu, derleme"),
@@ -189,7 +231,7 @@ BILESEN_METINLERI = {
                   "Paketleri gerektikçe indirir; kurulumda bir kez ısıtılır"),
     "tex-tam": ("Tam TeX (MacTeX)", "TeX Users Group; yönetici parolası ister"),
     "tex-kurulu": ("Kurulu olanı kullan", ""),
-    "hymt": ("HY-MT 1.5 7B çeviri modeli (Tencent)", None),
+    HYMT_BILESEN: ("Hy-MT2 7B çeviri modeli (Tencent)", None),
     "gguf": ("GGUF desteği (llama-cpp-python, Metal)", "GGUF model dosyalarını doğrudan açar"),
 }
 TEX_GRUBU = ("tex", "TeX dağıtımı", "tex-hafif")   # (kimlik, ad, varsayılan)
@@ -210,21 +252,19 @@ LISANSLAR = {
     "gguf": {"spdx": "MIT", "onay_gerekli": False, "dagitim": "indirilir"},
 }
 PDF_LISANS_SPDX = "LicenseRef-Datalab-OpenRAIL-M"
-HYMT_LISANS_SPDX = "LicenseRef-Tencent-HY-Community"
+# (Çeviri modelinin lisans adı yukarıda: HYMT_LISANS_SPDX = "Apache-2.0".)
 # Resmî lisans metinlerinin gözden geçirilmiş sürümü (KARAR 34). Onay ekranında özet
 # yoktur, resmî metin gösterilir; yine de metin değişirse sürüm DURUR: bir insan yeni
 # metni okur, yukarıdaki lisans adlarını ve lisans.py'deki giriş cümlesini denetler,
 # sonra bu satırı günceller. Bu SHA onay kaydına GİRMEZ (kayıt manifestteki metnin
-# SHA'sını ve adresini taşır). Datalab: marker v1.10.2 MODEL_LICENSE; Tencent:
-# tencent/HY-MT1.5-7B @ 397085d License.txt (lisans raporu kaynaklar/).
+# SHA'sını ve adresini taşır). Datalab: marker v1.10.2 MODEL_LICENSE. (A1, 17 Ekim
+# 2026: Tencent HY Community License kapısı kalktı — Hy-MT2 Apache-2.0, onay yok;
+# TENCENT_LISANS_* sabitleri silindi.)
 DATALAB_LISANS_SHA256 = "ae68ef89bb074ab9ac48da76e9682dd633e690ebd5c213f0cf4a20d4b24729af"
-TENCENT_LISANS_SHA256 = "d7d9db858500ac9073f4b5decef8e208454357226f535f65079ce4376047569f"
 # Uygulama arşivindeki lisans kopyaları (onay ekranı tam metni doğrulayarak gösterir:
 # yonetici.lisans_metni önce köke, sonra uygulama koduna göre arar).
 LISANS_KLASORU = "LICENSES"
 DATALAB_LISANS_GORELI = f"{LISANS_KLASORU}/datalab/{MARKER_LISANS_DOSYASI}"
-TENCENT_LISANS_GORELI = f"{LISANS_KLASORU}/tencent-hy/{TENCENT_LISANS_DOSYASI}"
-TENCENT_LISANS_KLASORU = "tencent-hy"          # lisans_yaz: <kök>/LICENSES/<bu>/
 
 # ---------------------------------------------------------------------------
 # Uygulama arşivi: açık yayına ve DMG'ye GİRMEYENLER (depo köküne göre glob).

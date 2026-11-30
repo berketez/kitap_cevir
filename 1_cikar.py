@@ -78,6 +78,7 @@ from ui.branding import TEX_TITLE  # noqa: E402
 # Kitap klasörü veri kökünün output/'undadır (TASARIM F1): paketli kipte
 # KITAPCEVIR_VERI_KOKU/output, geliştirici kipinde PROJECT_ROOT/output.
 from config.paths import cikti_koku  # noqa: E402
+from latex_pipeline import ocr_rapor  # noqa: E402
 
 # Çıkarımın ara dosyası (EXTRACTION_NAME) ve --yeniden ile saklanan önceki
 # sürümü (PREVIOUS_EXTRACTION_NAME) translate_book'tan gelir (tek kaynak).
@@ -87,7 +88,7 @@ from config.paths import cikti_koku  # noqa: E402
 _JSON_FIELDS = (
     "ok", "error", "slug", "book_name", "output_dir", "export_tex",
     "export_tr_tex", "directive", "chapters", "extraction_reused",
-    "export_tr_exists", "export_changed", "failed_pages",
+    "export_tr_exists", "export_changed", "failed_pages", "ocr_onarim",
 )
 
 # F1-03 (2026-09-29): EXPORT.tex üretildi ama bazı PDF sayfaları çıkarılamadı
@@ -501,6 +502,12 @@ def main() -> int:
               f"{size_kb:.0f} KB)")
     if directive:
         print(f"    Talimat:          {directive}")
+    # 2026-11-10: taranmış kitapta yapılan OCR onarımlarının özeti (dosya
+    # yalnız onarım varsa yazılır; bkz. latex_pipeline/ocr_rapor.py).
+    ocr_ozet = ocr_rapor.ozet_oku(str(output_dir))
+    if ocr_ozet:
+        print(f"    OCR onarımı:      {ocr_rapor.ozet_cumlesi(ocr_ozet)}")
+        print(f"                      Ayrıntı: {output_dir / ocr_rapor.DOSYA_ADI}")
     print(f"{'='*60}")
     print("  Sıradaki adım:")
     print(f"    1) EXPORT.tex'i çevir → {export_tr_path.name} olarak KAYDET")
@@ -522,6 +529,7 @@ def main() -> int:
         export_tr_exists=export_tr_exists,
         export_changed=export_changed,
         failed_pages=failed_pages,
+        ocr_onarim=ocr_ozet or None,
         **known,
     )
     return EXIT_PAGES_FAILED if failed_pages else 0

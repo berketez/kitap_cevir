@@ -110,6 +110,12 @@ _SEGMENT_PROGRESS = re.compile(r"[Ss]egment\s+(\d+)\s*/\s*(\d+)")
 _BATCH_PROGRESS = re.compile(
     r"\[BATCH\]\s+Translated\s+(\d+)\s*/\s*(\d+)\s+segments\b")
 _PAGE_PROGRESS = re.compile(r"pages\s+(\d+)\s*-\s*(\d+)(?:\s*/\s*(\d+))?")
+# B3 (2026-11-11): kitap sözlüğü kurulumunun gerçek sayacı. Sözlük-önce
+# açıkken terim çevirisi çeviriden ÖNCE dakikalar sürebilir; bu satır
+# (latex_pipeline.kitap_sozlugu.terimleri_cevir, her parti sonunda; yarım
+# kalan önceki kurulumdan gelenler bitmiş sayılır) olmadan gösterge boştu.
+_TERM_PROGRESS = re.compile(
+    r"Kitap sözlüğü:\s*(\d+)\s*/\s*(\d+)\s+terim çevrildi")
 
 _TERMS = re.compile(r"found\s+(\d+)\s+auto-terms")
 _LAYOUT = re.compile(r"Layout detected\s*-*\s*(.*)$")
@@ -198,6 +204,14 @@ def classify(message: str) -> dict[str, Any] | None:
             "score": int(match.group(2)),
         }
 
+    match = _TERM_PROGRESS.search(message)
+    if match:
+        return {
+            "kind": "progress",
+            "unit": "term",
+            "current": int(match.group(1)),
+            "total": int(match.group(2)),
+        }
     match = _BATCH_PROGRESS.search(message) or _SEGMENT_PROGRESS.search(message)
     if match:
         return {
