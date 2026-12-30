@@ -38,6 +38,11 @@ Kayıpsızlık: indis içeriğinin harfleri yalnız biçimce eşdeğeriyle deği
 harf sayısı, rakamlar ve noktalama aynı kalır. Her değişiklik sayılarak
 raporlanır (``IndisRaporu``).
 
+Taranmış Kiril kitapta ayrıca (``tarama_onar``; ``ocr_cop`` çağırır):
+matematiğe düşmüş küçük harfli sözcükler, birimler, noktası düşmüş bölüm
+numarası, bitişmiş sayı aralığı, oksit formülleri, ``\\lg`` okunmuş ``tg``,
+Mach sayısının yazı tipi ve karışık alfabeli sözcükler onarılır.
+
 Sözleşme: ``onar_raporlu(markdown) -> (markdown, IndisRaporu)``; PDF
 gerektirmez. Dönüştürücüde ``matematik_bekci``'den sonra çağrılır.
 """
@@ -876,6 +881,713 @@ def etiket_harfi_onar(govde: str, kiril: bool) -> Tuple[str, Dict[str, str]]:
         govde = re.sub(r"\((%s)\)" % re.escape(eski), "(%s)" % yeni, govde)
     logger.info("Harf ekli denklem etiketi onarıldı: %s", esleme)
     return govde, esleme
+
+
+# ---------------------------------------------------------------------------
+# Taranmış kitap: düzyazı, birim, numara, kimya ve işlev adı onarımları
+# ---------------------------------------------------------------------------
+#
+# Bu bölüm yalnız TARANMIŞ Kiril kitapta çalışır (``ocr_cop`` çağırır;
+# taranmış olup olmadığını o bilir). Metin katmanlı PDF ve EPUB etkilenmez.
+# Ortak ilke: düzeltme ancak kitabın kendisinde kanıt varsa yapılır (kitabın
+# sözcükleri, bölüm sırası, aynı sütundaki hücre, geçen bileşik, çoğunluk
+# yazımı); kanıt yoksa yer şüpheli olarak raporlanır, metin değişmez.
+
+@dataclass
+class TaramaKaydi:
+    satir: int          # Markdown satır numarası (1 tabanlı)
+    tur: str            # "sozcuk" | "kisaltma" | "birim" | "bolum_no" | "aralik"
+                        # | "kimya" | "tg" | "mach" | "karisik_alfabe" | "sayi"
+    once: str
+    sonra: str          # şüphelide ""
+
+
+# Kitabın düzyazısında en az bu kadar geçen sözcük "kitabın sözcüğü"dür.
+SOZCUK_ESIGI = 3
+# Çekim farkı: son bu kadar harf değişebilir, kök en az bu kadar harftir.
+CEKIM_EKI_AZAMI = 2
+KOK_ENAZ = 6
+# Tek harfli sözcük olabilen Kiril harfler (edat ve bağlaçlar).
+_TEK_HARFLI_SOZCUKLER: FrozenSet[str] = frozenset("вокусиая")
+# Sarmalsız düzyazı harflerinin ek benzerleri (indislerde görülmeyen).
+_DUZYAZI_EK: Dict[str, Tuple[str, ...]] = {
+    "b": ("ь", "в"), "h": ("н",), "Г": ("г",), "S": ("з",), "d": ("д",),
+    r"\Pi": ("д",),
+}
+# Sözcüğün başından kopup tek simge olmuş harf: "$\Gamma$ идразин",
+# "$\hat{\Pi}$ ля газов".
+_KOPUK_HARF_RE = re.compile(
+    r"^\s*(?P<vurgu>(?:\\(?:hat|vec|dot|bar|tilde|mathbf|mathrm|text)\s*\{\s*)*)"
+    r"(?P<harf>\\[A-Za-z]+|[A-Za-z])\s*\}*\s*$")
+_TABANSIZ_RE = re.compile(
+    r"^\s*(?P<rakam>\d?)\s*(?:\{\s*\}\s*)?_\s*"
+    r"(?P<ic>\{(?:[^{}]|\{[^{}]*\})*\}|[A-Za-z](?![A-Za-z]))(?P<kalan>.*)$", re.S)
+_ARALIK_BASI_RE = re.compile(r"^(?:\\[ ,;:!]|~|\s|\\q?quad(?![A-Za-z]))+")
+# Latin harf listede yok: "в т. $K$." nokta adıdır ("K noktasında").
+_KISALTMA_SONU: Dict[str, str] = {
+    r"\varepsilon": "е", r"\epsilon": "е", r"\pi": "п", r"\Pi": "п",
+    r"\kappa": "к", r"\partial": "д",
+}
+# "т. $\varepsilon$ ." (т. е.), "т. $\pi$." (т. п.)
+_KISALTMA_SON_RE = re.compile(
+    r"(?<![А-Яа-яЁё])([Тт])\s*\.\s*\$\s*(\\[A-Za-z]+|[A-Za-z])\s*\$\s*\.")
+# "$\tau$ . е." (т. е.), "и $\tau$. д."
+_KISALTMA_BAS_RE = re.compile(
+    r"\$\s*\\tau\s*\$\s*\.\s*([едпк])\s*\.(?!\w)")
+
+
+def _satir_no(md: str, konum: int) -> int:
+    return md.count("\n", 0, konum) + 1
+
+
+def _uygula(md: str, duzen: List[Tuple[int, int, str]]) -> str:
+    """Çakışmayan (baş, son, yeni) düzenlemelerini uygula."""
+    parca: List[str] = []
+    imlec = 0
+    for a, b, yeni in sorted(duzen):
+        if a < imlec:
+            continue
+        parca.append(md[imlec:a])
+        parca.append(yeni)
+        imlec = b
+    parca.append(md[imlec:])
+    return "".join(parca)
+
+
+def _kitap_sozcukleri(md: str, bolgeler: Sequence[Tuple[int, int]]) -> Dict[str, int]:
+    """Matematik dışındaki tümü Kiril sözcüklerin (küçük harfle) sayımı."""
+    say: Dict[str, int] = {}
+    imlec = 0
+    parca: List[str] = []
+    for bas, son in bolgeler:
+        parca.append(md[imlec:bas])
+        imlec = son
+    parca.append(md[imlec:])
+    for m in re.finditer(r"(?<![A-Za-z0-9©])[А-Яа-яЁё]+(?![A-Za-z0-9©])", " ".join(parca)):
+        s = m.group(0).lower()
+        say[s] = say.get(s, 0) + 1
+    return say
+
+
+def _duzyazi_adaylari(rakam: str, ic: str) -> List[str]:
+    """Tabansız simge içeriğinin küçük harfli Kiril aday okunuşları."""
+    if ic.startswith("{"):
+        ic = ic[1:-1]
+    ic = _SARMAL_KOMUT_RE.sub("{", ic)
+    ic = _BILDIRIM_RE.sub("", ic)
+    ic = _STIL_RE.sub("", ic)
+    if re.search(r"[=+<>/()\[\]|*\-,.;:&$]", ic):
+        return []
+    bel = [b for b in _belirtecle(rakam + re.sub(r"[{}^\s]", "", ic))]
+    if not bel or "".join(bel).lower() in LATIN_SOZCUKLER:
+        return []
+    if not any(not b.isdigit() for b in bel):
+        return []
+    secenek: List[Tuple[str, ...]] = []
+    i = 0
+    while i < len(bel):
+        b = bel[i]
+        # "ы" iki belirteç okunur: "bl", "bI", "b1".
+        if b == "b" and i + 1 < len(bel) and bel[i + 1] in ("l", "I", "1"):
+            secenek.append(("ы",))
+            i += 2
+            continue
+        if _KIRIL_RE.fullmatch(b):
+            secenek.append((b.lower(),))
+        else:
+            harfler = tuple(dict.fromkeys(
+                h.lower() for h in BENZER.get(b, ()) + _DUZYAZI_EK.get(b, ())))
+            if not harfler:
+                return []
+            secenek.append(harfler)
+        i += 1
+    toplam = 1
+    for s in secenek:
+        toplam *= len(s)
+    if toplam > ENCOK_ADAY:
+        return []
+    return ["".join(p) for p in itertools.product(*secenek)]
+
+
+def _en_sik(adaylar: Iterable[str], say: Dict[str, int], esik: int) -> Optional[str]:
+    """Kitapta en az ``esik`` kez geçen tek aday (birden çoksa ``None``)."""
+    uyan = [a for a in dict.fromkeys(adaylar) if say.get(a, 0) >= esik]
+    return uyan[0] if len(uyan) == 1 else None
+
+
+def _kitapta_cekimli(sozcuk: str, say: Dict[str, int]) -> bool:
+    """Sözcüğün yalnız son iki harfi (çekim eki) farklı bir biçimi kitapta
+    geçiyor mu?"""
+    kok = len(sozcuk) - CEKIM_EKI_AZAMI
+    return kok >= KOK_ENAZ and any(
+        w.startswith(sozcuk[:kok]) and abs(len(w) - len(sozcuk)) <= CEKIM_EKI_AZAMI
+        for w in say)
+
+
+def _cumle_basi_mi(onceki: str) -> bool:
+    """Paragraf başındaki sözcük yeni bir cümle mi açıyor?"""
+    s = re.sub(r"\\tag\{[^{}]*\}|\(\d+(?:\.\d+)+[а-яa-z]?\)|\$|\\\]|\s", "", onceki[-160:])
+    return not s or s[-1] in ".!?"
+
+
+def _duzyazi_sozcukleri(md: str, kayit: List[TaramaKaydi]) -> str:
+    """Matematiğe düşmüş küçük harfli sözcüğü düz metne çevir.
+
+    OCR satırdan kaymış bir sözcüğü tabansız alt simge olarak yazar:
+    ``$_{\\text{ГДе}}$`` (где), ``$4_{TO}$`` (что), ``жидкости $_{\\rm B}$
+    форсунке`` (в). Tabansız alt simge gerçek formülde anlamsızdır; yine de
+    yalnız kitabın kendi sözcüğüne çözülen parça çevrilir. Bölünmüş sözcüğün
+    parçası (``величи $_{\\rm Hbl}$`` -> ``величины``) komşusuyla birleşince
+    kitabın sözcüğünü veriyorsa birleştirilir.
+    """
+    bolgeler = matematik_bolgeleri(md)
+    say = _kitap_sozcukleri(md, bolgeler)
+    duzen: List[Tuple[int, int, str]] = []
+    for bas, son in bolgeler:
+        if md.startswith("$$", bas - 2) or son - bas > 80:
+            continue
+        m = _TABANSIZ_RE.match(md[bas:son])
+        if not m:
+            continue
+        once = md[max(0, bas - 200):bas - 1]
+        sonra = md[son + 1:son + 60]
+        satir_basi = not once.strip() or bool(re.search(r"\n\s*$", once))
+        # Soldaki simgenin alt indisi olabilir: "$I_v$ $_x$", "HNO $_3$".
+        if not satir_basi and not re.search(r"[а-яё,;:.)\-—]\s*$", once):
+            continue
+        adaylar = _duzyazi_adaylari(m.group("rakam"), m.group("ic"))
+        if not adaylar:
+            continue
+        kalan = _ARALIK_BASI_RE.sub("", m.group("kalan")).strip()
+        sol = re.search(r"([а-яё]+)(-?)\s*$", once) if not satir_basi else None
+        sag = re.match(r"\s*([а-яё]+)", sonra) if not kalan else None
+        yeni: Optional[str] = None
+        a, b = bas - 1, son + 1
+        # 1) Bölünmüş sözcük: komşu parça tek başına kitabın sözcüğü değil.
+        #    Parçanın kendisi bağımsız bir sözcükse ("с", "на") komşunun
+        #    başka hiçbir yerde geçmemesi gerekir; tek harfli edat ancak
+        #    satır sonu tiresiyle bölünmüşse birleşir ("соединен с насосом").
+        tekil = list(dict.fromkeys(adaylar))
+        bagimsiz = any(say.get(x, 0) >= SOZCUK_ESIGI for x in tekil)
+        esik = 2 if bagimsiz else SOZCUK_ESIGI
+        tireli = bool(sol and sol.group(2))
+        sol_p = sol.group(1) if sol and (tireli or say.get(sol.group(1), 0) < esik) else ""
+        sag_p = sag.group(1) if sag and say.get(sag.group(1), 0) < esik else ""
+        if len(tekil[0]) == 1 and bagimsiz and not tireli:
+            sol_p = sag_p = ""
+        for s1, s2 in ((sol_p, sag_p), (sol_p, ""), ("", sag_p)):
+            if not (s1 or s2):
+                continue
+            uyan = [x for x in tekil if s1 + x + s2 in say]
+            if not uyan and s2:
+                uyan = [x for x in tekil if _kitapta_cekimli(s1 + x + s2, say)]
+            if len(uyan) == 1:
+                yeni = uyan[0]
+                if s1:
+                    a -= len(once) - sol.start(1) - len(s1)
+                if s2:
+                    b += sag.start(1)
+                break
+        # 2) Bağımsız sözcük.
+        if yeni is None:
+            tek = [x for x in adaylar if len(x) > 1 or x in _TEK_HARFLI_SOZCUKLER]
+            yeni = _en_sik(tek, say, SOZCUK_ESIGI)
+            if yeni is None or (len(yeni) == 1 and (kalan or sag is None)):
+                continue
+            if kalan and not re.match(r"[A-Za-z\\{(]", kalan):
+                continue
+            if satir_basi and _cumle_basi_mi(once):
+                yeni = yeni[0].upper() + yeni[1:]
+            if kalan:
+                yeni += " $%s$" % kalan
+            elif sonra[:1] and not sonra[0].isspace() and sonra[0] not in ".,;:)":
+                yeni += " "
+            if once[-1:] and not once[-1].isspace() and once[-1] not in "(-—":
+                yeni = " " + yeni
+        kayit.append(TaramaKaydi(_satir_no(md, bas), "sozcuk", md[bas - 1:son + 1], yeni.strip()))
+        duzen.append((a, b, yeni))
+    # Sözcüğün baş harfi: komşu parça kitabın sözcüğü değil, harfle birleşince
+    # kitabın sözcüğü. Vurgusuz küçük Latin harf gerçek değişken olabilir;
+    # yalnız paragraf başında denenir.
+    for bas, son in bolgeler:
+        if md.startswith("$$", bas - 2) or son - bas > 30:
+            continue
+        m = _KOPUK_HARF_RE.match(md[bas:son])
+        sag = re.match(r"\s*([а-яё]+)", md[son + 1:son + 60])
+        if not m or not sag or say.get(sag.group(1), 0) >= SOZCUK_ESIGI:
+            continue
+        once = md[max(0, bas - 200):bas - 1]
+        satir_basi = not once.strip() or bool(re.search(r"\n\s*$", once))
+        harf = m.group("harf")
+        if (not satir_basi and len(harf) == 1 and harf.islower()
+                and not m.group("vurgu")):
+            continue
+        parca = sag.group(1)
+        uyan = [h for h in dict.fromkeys(
+            x.lower() for x in BENZER.get(harf, ()) + _DUZYAZI_EK.get(harf, ()))
+            if say.get(h + parca, 0) > say.get(parca, 0)
+            or (len(parca) >= KOK_ENAZ and _kitapta_cekimli(h + parca, say))]
+        if len(uyan) != 1:
+            continue
+        buyuk = _cumle_basi_mi(once) if satir_basi else harf.lstrip("\\")[0].isupper()
+        yeni = uyan[0].upper() if buyuk else uyan[0]
+        kayit.append(TaramaKaydi(_satir_no(md, bas), "sozcuk",
+                                 md[bas - 1:son + 1] + " " + parca, yeni + parca))
+        duzen.append((bas - 1, son + 1 + sag.start(1), yeni))
+    if duzen:
+        md = _uygula(md, duzen)
+
+    def son_kis(m: "re.Match[str]") -> str:
+        harf = _KISALTMA_SONU.get(m.group(2))
+        if harf is None:
+            return m.group(0)
+        yeni = "%s. %s." % (m.group(1), harf)
+        kayit.append(TaramaKaydi(_satir_no(md, m.start()), "kisaltma", m.group(0), yeni))
+        return yeni
+
+    def bas_kis(m: "re.Match[str]") -> str:
+        yeni = "т. %s." % m.group(1)
+        kayit.append(TaramaKaydi(_satir_no(md, m.start()), "kisaltma", m.group(0), yeni))
+        return yeni
+    md = _KISALTMA_SON_RE.sub(son_kis, md)
+    return _KISALTMA_BAS_RE.sub(bas_kis, md)
+
+
+# --- Birimler ---------------------------------------------------------------
+
+# OCR'ın yazdığı birim -> kaynak birim (kapalı liste). Değeri None olan
+# yazım olduğu gibi kalır (yalnız bileşik birimin parçası sayılır).
+_BIRIMLER: Dict[str, Optional[str]] = {
+    "m": "м", "м": None, "cm": "см", "cM": "см", "cм": "см", "см": None,
+    "mm": "мм", "MM": "мм", "мм": None, "km": "км", "kM": "км", "KM": "км", "км": None,
+    "c": "с", "с": None, "r": "г", "г": None, "kr": "кг", "кг": None, "кr": "кг",
+    "H": "Н", "Н": None, "kH": "кН", "KH": "кН", "кH": "кН", "кН": None,
+    "MHa": "МПа", "MПa": "МПа", "МПa": "МПа", "MПа": "МПа", "МПа": None,
+    "Пa": "Па", "Па": None, "kПа": "кПа", "Дж": None, "кДж": None, "kДж": "кДж",
+    "моль": None, "кмоль": None, "kмоль": "кмоль", "град": None,
+}
+# Tek başına da (sayı olmadan, virgülden sonra) birim olduğu kesin yazımlar.
+_KESIN_BIRIM: FrozenSet[str] = frozenset(("cM", "MM", "kr", "MHa", "kM"))
+# \text{ M}\Pi a: "П" harfi sarmalın dışında Yunan okunmuş megapaskal.
+_MPA_RE = re.compile(
+    r"(?:\\(?:text|mathrm|textrm)\s*\{(?P<bosluk>\s?)\s*[MМ]\s*\}|\{\s*\\rm\s+[MМ]\s*\})\s*\\Pi\s*[aа](?![A-Za-z])")
+_MPA_DUZ_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё])[MМ]\s*\$\s*\\Pi\s*[aа]\s*\$")
+_BIRIM_SARMAL_RE = re.compile(
+    r"\\(?:text|mathrm|textrm)\s*\{(?P<a>[^{}$\\]*)\}|\{\s*\\rm\s+(?P<b>[^{}$\\]*)\}")
+_BIRIM_ONCESI_RE = re.compile(r"\d\s*\}?(?:\\[ ,;:!]|~|\s)*$")
+_VIRGUL_ONCESI_RE = re.compile(r",\s*(?:&\s*)?$")
+
+
+def _birim_coz(icerik: str) -> Optional[str]:
+    """Sarmal içeriği yalnız listedeki birimlerden oluşuyorsa kaynak yazımı;
+    değilse ya da değişiklik gerekmiyorsa ``None``."""
+    degisti = False
+    out: List[str] = []
+    for p in re.split(r"([\s/()·.\-]+)", icerik):
+        if not p or re.fullmatch(r"[\s/()·.\-]+", p):
+            out.append(p)
+            continue
+        if p not in _BIRIMLER:
+            return None
+        yeni = _BIRIMLER[p]
+        out.append(yeni or p)
+        degisti = degisti or yeni is not None
+    return "".join(out) if degisti else None
+
+
+def _birim_gecisi(md: str, kayit: List[TaramaKaydi]) -> str:
+    """Dik yazı sarmalındaki Latin okunmuş Kiril birimleri onar
+    (``3040~{\\rm m/c}`` -> ``3040~\\text{м/с}``). Yalnız sayının ardında ya
+    da köşeli ayraçlı birim gösteriminde; alt ve üst simgede dokunulmaz."""
+    duzen: List[Tuple[int, int, str]] = []
+    for bas, son in matematik_bolgeleri(md):
+        tex = md[bas:son]
+        if "\\" not in tex:
+            continue
+        ic: List[Tuple[int, int, str]] = []
+        for m in _MPA_RE.finditer(tex):
+            ic.append((m.start(), m.end(), r"\text{%sМПа}" % (m.group("bosluk") or "")))
+        # "[r/(\text{cm}^2 \cdot \text{c})]": yalnız birimden oluşan ayraç.
+        koseli = re.fullmatch(r"\s*\[(.+)\]\s*", tex, re.S)
+        yalin = koseli and re.sub(
+            r"\\(?:text|mathrm|textrm|rm)(?![A-Za-z])|\\cdot|\^\s*\{?-?\d\}?|[{}\s]",
+            lambda k: " " if k.group(0) != "}" else "", koseli.group(1))
+        birim_ayraci = bool(yalin) and "/" in yalin and all(
+            p in _BIRIMLER for p in re.split(r"[\s/()·]+", yalin) if p)
+        for m in _BIRIM_SARMAL_RE.finditer(tex):
+            govde = m.group("a") if m.group("a") is not None else m.group("b")
+            onceki = tex[:m.start()]
+            if re.search(r"[_^]\s*\{?\s*$", onceki):
+                continue
+            if re.match(r"\s*_", tex[m.end():]):
+                continue                     # "2\\mathrm{H}_2": simge, birim değil
+            coz = _birim_coz(govde)
+            if coz is None:
+                continue
+            kesin = all(p in _KESIN_BIRIM for p in re.split(r"[\s/()·]+", govde) if p)
+            if not (birim_ayraci or _BIRIM_ONCESI_RE.search(onceki)
+                    or (kesin and _VIRGUL_ONCESI_RE.search(onceki))):
+                continue
+            ic.append((m.start(), m.end(), r"\text{%s}" % coz))
+        if birim_ayraci:
+            m = re.match(r"\s*\[\s*(r|kr)\s*(?=/)", tex)
+            if m:
+                ic.append((m.start(1), m.end(1), r"\text{%s}" % _BIRIMLER[m.group(1)]))
+        for a, b, yeni in ic:
+            kayit.append(TaramaKaydi(_satir_no(md, bas), "birim", tex[a:b], yeni))
+            duzen.append((bas + a, bas + b, yeni))
+    if duzen:
+        md = _uygula(md, duzen)
+
+    def duz(m: "re.Match[str]") -> str:
+        kayit.append(TaramaKaydi(_satir_no(md, m.start()), "birim", m.group(0), "МПа"))
+        return "МПа"
+    return _MPA_DUZ_RE.sub(duz, md)
+
+
+# --- Bölüm numarası ve sayı aralığı -----------------------------------------
+
+_BOLUM_RE = re.compile(r"§\s*(\d+)\.(\d+)(?!\d)")
+_BASKA_YAYIN_RE = re.compile(
+    r"\.?\s*(?:\[\d|(?:работ|книг|стать|учебник|монограф|закон|ГОСТ|СНиП|УК\b|ГК\b))")
+_BITISIK_BOLUM_RE = re.compile(r"(§\s*)(\d{2,4})(?=\.?\s)(?!\.\d)")
+_ARALIK_HUCRE_RE = re.compile(r"\d+(?:\s*[—–-]\s*\d+)+")
+_TIRE = "—"
+# Bitişmiş aralığın iki ucu arasındaki en büyük oran ("1280—1350").
+ARALIK_ORANI = 2.0
+
+
+def _bolum_no_gecisi(md: str, kayit: List[TaramaKaydi],
+                     supheli: List[TaramaKaydi]) -> str:
+    """Noktası düşmüş bölüm numarasını onar (``§ 44`` -> ``§ 4.4``): kitapta
+    ``4.3`` ya da ``4.5`` bölümü var, düz ``44`` numaralı dizi yoksa."""
+    var = {(int(a), int(b)) for a, b in _BOLUM_RE.findall(md)}
+    if len(var) < SOZCUK_ESIGI:
+        return md
+    duz = {int(m.group(2)) for m in _BITISIK_BOLUM_RE.finditer(md)}
+
+    def yaz(m: "re.Match[str]") -> str:
+        s = m.group(2)
+        uyan = [(int(s[:i]), int(s[i:])) for i in range(1, len(s)) if s[i] != "0"]
+        uyan = [(a, b) for a, b in uyan if (a, b) in var or (
+            (a, b - 1) in var and ((a, b + 1) in var or (a + 1, 1) in var))]
+        # Düz numaralı bölüm dizisi (§ 43, § 44, § 45) varsa numara gerçektir.
+        # "§ 12 работы [5]", "§ 21 ГОСТ": başka bir yayının paragrafı.
+        if (len(uyan) != 1 or int(s) - 1 in duz or int(s) + 1 in duz
+                or _BASKA_YAYIN_RE.match(md, m.end())):
+            supheli.append(TaramaKaydi(_satir_no(md, m.start()), "bolum_no", m.group(0), ""))
+            return m.group(0)
+        yeni = "%s%d.%d" % (m.group(1), uyan[0][0], uyan[0][1])
+        kayit.append(TaramaKaydi(_satir_no(md, m.start()), "bolum_no", m.group(0), yeni))
+        return yeni
+    return _BITISIK_BOLUM_RE.sub(yaz, md)
+
+
+def _hucre_sayisi(h: str) -> Optional[float]:
+    m = re.fullmatch(r"\d+(?:[.,]\d+)?", h.strip())
+    return float(h.strip().replace(",", ".")) if m else None
+
+
+def _aralik_gecisi(md: str, kayit: List[TaramaKaydi],
+                   supheli: List[TaramaKaydi]) -> str:
+    """Tablo hücresinde çizgisi düşmüş sayı aralığını onar.
+
+    Kanıt aynı sütundadır: ya aynı rakamlarla yazılmış bir aralık
+    (``1050250`` altında ``10—50—250``) ya da sekiz haneli sayının iki
+    yarısının, sütunun öteki üç-dört haneli değerleriyle aynı büyüklükte
+    olması (``12801350`` -> ``1280—1350``; satırda başka bir aralık da var).
+    Rakamları arasına bölü işareti girmiş ondalık sayı (``1,0/38``) yalnız
+    şüpheli yazılır: düşen rakamın hangisi olduğu metinden bilinemez.
+    """
+    satirlar = md.split("\n")
+    degisti = False
+    i = 0
+    while i < len(satirlar):
+        if not satirlar[i].lstrip().startswith("|"):
+            i += 1
+            continue
+        j = i
+        while j < len(satirlar) and satirlar[j].lstrip().startswith("|"):
+            j += 1
+        tablo = [satirlar[k].split("|") for k in range(i, j)]
+        for si, hucreler in enumerate(tablo):
+            for hi, h in enumerate(hucreler):
+                deger = h.strip()
+                if re.fullmatch(r"\d+,\d*/\d+", deger):
+                    supheli.append(TaramaKaydi(i + si + 1, "sayi", deger, ""))
+                    continue
+                if not re.fullmatch(r"\d{6,8}", deger):
+                    continue
+                sutun = [t[hi].strip() for ti, t in enumerate(tablo)
+                         if ti != si and hi < len(t)]
+                yeni = next((s for s in sutun if _ARALIK_HUCRE_RE.fullmatch(s)
+                             and re.sub(r"\D", "", s) == deger), None)
+                if yeni is None and len(deger) == 8 and any(
+                        _ARALIK_HUCRE_RE.fullmatch(x.strip()) for x in hucreler):
+                    a, b = int(deger[:4]), int(deger[4:])
+                    sayilar = [v for v in map(_hucre_sayisi, sutun) if v and v >= 100]
+                    if (sayilar and a < b <= a * ARALIK_ORANI
+                            and max(sayilar) < 10000
+                            and min(sayilar) / ARALIK_ORANI <= a
+                            and b <= max(sayilar) * ARALIK_ORANI):
+                        yeni = "%d%s%d" % (a, _TIRE, b)
+                if yeni is None:
+                    supheli.append(TaramaKaydi(i + si + 1, "sayi", deger, ""))
+                    continue
+                hucreler[hi] = h.replace(deger, yeni, 1)
+                satirlar[i + si] = "|".join(hucreler)
+                kayit.append(TaramaKaydi(i + si + 1, "aralik", deger, yeni))
+                degisti = True
+        i = j
+    return "\n".join(satirlar) if degisti else md
+
+
+# --- Kimyasal formül --------------------------------------------------------
+
+_BILESIK_RE = re.compile(
+    r"(?<![A-Za-z\\])(?:[A-Z][a-z]?(?:\s*(?:\\,)?\s*_\s*(?:\{\s*\d\s*\}|\d))?\s*(?:\\,)?\s*){2,5}"
+    r"(?![\s_]*_)")
+# "A1_2O_3": alüminyumun "l" harfi rakam okunmuş.
+_A1_RE = re.compile(
+    r"(?<![A-Za-z\\])[AА]1(?P<n>\s*_\s*(?:\{\s*\d\s*\}|\d))(?P<ara>\s*(?:\\,)?\s*)"
+    r"(?P<o>O\s*_\s*\{?\s*(?P<m>\d))")
+# "K_{B,O_3}": alt simge "2" virgül okunmuş. Yalnız indiste ve boşluksuz:
+# "H, O_2" iki ayrı maddenin sıralanışıdır.
+_VIRGUL_OKSIT_RE = re.compile(
+    r"(?<=_\{)(?P<x>[A-Z][a-z]?),O(?P<m>\s*_\s*(?:\{\s*(?P<m1>\d)\s*\}|(?P<m2>\d)))?(?=\s*\})")
+# "p_B^2 p_0^3": kısmi basınç çarpımında oksijenin "O"su sıfır okunmuş.
+_KISMI_BASINC_RE = re.compile(
+    r"(?P<s>[pNC])_\{?(?P<x>[A-Z][a-z]?)\}?\^\{?(?P<a>\d)\}?(?P<ara>\s*)(?P=s)_(?P<sifir>0|\{0\})(?=\^\{?(?P<b>\d))")
+
+
+def _kitap_bilesikleri(md: str, bolgeler: Sequence[Tuple[int, int]]) -> Set[str]:
+    """Kitapta en az iki kez geçen, alt simgeli kimyasal formüller (Al2O3)."""
+    say: Dict[str, int] = {}
+    for bas, son in bolgeler:
+        for m in _BILESIK_RE.finditer(md, bas, son):
+            s = re.sub(r"\\,|[\s_{}]", "", m.group(0))
+            if re.search(r"\d", s):
+                say[s] = say.get(s, 0) + 1
+    return {k for k, v in say.items() if v >= 2}
+
+
+def _kimya_gecisi(md: str, kayit: List[TaramaKaydi],
+                  supheli: List[TaramaKaydi]) -> str:
+    """Bozuk oksit formülünü ve kısmi basınç indisini onar; yalnız doğru
+    biçimi kitapta geçen bileşikler."""
+    bolgeler = matematik_bolgeleri(md)
+    bilesik = _kitap_bilesikleri(md, bolgeler)
+    if not bilesik:
+        return md
+    duzen: List[Tuple[int, int, str]] = []
+
+    def ekle(a: int, b: int, yeni: str) -> None:
+        kayit.append(TaramaKaydi(_satir_no(md, a), "kimya", md[a:b], yeni))
+        duzen.append((a, b, yeni))
+    for bas, son in bolgeler:
+        for m in _A1_RE.finditer(md, bas, son):
+            n = re.sub(r"\D", "", m.group("n"))
+            if "Al%sO%s" % (n, m.group("m")) in bilesik:
+                ekle(m.start(), m.start("n"), "Al")
+        for m in _VIRGUL_OKSIT_RE.finditer(md, bas, son):
+            adet = m.group("m1") or m.group("m2") or ""
+            uyan = sorted(b for b in bilesik if re.fullmatch(
+                re.escape(m.group("x")) + r"\dO" + adet, b))
+            if len(uyan) == 1:
+                ekle(m.start(), m.end(), "%s_%sO%s" % (
+                    m.group("x"), uyan[0][len(m.group("x"))], (m.group("m") or "").strip()))
+            else:
+                supheli.append(TaramaKaydi(_satir_no(md, m.start()), "kimya", m.group(0), ""))
+        for m in _KISMI_BASINC_RE.finditer(md, bas, son):
+            if "%s%sO%s" % (m.group("x"), m.group("a"), m.group("b")) in bilesik:
+                ekle(m.start("sifir"), m.end("sifir"), "O")
+    return _uygula(md, duzen) if duzen else md
+
+
+# --- tg / lg ve Mach sayısı --------------------------------------------------
+
+# Bağımsız değişkeni açı olan Yunan simgeler.
+_ACI_SIMGELERI: FrozenSet[str] = frozenset((
+    r"\alpha", r"\beta", r"\gamma", r"\theta", r"\vartheta", r"\varphi",
+    r"\phi", r"\delta", r"\omega", r"\psi"))
+_LG_RE = re.compile(r"\\lg(?![A-Za-z])(?=\s*[({]?\s*(?P<arg>\\[A-Za-z]+))")
+_TG_RE = re.compile(
+    r"\\(?:operatorname|text|mathrm)\s*\{\s*tg\s*\}\s*[({]?\s*(?P<arg>\\[A-Za-z]+)")
+# Aynı açı için kitapta en az bu kadar "tg" geçmeli ve "lg"yi bu katla aşmalı.
+TG_ESIGI = 3
+TG_ORANI = 2
+_MACH_SAPMA_RE = re.compile(r"\\(?:mathbb|mathfrak|mathcal|mathscr)\s*(?:\{\s*M\s*\}|M(?![A-Za-z]))")
+_MACH_KALIN_RE = re.compile(r"\\mathbf\s*\{\s*M\s*\}|\{\s*\\bf\s+M\s*\}")
+MACH_ESIGI = 5
+MACH_ORANI = 3
+
+
+def _islev_gecisi(md: str, kayit: List[TaramaKaydi]) -> str:
+    """Rus gösterimindeki ``tg``'nin ``\\lg`` okunduğu yerleri ve Mach
+    sayısının tek tük yazı tipi sapmalarını kitabın çoğunluğuna indir.
+    Basınç, oran ve sayı logaritmaları (``\\lg p``, ``\\lg \\frac``,
+    ``\\lg \\lambda``) olduğu gibi kalır."""
+    tg: Dict[str, int] = {}
+    lg: Dict[str, int] = {}
+    for m in _TG_RE.finditer(md):
+        tg[m.group("arg")] = tg.get(m.group("arg"), 0) + 1
+    for m in _LG_RE.finditer(md):
+        lg[m.group("arg")] = lg.get(m.group("arg"), 0) + 1
+
+    def tg_yap(m: "re.Match[str]") -> str:
+        arg = m.group("arg")
+        if arg not in _ACI_SIMGELERI or tg.get(arg, 0) < max(
+                TG_ESIGI, TG_ORANI * lg.get(arg, 0)):
+            return m.group(0)
+        kayit.append(TaramaKaydi(_satir_no(md, m.start()), "tg",
+                                 m.group(0) + " " + arg, r"\operatorname{tg} " + arg))
+        return r"\operatorname{tg}"
+    if any(a in _ACI_SIMGELERI for a in lg):
+        md = _LG_RE.sub(tg_yap, md)
+    sapma = len(_MACH_SAPMA_RE.findall(md))
+    if sapma and len(_MACH_KALIN_RE.findall(md)) >= max(MACH_ESIGI, MACH_ORANI * sapma):
+        def mach(m: "re.Match[str]") -> str:
+            kayit.append(TaramaKaydi(_satir_no(md, m.start()), "mach",
+                                     m.group(0), r"\mathbf{M}"))
+            return r"\mathbf{M}"
+        md = _MACH_SAPMA_RE.sub(mach, md)
+    return md
+
+
+# --- Karışık alfabeli sözcük -------------------------------------------------
+
+# Görünüşü birebir aynı Latin -> Kiril (dönüşüm basılı metni değiştirmez).
+_ES_HARF: Dict[str, str] = dict(zip(
+    "ABCEHKMOPTXaceopxy", "АВСЕНКМОРТХасеорху"))
+# Görünüşü yakın harfler: yalnız sonuç kitabın sözcüğüyse kullanılır.
+_YAKIN_HARF: Dict[str, Tuple[str, ...]] = {
+    "©": ("О",), "Y": ("У", "Ч"), "V": ("У",), "I": ("Г", "П"), "3": ("З",),
+    "0": ("О",), "4": ("Ч",), "6": ("б",), "m": ("т",), "n": ("п",),
+    "u": ("и",), "d": ("д",), "r": ("г",), "k": ("к",), "b": ("ь", "в"),
+    "t": ("т",), "g": ("д",), "h": ("н",), "M": ("М",),
+}
+_KARISIK_RE = re.compile(r"(?<![\w©\\])[A-Za-z0-9А-Яа-яЁё©]{2,}(?![\w©])")
+_BASLIK_SATIRI_RE = re.compile(r"^\s*#{1,6}\s")
+# Tümü Latin görünen başlık sözcüğü en az bu kadar harfliyse denenir.
+LATIN_SOZCUK_ENAZ = 4
+# Tek harf uzaklıkta düzeltme için en kısa sözcük.
+TEK_HARF_ENAZ = 5
+
+
+def _tek_harf_yakini(adaylar: Sequence[str], say: Dict[str, int]) -> Optional[str]:
+    """Adaylardan birine aynı uzunlukta ve tek harf uzak olan kitap sözcüğü;
+    böyle tek sözcük yoksa ``None``."""
+    if len(adaylar[0]) < TEK_HARF_ENAZ:
+        return None
+    yakin = {(w, a) for a in adaylar for w, n in say.items()
+             if n >= SOZCUK_ESIGI and len(w) == len(a)
+             and sum(x != y for x, y in zip(w, a.lower())) == 1}
+    if len({w for w, _a in yakin}) != 1:
+        return None
+    w, a = sorted(yakin)[0]
+    return w.upper() if a.isupper() else (w.capitalize() if a[0].isupper() else w)
+
+
+def _karisik_coz(s: str, say: Dict[str, int], baslik: bool) -> Optional[str]:
+    kiril = len(_KIRIL_RE.findall(s))
+    latin = [c for c in s if not _KIRIL_RE.fullmatch(c)]
+    if not latin or s in KIMYASAL:
+        return None
+    if kiril and all(c in _ES_HARF for c in latin):
+        duz = "".join(_ES_HARF.get(c, c) for c in s)
+        # Başlıkta kitapta geçmeyen sonuç bir harf yanlış olabilir (aşağıda).
+        if not baslik or duz.lower() in say:
+            return duz
+        return _tek_harf_yakini([duz], say) or duz
+    if not kiril and not (baslik and len(s) >= LATIN_SOZCUK_ENAZ
+                          and re.fullmatch(r"[A-Z0-9©]+", s)
+                          and len(re.findall(r"[A-Z]", s)) >= 3):
+        return None
+    secenek: List[Tuple[str, ...]] = []
+    toplam = 1
+    for c in s:
+        if c.isdigit() and not baslik:
+            return None                      # "Т0" bir simge olabilir
+        h: Tuple[str, ...] = (c,) if _KIRIL_RE.fullmatch(c) else tuple(
+            dict.fromkeys(((_ES_HARF[c],) if c in _ES_HARF else ())
+                          + _YAKIN_HARF.get(c, ())))
+        if not h:
+            return None
+        toplam *= len(h)
+        if toplam > ENCOK_ADAY:
+            return None
+        secenek.append(h)
+    adaylar = ["".join(p) for p in itertools.product(*secenek)]
+    uyan = [a for a in adaylar if say.get(a.lower(), 0) >= SOZCUK_ESIGI]
+    if len(uyan) == 1:
+        return uyan[0]
+    return None if uyan or not baslik else _tek_harf_yakini(adaylar, say)
+
+
+def _karisik_gecisi(md: str, kayit: List[TaramaKaydi]) -> str:
+    """Kiril sözcüğe karışmış Latin benzerlerini onar: ``©CH©BЫ TEOPИИ И
+    PACYETA`` -> ``ОСНОВЫ ТЕОРИИ И РАСЧЕТА``. Tümü Latin olan sözcük yalnız
+    başlıkta ve ancak kitabın sözcüğüne çözülüyorsa çevrilir; gerçek Latin
+    ad ("Saturn") olduğu gibi kalır."""
+    bolgeler = matematik_bolgeleri(md)
+    say = _kitap_sozcukleri(md, bolgeler)
+    duzen: List[Tuple[int, int, str]] = []
+    bi = 0
+    konum = 0
+    kod = False
+    for satir in md.split("\n"):
+        bas = konum
+        konum += len(satir) + 1
+        if re.match(r"^\s*(```|~~~)", satir):
+            kod = not kod
+            continue
+        if kod or "![" in satir or not re.search(r"[A-Za-z©]", satir):
+            continue
+        baslik = bool(_BASLIK_SATIRI_RE.match(satir)) and bool(_KIRIL_RE.search(satir))
+        for m in _KARISIK_RE.finditer(satir):
+            a, b = bas + m.start(), bas + m.end()
+            while bi < len(bolgeler) and bolgeler[bi][1] <= a:
+                bi += 1
+            if bi < len(bolgeler) and bolgeler[bi][0] < b:
+                continue
+            if satir[max(0, m.start() - 1):m.start()] in ("/", "@", "<", "."):
+                continue                     # adres, etiket
+            yeni = _karisik_coz(m.group(0), say, baslik)
+            if yeni and yeni != m.group(0):
+                kayit.append(TaramaKaydi(_satir_no(md, a), "karisik_alfabe",
+                                         m.group(0), yeni))
+                duzen.append((a, b, yeni))
+    return _uygula(md, duzen) if duzen else md
+
+
+def tarama_onar(markdown: str, zorla: Optional[bool] = None
+                ) -> Tuple[str, List[TaramaKaydi], List[TaramaKaydi]]:
+    """Taranmış Kiril kitabın düzyazı, birim, numara, kimya ve işlev adı
+    onarımları (bkz. bölüm başı). Döner: ``(markdown, onarılan, şüpheli)``.
+    Belge Kiril değilse hiçbir şey değişmez."""
+    kayit: List[TaramaKaydi] = []
+    supheli: List[TaramaKaydi] = []
+    if not markdown or not (kiril_belge_mi(markdown) if zorla is None else zorla):
+        return markdown, kayit, supheli
+    md = _karisik_gecisi(markdown, kayit)
+    md = _duzyazi_sozcukleri(md, kayit)
+    md = _birim_gecisi(md, kayit)
+    md = _bolum_no_gecisi(md, kayit, supheli)
+    md = _aralik_gecisi(md, kayit, supheli)
+    md = _kimya_gecisi(md, kayit, supheli)
+    md = _islev_gecisi(md, kayit)
+    return md, kayit, supheli
+
+
+def tarama_onar_guvenli(markdown: str) -> Tuple[
+        str, List[TaramaKaydi], List[TaramaKaydi]]:
+    """``tarama_onar``; hata durumunda Markdown aynen döner."""
+    try:
+        return tarama_onar(markdown)
+    except Exception as exc:  # noqa: BLE001 - onarım boru hattını durdurmaz
+        logger.warning("Taranmış kitap onarımı atlandı (%s): %s",
+                       type(exc).__name__, exc, exc_info=True)
+        return markdown, [], []
 
 
 # ---------------------------------------------------------------------------

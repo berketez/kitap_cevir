@@ -665,8 +665,10 @@ APPENDIX_LABEL_WORDS = (
 CONTENTS_HEADING_NAMES = frozenset({
     "contents", "table of contents", "inhalt", "inhaltsverzeichnis",
     "содержание", "оглавление", "table des matieres", "sommaire",
-    "indice", "sumario", "indice general", "sommario",
+    "indice", "contenido", "sumario", "indice general", "sommario",
 })
+# Aynı adların Türkçesi (çevrilmiş gövde; küçük harf, aksansız).
+TR_CONTENTS_HEADING_NAMES = frozenset({"icindekiler", "icindekiler tablosu"})
 
 # Ön madde başlıkları (içindekiler dahil), küçük harf + aksansız
 # (fold_accents). Yalnız converter'ın yapı planında kullanılır: bölüm
@@ -736,6 +738,36 @@ BOX_LABEL_WORDS = (
 # başlığa katar, başlığa bağlanamazsa işaretsiz düz paragraf basar. İşaret
 # hiçbir çıktıya (TeX, EPUB) metin olarak geçmemelidir.
 ALTAD_MARKER = "<!-- kc:altad -->"
+
+
+# ---------------------------------------------------------------------------
+# '\[' / '\]' display ayraçları (2026-12-22)
+# ---------------------------------------------------------------------------
+# '\\[6pt]' satır sonu ve onun aralık seçeneğidir: içindeki '\[' display
+# açılışı DEĞİLDİR. Çıplak '\[ ... \]' deseni bunu açılış sayıp bir sonraki
+# '\]'ye kadar her şeyi (paragraflar, tablolar) tek formül okuyordu: taşan
+# denklem bölücü (B22) bir makalenin düzyazısını multline*'a alıp 9 TeX
+# hatası üretti; temizleyici o aralığa dokunmadığı için kaçışsız '%' cümlenin
+# kalanını PDF'ten siliyordu; QC aradaki formülleri saymıyordu.
+#
+# Ayrım, ayracın önündeki ters bölü SAYISIDIR: çiftse (yok, '\\', '\\\\')
+# ayraç gerçektir ('\\\[' = satır sonu + açılış), tekse ters bölüsü '\\'
+# satır sonunun ikinci yarısıdır. Yalnız "önünde ters bölü yok" koşulu
+# yetmez: '\\\['yi kaçırır. Ayraç desenin başında durur (hızlı arama), koşul
+# geriye bakışla sınanır.
+#
+# LaTeX gövdesi okuyan her düzenli ifade bu iki deseni kullanır. Konum
+# (aralık) gereken yerde core.lang_detect.bracket_display_spans kullanılır:
+# TeX'in okuma sırasını izler, paragraf sınırında sıfırlanır.
+def _display_delimiter(delimiter: str) -> str:
+    return (delimiter
+            + r"(?:(?<!\\" + delimiter + r")"
+            + r"|(?<=(?<!\\)\\\\" + delimiter + r")"
+            + r"|(?<=(?<!\\)\\\\\\\\" + delimiter + r"))")
+
+
+DISPLAY_OPEN_PATTERN = _display_delimiter(r"\\\[")
+DISPLAY_CLOSE_PATTERN = _display_delimiter(r"\\\]")
 
 
 # ---------------------------------------------------------------------------
@@ -810,6 +842,22 @@ XREF_LABEL_WORDS: Dict[str, Dict[str, str]] = {
     "proof": {"en": r"Proofs?"},
     "property": {"en": r"Propert(?:y|ies)"},
     "appendix": {"en": r"Appendix|Appendices"},
+}
+
+# Türkçe "Sonuç" etiketinin atıf SAYILMAYAN kaynak karşılıkları (2026-12-22):
+# "Result 3", "results 1, 2 and 3" çeviride "3. sonuç", "1., 2. ve 3. sonuçlar"
+# olur; yukarıdaki tabloda "Sonuç" yalnız "Corollary"dir. Bu sözcükler sıradan
+# ad da olduğu için kaynakta numara ARANMAZ (eksik yönü değişmez); yalnız
+# "çeviride var, kaynakta yok" yönünde muafiyet kanıtıdır.
+XREF_RESULT_WORDS: Dict[str, str] = {
+    "en": r"Results?|Conclusions?|Outcomes?",
+    "de": (r"Ergebnis(?:se|sen|ses)?|Resultat(?:e|en|s)?"
+           r"|(?:Schluss)?[Ff]olgerung(?:en)?"),
+    "ru": (r"Результат(?:а|у|ом|е|ы|ов|ам|ах|ами)?"
+           r"|Вывод(?:а|у|ом|е|ы|ов|ам|ах|ами)?|Следстви(?:е|я|ю|ем|и|й|ям|ях|ями)"),
+    "fr": r"R[ée]sultats?|Conclusions?|Corollaires?",
+    "es": r"Resultados?|Conclusi[óo]n(?:es)?|Corolarios?",
+    "it": r"Risultat[oi]|Conclusion[ei]|Corollari?o?",
 }
 
 # Uydurma referans denetiminin ("Uydurulmus referans") baktığı kategoriler:

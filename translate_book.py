@@ -515,8 +515,12 @@ def set_aside_unusable_extraction(output_dir: str | Path) -> Path | None:
 
 
 def write_extraction_info(output_dir: str | Path, source_path: str | Path,
-                          source_format: str) -> None:
-    """Başarılı çıkarımın kaynak kimliğini EXTRACTION_INFO_NAME'e yaz."""
+                          source_format: str,
+                          rotated_pages: list[int] | None = None) -> None:
+    """Başarılı çıkarımın kaynak kimliğini EXTRACTION_INFO_NAME'e yaz.
+
+    ``rotated_pages``: Marker'a dik çevrilerek verilen yan yatık PDF sayfaları
+    (0'dan); dosyaya 1'den başlayarak yazılır, yoksa alan hiç eklenmez."""
     from yol_a_ortak import sha1_of_file
 
     try:
@@ -529,11 +533,23 @@ def write_extraction_info(output_dir: str | Path, source_path: str | Path,
         "source_name": Path(source_path).name,
         "created": datetime.now().isoformat(timespec="seconds"),
     }
+    if rotated_pages:
+        info["rotated_pages"] = sorted(p + 1 for p in rotated_pages)
     try:
         _atomik_yaz(Path(output_dir) / EXTRACTION_INFO_NAME,
                     json.dumps(info, ensure_ascii=False, indent=2) + "\n")
     except OSError:
         pass  # kimlik yardımcıdır; yazılamazsa çıkarım yeniden yapılır
+
+
+def extraction_rotated_pages(output_dir: str | Path) -> list[int]:
+    """Çıkarımda dik çevrilerek okunan sayfalar (0'dan); bilinmiyorsa boş."""
+    try:
+        data = json.loads((Path(output_dir) / EXTRACTION_INFO_NAME).read_text(
+            encoding="utf-8"))
+        return [int(p) - 1 for p in data.get("rotated_pages") or []]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
 
 
 def extraction_source_sha1(output_dir: str | Path) -> str | None:
@@ -1232,29 +1248,53 @@ def run_extraction(pdf_path: str, output_dir: str, batch_size: int, device: str)
         failed: list[int] = []
         extractor = None
 
-        for batch_start in range(0, total_pages, batch_size):
-            batch_end = min(batch_start + batch_size, total_pages)
-            page_range = list(range(batch_start, batch_end))
+        # Yan yatık (90°) sayfalarda Marker satırla sütunu karıştırıyor ya da
+        # tabloyu bütünüyle düşürüyor: o sayfalar geçici bir kopyada dik
+        # çevrilip okutulur. Özgün PDF değişmez.
+        from latex_pipeline import sayfa_gozu
+        rotated = sayfa_gozu.donuk_sayfalar(
+            pdf_path, output_dir,
+            bildir=lambda n: print(
+                f"[{time.strftime('%H:%M:%S')}] Taranmış {n} sayfa önce "
+                f"macOS metin tanımayla okunuyor (yan yatık sayfa ve kayıp "
+                f"metin denetimi için)...", flush=True),
+            ilerleme=lambda n, toplam: print(
+                f"[{time.strftime('%H:%M:%S')}] Metin tanıma: {n} sayfa okundu "
+                f"(toplam {toplam})", flush=True))
+        rotated = {p: a for p, a in rotated.items() if p < total_pages}
+        with sayfa_gozu.dondurulmus_kopya(pdf_path, rotated) as marker_pdf:
+            if marker_pdf is None:
+                rotated = {}
+            else:
+                pages_text = ", ".join(str(p + 1) for p in sorted(rotated))
+                print(f"Yan yatık {len(rotated)} sayfa dik çevrilerek okunacak "
+                      f"(PDF sayfa {pages_text}).", flush=True)
+                log.info("Yan yatık %d sayfa dik çevrilerek okunuyor: PDF "
+                         "sayfa %s", len(rotated), pages_text)
+            for batch_start in range(0, total_pages, batch_size):
+                batch_end = min(batch_start + batch_size, total_pages)
+                page_range = list(range(batch_start, batch_end))
 
-            # S1 (2026-09-25, U9): satır PDF'nin toplam sayfa sayısını da taşır
-            # ("Batch: pages 40-59 / 152"); arayüz oranı yalnız bu gerçek
-            # sayaçtan hesaplar (core/events._PAGE_PROGRESS iki biçimi de okur).
-            print(f"[{time.strftime('%H:%M:%S')}] Batch: pages {batch_start}-{batch_end-1} "
-                  f"/ {total_pages} ({len(page_range)} pages)...", flush=True)
+                # S1 (2026-09-25, U9): satır PDF'nin toplam sayfa sayısını da taşır
+                # ("Batch: pages 40-59 / 152"); arayüz oranı yalnız bu gerçek
+                # sayaçtan hesaplar (core/events._PAGE_PROGRESS iki biçimi de okur).
+                print(f"[{time.strftime('%H:%M:%S')}] Batch: pages {batch_start}-{batch_end-1} "
+                      f"/ {total_pages} ({len(page_range)} pages)...", flush=True)
 
-            batch_config = PipelineConfig(
-                input_pdf=pdf_path,
-                output_dir=output_dir,
-                document_class="book",
-                page_range=page_range,
-            )
-            batch_config.ensure_dirs()
+                batch_config = PipelineConfig(
+                    input_pdf=pdf_path,
+                    output_dir=output_dir,
+                    document_class="book",
+                    page_range=page_range,
+                )
+                batch_config.ensure_dirs()
 
-            if extractor is None:
-                extractor = MarkerExtractor(batch_config)
+                if extractor is None:
+                    extractor = MarkerExtractor(batch_config)
+                    extractor.marker_pdf = marker_pdf
 
-            _extract_pages(extractor, pdf_path, page_range, pieces, failed,
-                           log)
+                _extract_pages(extractor, pdf_path, page_range, pieces, failed,
+                               log)
 
         full_md = "\n".join(pieces)
         out = Path(output_dir)
@@ -1282,7 +1322,8 @@ def run_extraction(pdf_path: str, output_dir: str, batch_size: int, device: str)
             return False
 
         _atomik_yaz(md_path, full_md)   # B3: yarım çıkarım kalmaz
-        write_extraction_info(out, pdf_path, "pdf")
+        write_extraction_info(out, pdf_path, "pdf",
+                              rotated_pages=sorted(rotated))
 
         # Copy images to source/images
         img_dst = out / "source" / "images"
@@ -2555,6 +2596,52 @@ def _run_book_extraction(input_path: str, input_format: str,
     return ok
 
 
+def _taranmis_sayfa_denetimi(markdown_text: str, pdf: str, config, logger,
+                             taranan: Optional[list[int]] = None) -> str:
+    """Taranmış PDF: çıkarımı sayfaların bağımsız ikinci okumasıyla karşılaştır.
+
+    Marker'ın düşürdüğü düzyazı satırı ve sözcük, yeri kesinse geri konur;
+    düşen denklem numarası, altyazı, tablo ve yeri belirsiz metin kitap
+    klasöründeki ``sayfa_denetimi.json``'a yazılır. İkinci okuma yapılamazsa
+    (macOS Vision yok, dil desteklenmiyor) Markdown aynen döner ve dosya
+    yazılmaz: denetlenmeyen kitap denetlenmiş görünmez. *taranan*: kitabın
+    yalnız bu sayfaları taranmıştır, yalnız onlar denetlenir.
+    """
+    from latex_pipeline import ocr_rapor
+    out = getattr(config, "output_dir", None)
+    if not out or not Path(str(out)).is_dir():
+        return markdown_text
+    try:
+        from core.lang_detect import detect_language
+        from latex_pipeline import kayip_kurtarma, pdf_metin_onarim, sayfa_gozu
+        okuma = None
+        if taranan or pdf_metin_onarim.taranmis_pdf(pdf):
+            okuma = sayfa_gozu.kitap_oku(
+                pdf, str(out), dil=detect_language(markdown_text)[0], taranan=taranan,
+                bildir=lambda n: logger.info(
+                    "Taranmış %d sayfa kayıp denetimi için macOS metin "
+                    "tanımayla ikinci kez okunuyor.", n),
+                ilerleme=lambda n, toplam: logger.info(
+                    "Metin tanıma: %d sayfa okundu (toplam %d)", n, toplam))
+        if okuma is None:
+            ocr_rapor.sayfa_denetimi_sil(str(out))
+            return markdown_text
+        md, denetim = kayip_kurtarma.taranmis_denetle(
+            markdown_text, okuma,
+            [s for s in extraction_rotated_pages(str(out)) if not taranan or s in taranan])
+        if not denetim.sayfa:   # görüntü sayfaların hiçbiri yazı taşımıyor
+            ocr_rapor.sayfa_denetimi_sil(str(out))
+            return markdown_text
+        ocr_rapor.sayfa_denetimi_yaz(str(out), denetim)
+        logger.info("Sayfa denetimi: %s", ocr_rapor.sayfa_denetimi_cumlesi(
+            ocr_rapor.sayfa_denetimi_oku(str(out))))
+        return md
+    except Exception as exc:  # noqa: BLE001 - denetim boru hattını durdurmaz
+        logger.warning("Sayfa denetimi atlandı (%s): %s", type(exc).__name__, exc)
+        ocr_rapor.sayfa_denetimi_sil(str(out))
+        return markdown_text
+
+
 def _pdf_ile_markdown_onar(markdown_text: str, config, logger) -> str:
     """FX2 (2026-10-05): Marker'ın düşürdüğü/bozduğu içeriği dönüştürücüden
     ÖNCE kaynak PDF'den kurtar (kayıpsızlık). Sıra:
@@ -2571,6 +2658,8 @@ def _pdf_ile_markdown_onar(markdown_text: str, config, logger) -> str:
 
     Her adım kendi içinde güvenli (hata/PDF yok -> Markdown aynen); burada
     da ayrıca korunur. EPUB'da (source_book.pdf yok) Markdown aynen döner.
+    Taranmış PDF'de bu adımların yerini :func:`_taranmis_sayfa_denetimi` alır;
+    kitabın yalnız bir bölümü taranmışsa o sayfalar ayrıca denetlenir.
     full_book.md diske yazılmaz: onarım her dönüşümde bellekte yapılır.
     """
     pdf = getattr(config, "input_pdf", None)
@@ -2584,7 +2673,7 @@ def _pdf_ile_markdown_onar(markdown_text: str, config, logger) -> str:
         if not _pmo_katman.metin_katmani_var(str(pdf)):
             logger.info("FX2: PDF'de metin katmanı yok; şekil kırpma, kayıp "
                         "metin ve matematik/tablo onarımı atlandı.")
-            return markdown_text
+            return _taranmis_sayfa_denetimi(markdown_text, str(pdf), config, logger)
     except Exception as exc:  # noqa: BLE001 - denetim boru hattını durdurmaz
         logger.warning("FX2 metin katmanı denetimi atlandı: %s", exc)
     md = markdown_text
@@ -2615,6 +2704,12 @@ def _pdf_ile_markdown_onar(markdown_text: str, config, logger) -> str:
         md = pdf_metin_onarim.matematik_tablo_onar(md, str(pdf))
     except Exception as exc:  # noqa: BLE001
         logger.warning("FX2 matematik/tablo onarımı atlandı: %s", exc)
+    # Yarı taranmış kitap: yukarıdaki adımlar metin katmanına bakar, taranmış
+    # sayfada bir şey göremez. O sayfalar ikinci okumayla denetlenir.
+    from latex_pipeline import pdf_metin_onarim as _pmo_karma
+    taranan = _pmo_karma.taranmis_sayfalar(str(pdf))
+    if taranan:
+        md = _taranmis_sayfa_denetimi(md, str(pdf), config, logger, taranan)
     return md if md != markdown_text else markdown_text
 
 
@@ -2761,6 +2856,24 @@ def _devam_kapsami_ile(govde):
         return code
 
     return sarmal
+
+
+def _kod_vurgusunu_isle(book_tr_tex: str, kaynak_govde: str | None, out: Path,
+                        pdf_path: str | None, logger) -> str:
+    """Kaynakta kalın/italik dizilmiş kod parçalarını derlenecek belgeye işle.
+
+    Belgeyi yazmadan önceki SON adımdır: çıkan blok, temizleyicinin güvenlik
+    gereği süzdüğü seçeneği (commandchars) taşır. Çevrilen TeX dosyasında kod
+    harfi harfine kalır. Kaynak PDF kitap klasöründeki kopyadır; yoksa (EPUB)
+    ya da vurgu hesaplanamazsa belge aynen döner."""
+    from latex_pipeline import kod_vurgu
+    pdf = out / "source_book.pdf"
+    try:
+        return kod_vurgu.derleme_vurgusu(
+            book_tr_tex, kaynak_govde, str(pdf) if pdf.exists() else pdf_path)
+    except Exception as exc:  # noqa: BLE001 - vurgu derlemeyi durdurmaz
+        logger.warning("Kod kutusundaki kalın/italik uygulanamadı: %s", exc)
+        return book_tr_tex
 
 
 @_devam_kapsami_ile
@@ -4143,6 +4256,8 @@ def run_pipeline(output_dir: str, book_name: str,
         else:
             logger.info("Brace balance OK: { = %d, } = %d", open_c, close_c)
 
+        book_tr_tex = _kod_vurgusunu_isle(book_tr_tex, latex_body, out,
+                                          pdf_path, logger)
         book_tr_path = source_dir / "book_tr.tex"
         book_tr_path.write_text(book_tr_tex, encoding="utf-8")
 
@@ -4177,6 +4292,8 @@ def run_pipeline(output_dir: str, book_name: str,
             )
         if not manual_translation:      # F3: künye (derleme dalıyla aynı)
             book_tr_tex = _add_mt_notice(book_tr_tex, output_dir, logger)
+        book_tr_tex = _kod_vurgusunu_isle(book_tr_tex, latex_body, out,
+                                          pdf_path, logger)
         book_tr_path = source_dir / "book_tr.tex"
         book_tr_path.write_text(book_tr_tex, encoding="utf-8")
         logger.info("book_tr.tex saved (compile skipped)")

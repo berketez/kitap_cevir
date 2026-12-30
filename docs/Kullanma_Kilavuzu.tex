@@ -88,7 +88,7 @@
 \vspace{0.5cm}
 {\small Durum: bakım modu --- yalnız hata düzeltmeleri.\par}
 \vspace{0.3cm}
-{\small Sürüm 1.1.1 · Kasım 2026\par}
+{\small Sürüm 1.1.2 · Aralık 2026\par}
 \vspace{1cm}
 \end{titlepage}
 
@@ -1085,7 +1085,10 @@ denetimi dahil), \dosya{pipeline.log} (iş kaydı), \dosya{glossary\_shared.tsv}
 (kitap sözlüğü) ve \dosya{glossary\_shared.\allowbreak rapor.json} (sözlük
 kurulumunun raporu: elenen terimler ve nedenleri). Taranmış kitapta OCR
 onarımları ve şüpheli yerler varsa \dosya{ocr\_onarim.json}'a, kaynak PDF'yle
-uyuşmayan formüller \dosya{matematik\_supheli.json}'a yazılır.
+uyuşmayan formüller \dosya{matematik\_supheli.json}'a yazılır. Taranmış
+sayfalar ayrıca macOS'un metin tanımasıyla ikinci kez okunur: çıkarımın
+düşürdüğü düzyazı geri konur, bulunamayan denklem numarası, altyazı ve tablo
+sayfa numarasıyla \dosya{sayfa\_denetimi.json}'a yazılır.
 
 Seçili model kullanılamıyorsa (kimlik geçersiz, sunucu kapalı, model yok,
 bu Mac'in belleği yetmiyor, çeviri sırasında sunucu bağlantısı koptu, sunucu

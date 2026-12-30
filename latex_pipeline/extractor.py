@@ -136,6 +136,10 @@ class MarkerExtractor:
         self.config = config
         self._models = None          # lazy-loaded Marker models
         self._models_loaded = False
+        # Marker'ın okuyacağı PDF özgün dosyadan farklıysa (yan yatık
+        # sayfaları dik çevrilmiş geçici kopya) onun yolu. Sayfa sayısı ve
+        # sırası aynıdır; gömülü görseller yine özgün PDF'den alınır.
+        self.marker_pdf: Optional[Path] = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -177,8 +181,9 @@ class MarkerExtractor:
         # Marker's internal multiprocessing crashed (BrokenProcessPool ...).
         # Other errors propagate: the caller retries smaller page ranges with
         # the models already loaded here (F1-12).
+        marker_pdf = Path(self.marker_pdf) if self.marker_pdf else pdf_path
         try:
-            markdown, marker_images, metadata = self._run_marker(pdf_path, page_range)
+            markdown, marker_images, metadata = self._run_marker(marker_pdf, page_range)
         except Exception as direct_err:
             if not is_process_crash(direct_err):
                 raise
@@ -188,7 +193,7 @@ class MarkerExtractor:
                 exc_info=True,
             )
             markdown, marker_images, metadata = self._extract_in_subprocess(
-                pdf_path, page_range, images_dir
+                marker_pdf, page_range, images_dir
             )
 
         # Step 1.5 -- Unicode normalize: Marker markdown'unda bazen PUA

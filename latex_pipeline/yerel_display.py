@@ -13,19 +13,22 @@ paragraf açılmıyor ama satır yine ekle başlıyordu. Başka noktalamayla bit
 display'de ("… , \\tag{2.1}" + "; burada") noktalama da satır başında
 kalıyordu.
 
-Karar: ek ve ona bitişik noktalama display'in SONUNA, metin kipinde yazılır
-(``\\vec{F} = m\\vec{a}\\text{'tür.}``). Gerekçe:
+İlk çözüm eki display'in SONUNA, metin kipinde yazıyordu
+(``\\vec{F} = m\\vec{a}\\text{'tür.}``): kayıpsız ama ayrı satır denkleminin
+sonunda asılı duran ek Türkçe dizgide yadırganıyor.
 
-* Kayıpsız ve sözcük eklemez: modelin yazdığı harfler aynen kalır, yalnız
-  yeri değişir. Taşıyıcı sözcük ("ifadesi", "eşitliği") eklemek modelin
-  cümlesini değiştirir; ek-fiilde ("'tür.") anlamı kaydırır.
-* Okunuşu satır içi matematikle aynıdır ("$F = ma$'dır."): Türkçe dizgide
-  simgeye gelen ek simgeye bitişik yazılır.
-* Deterministik ve modelden bağımsız: model çağrısı yok; grubu yeniden
-  kurdurmak (cümle display'den önce bitsin) modelin kurgusuna bağlıdır.
-* Ek ile gelen sözcükler ("'nin skaler çarpımını alarak …") display'e
-  alınmaz: yalnız ek (ve hemen ardındaki tek noktalama) taşınır, kalan metin
-  yerinde, harfle başlayarak sürer.
+Karar (24 Aralık 2026): çıplak ek yerine Türkçe kitaplardaki kurulum.
+
+* Durum eki taşıyıcı ada geçer ve satır onunla başlar: "'ü verir" →
+  "ifadesini verir", "'nin skaler çarpımı" → "ifadesinin skaler çarpımı",
+  "'daki denklemler" → "ifadesindeki denklemler" (:data:`TASIYICI_EKLER`).
+  Denklemin kendi sonundaki noktalama düşer: cümle denklemden sonra sürer.
+* Yalnız bildirme eki ("'dir.", "'tür;") düşer, noktalaması display'in
+  sonuna gelir: ayrı satır denklemi yüklemi kendisi taşır.
+* Tabloda olmayan ek dizisi ("'ydı", "'dedir", "'ninki") emin olunmayan
+  parçadır: eski biçim, display'in sonunda metin kipinde ek.
+* Deterministik ve modelden bağımsız: model çağrısı yok. Ekle gelen
+  sözcükler yerinde kalır.
 
 Noktalama: tek başına gelen noktalama display'in sonuna matematik atomu
 olarak alınır (A3 ile aynı biçim: ":" için "{:}"). Display başka
@@ -81,6 +84,21 @@ _IC_ORTAM_SONU_RE = re.compile(r"\\end\{(?:aligned|alignedat|split|gathered)\}\Z
 # '\,' '\;' '\:' boşluk komutu.
 _KOMUT_ISARETI_RE = re.compile(r"\\(?:[A-Za-z]+)?[.,;:]\Z")
 _YORUM_RE = re.compile(r"(?<!\\)%")
+
+# Durum eki → taşıyıcı adın çekimi. Ünlü uyumunun bütün biçimleri ve
+# kaynaştırma harfleri (y, n) kapsanır; bütün dizi eşleşmelidir.
+TASIYICI_EKLER: Tuple[Tuple["re.Pattern[str]", str], ...] = tuple(
+    (re.compile(desen), ad) for desen, ad in (
+        (r"[yn]?[ıiuü]", "ifadesini"),
+        (r"[yn]?[ae]", "ifadesine"),
+        (r"n?[dt][ae]", "ifadesinde"),
+        (r"n?[dt][ae]n", "ifadesinden"),
+        (r"[yn]?[ıiuü]n", "ifadesinin"),
+        (r"y?l[ae]", "ifadesiyle"),
+        (r"n?[dt][ae]ki", "ifadesindeki"),
+    ))
+# Bildirme eki: denklemden sonra tek başına anlam taşımaz.
+_BILDIRME_RE = re.compile(r"[dt][ıiuü]r")
 
 _BOSLUK_RE = re.compile(r"[ \t]*(?:\n[ \t]*)*")
 # Parçanın başındaki TEK noktalama (üç nokta ve ".5" gibi ondalık değil).
@@ -236,6 +254,39 @@ def bas_parcasi(text: str, pos: int = 0,
     return m.group("isaret") + m.group("ek"), m.group("nokta") or "", m.end()
 
 
+def tasiyici_ad(ek: str) -> Optional[str]:
+    """Kesme işaretli durum ekinin ("'ü", "’nin") taşıyıcı adla yazılışı
+    ("ifadesini", "ifadesinin"); bildirme ekinde "" (ek düşer); emin
+    olunmayan ek dizisinde None."""
+    govde = ek.lstrip(KESME_ISARETLERI)
+    if _BILDIRME_RE.fullmatch(govde):
+        return ""
+    for desen, ad in TASIYICI_EKLER:
+        if desen.fullmatch(govde):
+            return ad
+    return None
+
+
+def _son_noktalamayi_dusur(display: str,
+                           isaretler: str = "".join(NOKTALAMA_BICIMI),
+                           ) -> Optional[str]:
+    """Display gövdesinin sonundaki tek noktalama (*isaretler*'den biri)
+    olmadan display; sonda öyle bir noktalama yoksa None."""
+    for isaret in isaretler:
+        bicim = NOKTALAMA_BICIMI[isaret]
+        # Aynı noktalamayla biten display "duplicate" döner: yer ve biçim
+        # çözümlemesi (kuyruk, iç ortam, '\\right.') tek yerde kalır.
+        if display_sonuna_al(display, "", isaret)[0] != "duplicate":
+            continue
+        end = _kuyrugu_soy(display, _KAPANIS_RE.search(display).start())
+        inner = _IC_ORTAM_SONU_RE.search(display, 0, end)
+        if inner is not None:
+            end = _kuyrugu_soy(display, inner.start())
+        cut = len(bicim) if display[:end].endswith(bicim) else 1
+        return display[:end - cut] + display[end:]
+    return None
+
+
 def display_sonrasi_say(text: str,
                         ek_mi: Optional[Callable[[str, int], bool]] = None,
                         ) -> int:
@@ -253,10 +304,13 @@ def display_sonrasi_onar(text: str,
                          ek_mi: Optional[Callable[[str, int], bool]] = None,
                          ek_tasinsin: bool = True,
                          ) -> Tuple[str, Dict[str, int]]:
-    """Display'den sonra satır başında kalan eki / noktalamayı display'in
-    sonuna al. Döner ``(metin, sayım)``; sayım anahtarları:
+    """Display'den sonra satır başında kalan eki taşıyıcı ada çevir
+    ("'ü verir" → "ifadesini verir"), noktalamayı display'in sonuna al.
+    Döner ``(metin, sayım)``; sayım anahtarları:
 
-    * ``ek`` — display'e alınan ek;
+    * ``tasiyici`` — taşıyıcı adla yazılan durum eki;
+    * ``bildirme`` — düşen bildirme eki ("'dir."; noktalaması display'de);
+    * ``ek`` — eski biçimle (metin kipinde) display'e alınan ek;
     * ``noktalama`` — display'e alınan (ya da zaten orada olduğu için
       tekrar yazılmayan) tek başına noktalama;
     * ``noktalama_degisti`` — display'in başka noktalaması çevirininkiyle
@@ -264,9 +318,10 @@ def display_sonrasi_onar(text: str,
     * ``kalan`` — alınamayan (kapanışı bulunamayan display) parça.
 
     *ek_tasinsin* False ise yalnız noktalama taşınır (hedef dil Türkçe
-    değilken). Kayıpsız: harf silinmez, eklenmez; yalnız yer değişir.
+    değilken). Modelin yazdığı sözcüklerin hepsi yerinde kalır.
     """
-    counts = {"ek": 0, "noktalama": 0, "noktalama_degisti": 0, "kalan": 0}
+    counts = {"ek": 0, "tasiyici": 0, "bildirme": 0, "noktalama": 0,
+              "noktalama_degisti": 0, "kalan": 0}
     if not text:
         return text, counts
     for start, end in reversed(display_bloklari(text)):
@@ -278,15 +333,34 @@ def display_sonrasi_onar(text: str,
         ek, punct, stop = found
         if ek and not ek_tasinsin:
             continue
-        status, new = display_sonuna_al(text[start:end], ek, punct)
+        rest = text[stop:]
+        rest = rest[len(rest) - len(rest.lstrip(" \t")):]
+        carrier = tasiyici_ad(ek) if ek else None
+        if carrier:
+            new = _son_noktalamayi_dusur(text[start:end])
+            counts["tasiyici"] += 1
+            if new is not None:
+                counts["noktalama_degisti"] += 1
+            sep = " " if rest and rest[0] not in "\n)]}" else ""
+            text = (text[:start] + (new if new is not None else text[start:end])
+                    + text[end:p] + carrier + punct + sep + rest)
+            continue
+        if carrier == "" and not punct:
+            # Yalnız ek düşer; cümle sürüyorsa ("'dir ve burada …")
+            # denklemin sonundaki nokta da.
+            new = (_son_noktalamayi_dusur(text[start:end], ".")
+                   if rest[:1].islower() else None)
+            status = "duplicate" if new is None else "replaced"
+        else:
+            status, new = display_sonuna_al(
+                text[start:end], "" if carrier == "" else ek, punct)
         if status == "unsupported":
             counts["kalan"] += 1
             continue
-        counts["ek" if ek else "noktalama"] += 1
+        counts["bildirme" if carrier == "" else "ek" if ek
+               else "noktalama"] += 1
         if status == "replaced":
             counts["noktalama_degisti"] += 1
-        rest = text[stop:]
-        rest = rest[len(rest) - len(rest.lstrip(" \t")):]
         between = text[end:p]
         if not rest or rest[0] == "\n":
             between = ""                    # satırda başka şey kalmadı
@@ -297,6 +371,7 @@ def display_sonrasi_onar(text: str,
 
 __all__ = [
     "DISPLAY_ORTAMLARI", "KESME_ISARETLERI", "NOKTALAMA_BICIMI",
+    "TASIYICI_EKLER", "tasiyici_ad",
     "bas_parcasi", "display_bloklari", "display_sonrasi_onar",
     "display_sonrasi_say", "display_sonuna_al",
 ]

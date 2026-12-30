@@ -63,6 +63,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from config.defaults import (KAYIP_ONARIM_DENEME, KAYIP_ONARIM_EN_COK_PARAGRAF,
                              KAYIP_ONARIM_SURE_HEDEF_BASI_SN,
                              KAYIP_ONARIM_SURE_SN, KAYIP_ONARIM_SURE_TAVAN_SN)
+from latex_pipeline.patterns import (DISPLAY_CLOSE_PATTERN,
+                                     DISPLAY_OPEN_PATTERN)
 
 logger = logging.getLogger(__name__)
 
@@ -109,9 +111,10 @@ _KORUNAN_SATIR_RE = re.compile(
 # Aralık bunlardan birini taşıyorsa yeniden çevrilmez: display matematik,
 # öteki ortamlar, başlık, şekil/altyazı, kod. Bu yapıların satırları
 # paragraf çevirisinde yeniden kurulamaz; bozulma riski onarımın getirisinden
-# büyüktür (kayıp raporda kalır).
+# büyüktür (kayıp raporda kalır). Satır sonunun aralık seçeneği
+# ("\\[2pt]") display açılışı değildir: ayraçlar ortak desenle aranır.
 _YAPISAL_RE = re.compile(
-    r"\\\[|\\\]|(?m:^\s*\$\$)"
+    DISPLAY_OPEN_PATTERN + "|" + DISPLAY_CLOSE_PATTERN + r"|(?m:^\s*\$\$)"
     r"|\\begin\{(?!(?:itemize|enumerate|description)\})"
     r"|\\end\{(?!(?:itemize|enumerate|description)\})"
     r"|\\(?:part|chapter|section|subsection|subsubsection|paragraph)\*?\s*[\[{]"
@@ -365,7 +368,8 @@ def _display_satiri(satir: str) -> bool:
     if _DISPLAY_ORTAMI_RE is None:
         from latex_pipeline.qc_engine import _LOSS_DISPLAY_ENVS
         _DISPLAY_ORTAMI_RE = re.compile(
-            r"\\\[|\\\]|^\s*\$\$|\\(?:begin|end)\{(?:"
+            DISPLAY_OPEN_PATTERN + "|" + DISPLAY_CLOSE_PATTERN
+            + r"|^\s*\$\$|\\(?:begin|end)\{(?:"
             + "|".join(_LOSS_DISPLAY_ENVS) + r")\*?\}")
     return bool(_DISPLAY_ORTAMI_RE.search(satir))
 

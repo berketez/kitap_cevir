@@ -500,6 +500,9 @@ _SHUTDOWN_PARENT = textwrap.dedent("""
     sys.path.insert(0, sys.argv[1])
     tmp, child = Path(sys.argv[2]), sys.argv[3]
     tempfile.tempdir = str(tmp)
+    # Testler arka planda ("... &") koşulursa kabuk SIGINT'i yok saydırır ve bu
+    # ayar alt sürece geçer; Ctrl+C'nin olağan davranışı burada geri kurulur.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     from ui import runner
     book = runner.save_upload("kitap.epub", b"PK-sahte", 10 ** 8)
     log = tmp / "cocuk.log"

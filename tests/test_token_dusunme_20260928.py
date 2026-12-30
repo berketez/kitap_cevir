@@ -563,13 +563,13 @@ class TestButceAkis:
             assert not _has_no_think(body)
 
     def test_ollama_dusunen_model_akista_hemen_kesilir(self, fake_llm_server):
+        # Sunucu 2500. parçada durup istemcinin kapatmasını bekler: erken kesme
+        # süreyle değil bağlantının kapanmasıyla sınanır (yük altında da kesin).
         srv = fake_llm_server("ollama", models=[FakeModel("dusunur:7b", thinking=True)],
-                              stream_chunk_delay_s=0.001,
+                              stream_hold_after=2500,
                               reply=lambda t: FakeReply(content="ÇEVRİ", thinking=LONG_THINK))
         backend, eng = _loaded(_ollama_spec(srv.url, model="dusunur:7b"))
-        t0 = time.monotonic()
         res = backend.generate(eng, _req(max_tokens=600))
-        elapsed = time.monotonic() - t0
         # G2b-2 (KARARLAR 22): think:false tutmadı (yapışkan "kapatilamaz") ->
         # parça düşünerek çeviri payıyla TEK kez yeniden denendi; o da kesildi
         allowance = B.think_allowance(len(TEXT))
@@ -580,10 +580,13 @@ class TestButceAkis:
         assert first.json["options"]["num_predict"] == 600 + BUDGET          # yoklama
         assert retry.json["options"]["num_predict"] == 600 + allowance       # pay
         # Sunucu 3000 parçanın hepsini yazamadı: istemci bağlantıyı kesti
-        time.sleep(0.2)
+        # (kaydı sunucu iş parçacığı yazar; ona kısa bir süre tanınır).
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not (first.stream_closed_early
+                                                   and retry.stream_closed_early):
+            time.sleep(0.02)
         for rec in (first, retry):
-            assert rec.stream_closed_early and rec.stream_chunks < rec.stream_total
-        assert elapsed < 2 * 3000 * 0.001        # iki denemede de akışın tamamını beklemedi
+            assert rec.stream_closed_early and rec.stream_chunks <= 2500 < rec.stream_total
 
     def test_openai_sse_reasoning_kesilir(self, fake_llm_server):
         srv = fake_llm_server("lmstudio",

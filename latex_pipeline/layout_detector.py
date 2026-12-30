@@ -91,6 +91,14 @@ _CATEGORY_FALLBACK: Dict[str, str] = {
 
 _GLOBAL_FALLBACK: str = "STIX Two Text"
 
+# Kod ağırlıklı kitapta örnek sayfaların en çok geçen yazı tipi kodunki
+# olabilir; gövde yazı tipi yine düzyazınınkidir. Metnin en az bu payı eş
+# aralıklı olmayan tipteyse eş aralıklı tipler gövde adayı sayılmaz. Altında
+# kitabın kendisi eş aralıklı dizilmiştir (daktilo düzeni).
+_PROSE_FONT_MIN_SHARE: float = 0.2
+# PyMuPDF'nin span bayraklarında "eş aralıklı" biti.
+_SPAN_FLAG_MONO: int = 8
+
 # Regex to strip the 6-char subset prefix that PDF fonts often carry,
 # e.g. "AAAAAA+TimesNewRoman-Bold" -> "TimesNewRoman-Bold".
 _SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
@@ -756,10 +764,13 @@ class LayoutDetector:
 
         - Subset prefixes ("AAAAAA+") are stripped.
         - Heading fonts (size > 1.3x median body size) are excluded.
+        - Monospaced (code) fonts are excluded unless the book itself is
+          set in one (see _PROSE_FONT_MIN_SHARE).
         - If all sizes are 0, returns ("", 11.0).
         """
         # Phase 1: Collect all (font, size) -> char_count.
         raw_counter: Counter = Counter()
+        mono_fonts = set()
 
         for page in pages:
             text_dict = page.get_text("dict", flags=0)
@@ -780,6 +791,8 @@ class LayoutDetector:
                         font = _SUBSET_PREFIX_RE.sub("", font)
 
                         raw_counter[(font, round(size, 1))] += char_count
+                        if span.get("flags", 0) & _SPAN_FLAG_MONO:
+                            mono_fonts.add(font)
 
         if not raw_counter:
             return ("", 11.0)
@@ -811,7 +824,16 @@ class LayoutDetector:
             # All text was "headings" -- fall back to raw.
             body_counter = raw_counter
 
-        # Phase 4: Most common body font.
+        # Phase 4: Drop code fonts (a page of code may outweigh its prose).
+        prose = Counter({
+            (font, size): count for (font, size), count in body_counter.items()
+            if font not in mono_fonts and self._guess_font_category(
+                re.sub(r"[\s\-_]", "", font).lower()) != "mono"})
+        if (sum(prose.values())
+                >= _PROSE_FONT_MIN_SHARE * sum(body_counter.values())):
+            body_counter = prose
+
+        # Phase 5: Most common body font.
         (best_font, best_size), _ = body_counter.most_common(1)[0]
 
         if best_size <= 0:

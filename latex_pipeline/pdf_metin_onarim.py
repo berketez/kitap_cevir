@@ -430,6 +430,39 @@ def taranmis_pdf(pdf_path: Optional[str]) -> bool:
         doc.close()
 
 
+# Metin katmanlı kitabın içindeki taranmış sayfa: görüntüler sayfanın en az bu
+# payını kaplar ve sayfada en çok bu kadar harf vardır (sonradan basılmış sayfa
+# numarası ya da damga metin katmanı sayılmaz).
+TARAMA_ALAN_ORANI = 0.6
+TARAMA_EN_COK_HARF = 40
+
+
+def taranmis_sayfalar(pdf_path: Optional[str]) -> List[int]:
+    """Metin katmanlı PDF'in içindeki taranmış sayfalar (0'dan sıra numarası).
+
+    Kitabın bütünü taranmışsa (:func:`taranmis_pdf`) ya da PDF açılamıyorsa
+    boş liste. Kapak ve tam sayfa fotoğraf da görüntüden ibarettir; hangisinin
+    yazı taşıdığına sayfayı okuyan karar verir."""
+    if not pdf_path or not metin_katmani_var(pdf_path):
+        return []
+    out: List[int] = []
+    try:
+        import fitz  # PyMuPDF
+        with fitz.open(str(pdf_path)) as doc:
+            for no, page in enumerate(doc):
+                metin = page.get_text("text")
+                if sum(1 for c in metin if c.isalpha()) > TARAMA_EN_COK_HARF:
+                    continue
+                alan = abs(page.rect)
+                kaplanan = sum(abs(fitz.Rect(g["bbox"]) & page.rect)
+                               for g in page.get_image_info())
+                if alan > 0 and kaplanan >= TARAMA_ALAN_ORANI * alan:
+                    out.append(no)
+    except Exception:  # noqa: BLE001 - okunamayan PDF'te taranmış sayfa aranmaz
+        return []
+    return out
+
+
 def kaynakta_var_denetcisi(pdf_path: Optional[str]) -> Optional[Callable[[str], bool]]:
     """PDF'in metninde (görünmez metin dahil, bütün sayfalar) bir parçanın
     geçip geçmediğini söyleyen işlev; PDF'te hiç metin yoksa ya da PDF

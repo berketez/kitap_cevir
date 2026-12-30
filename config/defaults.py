@@ -126,6 +126,23 @@ MT_HTTP_MAX_PARALLEL = 1             # toplu üretimde eşzamanlı istek (1 = s�
 MT_HTTP_MAX_PARALLEL_LIMIT = 8       # options.max_parallel üst sınırı
 MT_HTTP_CIRCUIT_MAX_FAILURES = DEFAULT_RETRY_COUNT   # art arda bağlantı hatası
                                                      # sonrası devre açılır
+# Sunucu AYAKTA ama art arda bu kadar parçada (yeniden denemeler tükendikten
+# sonra) HTTP hatası döndürdüyse devre açılır (MSG_SERVER_FAILING). Tek
+# paragrafa özgü kalıcı 500 (o girdide çöken model çalıştırıcısı) öğe
+# hatasıdır; bitişik birkaç "zehirli" paragraf koşuyu durdurmaz. Bağlantı
+# düzeyi sayaç (MT_HTTP_CIRCUIT_MAX_FAILURES) ayrıdır.
+MT_HTTP_SERVER_ERROR_MAX_ITEMS = 5
+# Sunucu bağlantıyı kabul edip hiç yanıt vermiyor (çalıştırıcı asılı kaldı) ya
+# da model her istekte zaman aşımını aşacak kadar yavaş: art arda bu kadar
+# üretim isteği zaman aşımına uğrarsa devre açılır (MSG_SERVER_TIMEOUTS; koşu
+# "model kullanılamıyor" ile biter, kaldığı yerden devam edilebilir). Araya
+# giren başarılı yanıt sayacı sıfırlar. Değer, TEK bir paragrafın en kötü
+# durumda art arda gönderdiği istekten (toplu geçişte 1 + kurtarma zincirinin
+# varsayılan bütçesi 6, latex_pipeline.yerel_kurtarma.KURTARMA_DENEME_BUTCESI)
+# büyük seçildi: sağlıklı sunucuda zaman aşımına uğrayan tek uzun paragraf
+# devreyi tek başına açamaz. Akışlı istekte veri gelmişse (model düşünüyor ya
+# da yazıyor) zaman aşımı sayılmaz: o durumu düşünme bekçisi yönetir.
+MT_HTTP_TIMEOUT_MAX_ITEMS = 8
 MT_CONTEXT_TOKENS = 8192             # Ollama num_ctx / llama.cpp n_ctx alt sınırı
                                      # (koşu boyunca sabit)
 MT_CONTEXT_CHARS_PER_TOKEN = 3.0     # bağlam aşımı ön tahmini (karakter/token);
@@ -260,6 +277,8 @@ __all__ = [
     "MT_HTTP_MAX_PARALLEL",
     "MT_HTTP_MAX_PARALLEL_LIMIT",
     "MT_HTTP_CIRCUIT_MAX_FAILURES",
+    "MT_HTTP_SERVER_ERROR_MAX_ITEMS",
+    "MT_HTTP_TIMEOUT_MAX_ITEMS",
     "MT_CONTEXT_TOKENS",
     "MT_CONTEXT_CHARS_PER_TOKEN",
     "OLLAMA_KEEP_ALIVE",

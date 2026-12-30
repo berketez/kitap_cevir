@@ -937,13 +937,50 @@ def model_outputs(book: Path, name: str | None, since: float | None) -> dict:
     return fields
 
 
+# Özgün dilde kalan parça kaydı çeviri biter bitmez yazılır; sonraki adımlar
+# (yeniden çeviri, kayıp onarımı) parçayı düzeltmiş olabilir. Parça yalnız
+# açık kanıtla sayımdan düşer: en az _KEPT_MIN_WORDS sözcüklüyse ve dörtlü
+# sözcük dizilerinin en çok _KEPT_GONE_RATIO kadarı basılan metinde duruyorsa.
+# Kısa parça ve yalnız bir bölümü kalan parça ("kismi": hangi cümlesinin
+# kaldığı kayıtta yok) sayılmaya devam eder.
+_KEPT_MIN_WORDS = 8
+_KEPT_GRAM_WORDS = 4
+_KEPT_GONE_RATIO = 0.1
+
+
+def _word_grams(text: str) -> set[tuple[str, ...]]:
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    return set(zip(*(words[k:] for k in range(_KEPT_GRAM_WORDS))))
+
+
+def _repaired_later(items: list[dict], output_dir: Path, since: float) -> int:
+    """Kayıttan sonra çevrilmiş parça sayısı (basılan gövdeye bakarak)."""
+    candidates = []
+    for item in items:
+        source = item.get("kaynak")
+        if item.get("kismi") is True or not isinstance(source, str):
+            continue
+        grams = _word_grams(source)
+        if len(grams) > _KEPT_MIN_WORDS - _KEPT_GRAM_WORDS:
+            candidates.append(grams)
+    body = Path(output_dir) / "source" / "translated_body.tex"
+    if not candidates or not _derle()._fresh_file(body, since):
+        return 0
+    try:
+        printed = _word_grams(body.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return 0
+    return sum(len(grams & printed) <= _KEPT_GONE_RATIO * len(grams)
+               for grams in candidates)
+
+
 def kept_source_counts(output_dir: Path, since: float | None) -> tuple[int, int]:
     """Bu koşuda çevrilemeyip özgün dilde kalan parça sayısı ve bunların kaç
     tanesinde yalnız bazı cümlelerin kaldığı ("kismi").
 
     translate_book'un ``OZGUN_KALAN_RAPORU_ADI`` kaydının "parcalar"
     listesinden; dosya yoksa, bu koşudan eskiyse ya da okunamıyorsa (0, 0)
-    (sayı uydurulmaz).
+    (sayı uydurulmaz). Kayıttan sonra çevrilen parça sayılmaz.
     """
     path = Path(output_dir) / OZGUN_KALAN_RAPORU_ADI
     if not _derle()._fresh_file(path, since or 0.0):
@@ -956,7 +993,8 @@ def kept_source_counts(output_dir: Path, since: float | None) -> tuple[int, int]
     if not isinstance(items, list):
         return 0, 0
     items = [item for item in items if isinstance(item, dict)]
-    return len(items), sum(1 for item in items if item.get("kismi") is True)
+    return (len(items) - _repaired_later(items, Path(output_dir), since or 0.0),
+            sum(1 for item in items if item.get("kismi") is True))
 
 
 def truncated_count(output_dir: Path, since: float | None) -> int:

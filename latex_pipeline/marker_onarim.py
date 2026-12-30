@@ -32,6 +32,13 @@ geçer. Bunun sonuçları (iç okuma bulguları, 2026-09-30):
    ayrılır (FX1; V1 yeni hata 4).
 9. Sayfa üst/alt bilgisi ("6 1 Introduction", "References 33") gövdeye
    sızar; kesin tanınan silinir ve sayılır (KARAR 32; FX1).
+10. Şekil ya da tablo cümlenin ortasına girer; devam parçası küçük harfle
+   başlamayabilir ("… в условиях" + şekil + "ЖРД определяются …"): cümle
+   bütünlenir, float ardına taşınır (_Onarici._float_devami).
+
+Tek satıra sıkışmış tablo satırlarını bölen ``tablo_satirlarini_bol`` ayrı
+bir geçiştir: <br> etiketlerini görmesi gerektiği için ön işlemeden ÖNCE
+çağrılır.
 
 Sözleşme: ``onar(markdown) -> str`` ve ``onar_rapor(markdown) -> (str,
 dict)`` (sözlük: değişiklik türü -> sayı, anahtarlar ``SAYAC_TURLERI``).
@@ -169,6 +176,11 @@ CUMLE_MADDE_SOZCUK_ASGARI = 15
 # küçük harfli ikinci yarı ("de Vries J (2015) …") yeni girdidir, devam değil.
 KAYNAKCA_YIL_PENCERE = 60
 
+# Araya şekil girmiş cümle büyük harfli kısaltmayla sürüyorsa ("… в условиях"
+# + "ЖРД определяются …") kısaltma belgede en az bu kadar kez geçmeli: kitabın
+# kendi terimidir, yeni paragrafın özel adı değil.
+KISALTMA_TEKRAR_ASGARI = 5
+
 # ---------------------------------------------------------------------------
 # Düzenli ifadeler
 # ---------------------------------------------------------------------------
@@ -227,7 +239,9 @@ _TEKIL_SOZCUK_RE = re.compile(r"(?<![\w\-'’])([^\W\d_]+)(?![\w\-'’])")
 _BAG_BAS_RE = re.compile(r"^\[[^\]]*\]\(")
 # Şekil lejantı girdisi: satır başında ya da virgül/noktalı virgülden sonra
 # 1-4 karakterlik simge + uzun tire + ad ("7 – escape wheel", "o — горючее").
-_LEJANT_GIRDI_RE = re.compile(r"(?:^|[,;]\s*)[^\s,;]{1,4}\s*[—–]\s*\S")
+# Simge matematik kipinde de olabilir ("$\\delta$ —с углом раствора").
+_LEJANT_GIRDI_RE = re.compile(
+    r"(?:^|[,;]\s*)(?:\$[^$\n]{1,20}\$|[^\s,;]{1,4})\s*[—–]\s*\S")
 # Satır sonunda denklem numarası: "… (2.48)".
 _DENKLEM_NO_SON_RE = re.compile(r"\(\s*\d+(?:[.\-–]\d+)*[a-z]?\s*\)\s*$")
 # Altyazı: şekil/tablo etiketi + numara (patterns.XREF_LABEL_WORDS).
@@ -303,6 +317,33 @@ _ACIK_UC_NOKTALAMA = set(",-‐–")
 # Satır sonundaki bağ hedefi, üst simge nöbetçisi, vurgu işaretleri.
 _SON_BAG_RE = re.compile(r"\]\((?:[^()\s]|\([^()\s]*\))*\)$")
 _SON_NOBET_RE = re.compile(r"(?:\x02[SF]\d+\x02|<sup>[^<]*</sup>)$")
+
+
+# Araya şekil/tablo girmiş cümle (bkz. _Onarici._float_devami).
+# Baskı forması işareti: sayfanın altına basılan "7 *" (7. formanın ikinci yaprağı).
+_FORMA_ISARETI_RE = re.compile(r"^\s*\d{1,3}\s*\\?\*\s*$")
+# Tablonun hemen ardındaki not paragrafı ("Примечание. …", "Note: …").
+_TABLO_NOTU_RE = re.compile(
+    r"^\s*(?:\*{1,2}|_{1,2})?(?:примечани[ея]|notes?|anmerkung(?:en)?|remarques?|"
+    r"notas?)\s*[.:]", re.IGNORECASE)
+# Cümle ortasında da geçen noktalı kısaltma ("… первой и т. д." + "ступеней").
+_KISALTMA_SON_RE = re.compile(
+    r"(?:^|\s)(?:т\.\s*[дпек]\.|др\.|пр\.|etc\.|e\.\s?g\.|i\.\s?e\.|usw\.|"
+    r"z\.\s?B\.|ecc\.)$")
+# Uzun tireyle kesilmiş uç ("… а по оси ординат—").
+_UZUN_TIRE_SON_RE = re.compile(r"[\w»)\]$]\s*[—–]$")
+# Matematikle biten uç; matematiğin içi cümle bitirmiyor ("… $\\phi_a$ ,").
+_MATEMATIK_SON_RE = re.compile(r"[^\s.!?;$]\s*\$\s*,?$")
+# Küçük harfle başlamadığı hâlde cümle ortası olan başlangıçlar:
+#   "(комбинированные) ракетные …", "«внутрикамерного» механизма …"
+_AYRACLI_DEVAM_RE = re.compile(r"^[(«“„\"]([^\W\d_]{3,})")
+#   "$l_c/d_c$ . Так, при …", "$F_k$ , снижается …"
+_MATEMATIK_NOKTALAMA_RE = re.compile(r"^\s*\$[^$\n]+\$\s*(?:[.;]\s|,\s+[^\W\d_])")
+#   "ЖРД определяются разностью …" (büyük harfli kısaltma + küçük harfli sözcük)
+_KISALTMA_DEVAM_RE = re.compile(r"^([^\W\d_]{2,6})\s+([^\W\d_]{3,})\b")
+#   "690 т, представленный …", "1, 2, 3, 4 приводит …"
+_SAYI_DEVAM_RE = re.compile(
+    r"^(?:\d+(?:[.,]\d+)?\s+[^\W\d_]{1,4},\s+|\d+(?:,\s*\d+)+\s+)([^\W\d_]{2,})")
 
 
 # ---------------------------------------------------------------------------
@@ -977,6 +1018,19 @@ SAYAC_TURLERI: Tuple[str, ...] = (
 )
 
 
+# Şekli, tabloyu ya da denklemi duyurarak biten cümle (altı kaynak dil).
+_DUYURU_SONU_RE = re.compile(
+    r"(?:следующ\w+\s+(?:вид|образом|формул\w+|соотношени\w+)|имеет\s+вид|"
+    r"на\s+рисунке|в\s+таблице|ниже|"
+    r"as\s+follows|the\s+following(?:\s+(?:form|figure|table|equation))?|"
+    r"in\s+the\s+(?:figure|table)|below|"
+    r"wie\s+folgt|folgende[mnrs]?(?:\s+(?:form|abbildung|tabelle))?|"
+    r"in\s+der\s+(?:abbildung|tabelle)|"
+    r"comme\s+suit|suivante?s?|dans\s+(?:la\s+figure|le\s+tableau)|ci-dessous|"
+    r"como\s+sigue|siguientes?|en\s+la\s+(?:figura|tabla)|a\s+continuación|"
+    r"come\s+segue|seguent[ei]|nella\s+(?:figura|tabella))\s*$", re.IGNORECASE)
+
+
 class _Onarici:
     def __init__(self, metin: str):
         self.bloklar, self.son_bos = _ayristir(metin)
@@ -985,9 +1039,17 @@ class _Onarici:
         self.ayrinti: List[Dict[str, str]] = []
 
     # -- yardımcılar ------------------------------------------------------
-    def _ara_mi(self, p: int, ara: List[int]) -> bool:
-        """p. blok sayfa kırılımı ara bloğu mu?"""
+    def _ara_mi(self, p: int, ara: List[int], genis: bool = False) -> bool:
+        """p. blok sayfa kırılımı ara bloğu mu? *genis*: tablo, tablonun not
+        paragrafı ve baskı forması işareti de sayılır (_float_devami)."""
         b = self.bloklar[p]
+        if genis:
+            onceki = self.bloklar[ara[-1]] if ara else None
+            if b.tur == "tablo" or (b.tur == "paragraf" and len(b.satirlar) == 1 and (
+                    _FORMA_ISARETI_RE.match(b.satirlar[0])
+                    or (onceki is not None and onceki.tur == "tablo"
+                        and _TABLO_NOTU_RE.match(b.satirlar[0])))):
+                return True
         if b.tur in ("dipnot", "sayi", "gorsel"):
             return True
         if b.tur == "paragraf" and len(b.satirlar) == 1 \
@@ -1084,12 +1146,13 @@ class _Onarici:
         komsu = [self.bloklar[k] for k in (p - 1, p + 1) if 0 <= k < len(self.bloklar)]
         return any(k.tur == "gorsel" for k in komsu)
 
-    def _ara_bloklar(self, p: int) -> Tuple[List[int], Optional[int]]:
+    def _ara_bloklar(self, p: int, genis: bool = False
+                     ) -> Tuple[List[int], Optional[int]]:
         """p'den sonraki ara bloklar ve ardındaki ilk ara olmayan blok."""
         ara: List[int] = []
         q = p + 1
         while q < len(self.bloklar) and len(ara) <= ARA_BLOK_AZAMI:
-            if self._ara_mi(q, ara):
+            if self._ara_mi(q, ara, genis):
                 ara.append(q)
                 q += 1
                 continue
@@ -1496,88 +1559,193 @@ class _Onarici:
         self._sozluk_kur()
         p = 0
         while p < len(self.bloklar):
-            b = self.bloklar[p]
-            if (b.tur == "paragraf" and len(b.satirlar) >= 2
-                    and _altyazi_satiri_mi(b.satirlar[-1])
-                    and _acik_uclu(b.satirlar[-2])):
-                # Yapışık altyazı: önce birleştirilebilir mi diye bak.
-                yedek = (list(b.satirlar), list(self.bloklar))
-                self._yapisik_altyazi_ayir(p)
-                if self._ilk_yari_uygun(b):
-                    ara, q = self._ara_bloklar(p)
-                    c = self.bloklar[q] if q is not None else None
-                    if (c is not None and c.tur == "paragraf"
-                            and self._devam_uygun(b, b.satirlar[-1], c.satirlar[0])):
-                        self._kaydet("yapisik_altyazi_ayrildi",
-                                     altyazi=self.bloklar[p + 1].satirlar[0][:80])
-                    else:
-                        b.satirlar, self.bloklar = yedek
+            # Birleşen paragraf yine açık uçlu olabilir: aynı blok yeniden.
+            if not (self._bolunmus_birlestir(p) or self._float_devami(p)):
+                p += 1
+
+    def _bolunmus_birlestir(self, p: int) -> bool:
+        """p. blok bölünmüş paragraf/maddenin ilk yarısıysa birleştir."""
+        b = self.bloklar[p]
+        if (b.tur == "paragraf" and len(b.satirlar) >= 2
+                and _altyazi_satiri_mi(b.satirlar[-1])
+                and _acik_uclu(b.satirlar[-2])):
+            # Yapışık altyazı: önce birleştirilebilir mi diye bak.
+            yedek = (list(b.satirlar), list(self.bloklar))
+            self._yapisik_altyazi_ayir(p)
+            if self._ilk_yari_uygun(b):
+                ara, q = self._ara_bloklar(p)
+                c = self.bloklar[q] if q is not None else None
+                if (c is not None and c.tur == "paragraf"
+                        and self._devam_uygun(b, b.satirlar[-1], c.satirlar[0])):
+                    self._kaydet("yapisik_altyazi_ayrildi",
+                                 altyazi=self.bloklar[p + 1].satirlar[0][:80])
                 else:
                     b.satirlar, self.bloklar = yedek
-            if not self._ilk_yari_uygun(b, p):
-                p += 1
-                continue
-            ara, q = self._ara_bloklar(p)
-            if q is None or len(ara) > ARA_BLOK_AZAMI:
-                p += 1
-                continue
-            c = self.bloklar[q]
-            once, ust = self._sol_hazirla(b.satirlar[-1])
-            if once is None:
-                # Büyük harfli sözcük + sayı ile bitiyor, yapışık üst bilgi
-                # olabilir ama doğrulanamıyor: dokunulmaz.
-                p += 1
-                continue
-            if c.tur == "paragraf" and b.tur == "paragraf" \
-                    and self._devam_uygun(b, once, c.satirlar[0]):
-                b.satirlar[-1], yontem = self._birlestir_metin(once, c.satirlar[0])
+            else:
+                b.satirlar, self.bloklar = yedek
+        if not self._ilk_yari_uygun(b, p):
+            return False
+        ara, q = self._ara_bloklar(p)
+        if q is None or len(ara) > ARA_BLOK_AZAMI:
+            return False
+        c = self.bloklar[q]
+        once, ust = self._sol_hazirla(b.satirlar[-1])
+        if once is None:
+            # Büyük harfli sözcük + sayı ile bitiyor, yapışık üst bilgi
+            # olabilir ama doğrulanamıyor: dokunulmaz.
+            return False
+        if c.tur == "paragraf" and b.tur == "paragraf" \
+                and self._devam_uygun(b, once, c.satirlar[0]):
+            b.satirlar[-1], yontem = self._birlestir_metin(once, c.satirlar[0])
+            b.satirlar.extend(c.satirlar[1:])
+            self._kaydet("paragraf_birlesti", sol=once[-120:],
+                         sag=c.satirlar[0][:120], yontem=yontem, ara=",".join(
+                             self.bloklar[k].tur for k in ara))
+            self._tasi_ardina(p, ara, [q])
+            self._ust_bilgi_ekle(p, ust)
+            return True          # birleşen paragraf yine açık uçlu olabilir
+        if c.tur == "liste" and b.tur == "liste":
+            # Kırılım izi: ara blok (dipnot, sayfa no, görsel …) ya da
+            # ara bloksuz durumda cümle biçimli listede aykırı küçük
+            # harfli madde (bkz. _ara_bloksuz_madde; G1b-2).
+            m = _IMLI_RE.match(c.satirlar[0]) or _SIRALI_RE.match(c.satirlar[0])
+            govde = m.group(4) if m else ""
+            if (m and _IMLI_RE.match(c.satirlar[0])
+                    and not _MADDE_NO_RE.match(govde)
+                    and (ara or self._ara_bloksuz_madde(b, c, govde))
+                    and self._devam_uygun(b, once, govde)):
+                b.satirlar[-1], yontem = self._birlestir_metin(once, govde)
                 b.satirlar.extend(c.satirlar[1:])
-                self._kaydet("paragraf_birlesti", sol=once[-120:],
-                             sag=c.satirlar[0][:120], yontem=yontem, ara=",".join(
-                                 self.bloklar[k].tur for k in ara))
-                self._tasi_ardina(p, ara, [q])
-                self._ust_bilgi_ekle(p, ust)
-                continue          # birleşen paragraf yine açık uçlu olabilir
-            if c.tur == "liste" and b.tur == "liste":
-                # Kırılım izi: ara blok (dipnot, sayfa no, görsel …) ya da
-                # ara bloksuz durumda cümle biçimli listede aykırı küçük
-                # harfli madde (bkz. _ara_bloksuz_madde; G1b-2).
-                m = _IMLI_RE.match(c.satirlar[0]) or _SIRALI_RE.match(c.satirlar[0])
-                govde = m.group(4) if m else ""
-                if (m and _IMLI_RE.match(c.satirlar[0])
-                        and not _MADDE_NO_RE.match(govde)
-                        and (ara or self._ara_bloksuz_madde(b, c, govde))
-                        and self._devam_uygun(b, once, govde)):
-                    b.satirlar[-1], yontem = self._birlestir_metin(once, govde)
-                    b.satirlar.extend(c.satirlar[1:])
-                    self._kaydet("madde_birlesti", sol=once[-120:], sag=govde[:120],
-                                 yontem=yontem,
-                                 ara=",".join(self.bloklar[k].tur for k in ara))
-                    self._tasi_ardina(p, ara, [q])
-                    self._ust_bilgi_ekle(p, ust)
-                    continue
-            if (c.tur == "paragraf" and b.tur == "liste"
-                    and len(c.satirlar) == 1
-                    and (ara or self._ara_bloksuz_madde(b, None, c.satirlar[0]))
-                    and self._devam_uygun(b, once, c.satirlar[0])):
-                # Maddenin devamı sayfa kırılımından sonra düz paragraf
-                # olmuş: paragraf maddenin satırına katılır.
-                # Kırılım izi (ara blok) ya da ara bloksuz kanıt şarttır
-                # (örnek: "… to reduce the water tank" + "volume. Copper …";
-                # liste ile paragraf arasındaki boş
-                # satır tek başına iz değildir).
-                b.satirlar[-1], yontem = self._birlestir_metin(once, c.satirlar[0])
-                self._kaydet("madde_birlesti", sol=once[-120:],
-                             sag=c.satirlar[0][:120], yontem=yontem,
+                self._kaydet("madde_birlesti", sol=once[-120:], sag=govde[:120],
+                             yontem=yontem,
                              ara=",".join(self.bloklar[k].tur for k in ara))
                 self._tasi_ardina(p, ara, [q])
                 self._ust_bilgi_ekle(p, ust)
-                continue
-            if b.tur == "paragraf" and c.tur == "paragraf" and ust is None \
-                    and not _devam_bicimli(c.satirlar[0]):
-                if self._kayik_devam(p, ara, q):
-                    continue
-            p += 1
+                return True
+        if (c.tur == "paragraf" and b.tur == "liste"
+                and len(c.satirlar) == 1
+                and (ara or self._ara_bloksuz_madde(b, None, c.satirlar[0]))
+                and self._devam_uygun(b, once, c.satirlar[0])):
+            # Maddenin devamı sayfa kırılımından sonra düz paragraf
+            # olmuş: paragraf maddenin satırına katılır.
+            # Kırılım izi (ara blok) ya da ara bloksuz kanıt şarttır
+            # (örnek: "… to reduce the water tank" + "volume. Copper …";
+            # liste ile paragraf arasındaki boş
+            # satır tek başına iz değildir).
+            b.satirlar[-1], yontem = self._birlestir_metin(once, c.satirlar[0])
+            self._kaydet("madde_birlesti", sol=once[-120:],
+                         sag=c.satirlar[0][:120], yontem=yontem,
+                         ara=",".join(self.bloklar[k].tur for k in ara))
+            self._tasi_ardina(p, ara, [q])
+            self._ust_bilgi_ekle(p, ust)
+            return True
+        if b.tur == "paragraf" and c.tur == "paragraf" and ust is None \
+                and not _devam_bicimli(c.satirlar[0]):
+            if self._kayik_devam(p, ara, q):
+                return True
+        return False
+
+    # -- araya şekil/tablo girmiş cümle ------------------------------------
+    def _float_devami(self, p: int) -> bool:
+        """Cümlenin ortasına şekil ya da tablo girmiş: paragraf parçası +
+        float (altyazısı, lejantı, notuyla) + devam parçası. Cümle
+        bütünlenir, float ardına taşınır.
+
+        _bolunmus_birlestir'in dar ölçütlerinin dışında kalan uçlar yalnız
+        burada kabul edilir, çünkü kanıt daha güçlüdür: arada en az bir
+        görsel ya da tablo vardır ve uçlardan ikisi de cümlenin kesildiğini
+        gösterir. Tablo arada olduğunda ilk yarı kesin düzyazı olmalıdır
+        (tablonun noktasız adı cümle yarısı değildir).
+        """
+        b = self.bloklar[p]
+        if (b.tur != "paragraf" or self._ic_altyazi_mi(p) or _altyazi_mi(b)
+                or _lejant_mi(b) or _TABLO_NOTU_RE.match(b.satirlar[0])
+                or self._baslik_gibi(b.metin)
+                or _sozcuk_sayisi(b.metin) < MADDE_ILK_YARI_SOZCUK_ASGARI):
+            return False
+        ara, q = self._ara_bloklar(p, genis=True)
+        if q is None or len(ara) > ARA_BLOK_AZAMI or not any(
+                self.bloklar[k].tur in ("gorsel", "tablo") for k in ara):
+            return False
+        if any(self.bloklar[k].tur == "tablo" for k in ara) \
+                and not self._kesin_duzyazi(b):
+            return False
+        c = self.bloklar[q]
+        sol, sag = b.satirlar[-1], c.satirlar[0]
+        if c.tur != "paragraf" or not self._float_uclari_uygun(b, sol, c, sag):
+            return False
+        if self._sol_hazirla(sol) != (sol, None):
+            return False               # yapışık üst bilgi olabilir
+        b.satirlar[-1], yontem = self._birlestir_metin(sol, sag)
+        b.satirlar.extend(c.satirlar[1:])
+        self._kaydet("paragraf_birlesti", sol=sol[-120:], sag=sag[:120],
+                     yontem=yontem + "_float",
+                     ara=",".join(self.bloklar[k].tur for k in ara))
+        self._tasi_ardina(p, ara, [q])
+        return True
+
+    @staticmethod
+    def _kesin_duzyazi(b: _Blok) -> bool:
+        """Paragraf kendi içinde bir cümle bitiriyor ya da uzun."""
+        return (_ic_cumle_sonu(b.metin)
+                or _sozcuk_sayisi(b.metin) >= CUMLE_MADDE_SOZCUK_ASGARI)
+
+    def _float_uclari_uygun(self, b: _Blok, sol: str, c: _Blok, sag: str) -> bool:
+        """İki uç birlikte kesilmiş cümle mi (bkz. _float_devami)?"""
+        if _ALTYAZI_RE.match(sag) or _lejant_metni_mi(sag) or _TANIM_SATIRI_RE.match(sag):
+            return False
+        uc = _son_temiz(sol)
+        acik = _acik_uclu(sol)
+        if _devam_bicimli(sag):
+            if self._devam_uygun(b, sol, sag):
+                sozcuk_tanidik = True
+            else:
+                # Devam sözcüğü belgede başka yerde yok (OCR harf hatası
+                # olabilir). Virgül ya da uzun tireden sonra gelen parça kopuk
+                # hece olamaz; kısa değilse gerçek sözcüktür.
+                m = re.match(r"[^\W\d_]+", _ilk_sozcuk_metni(sag))
+                sozcuk_tanidik = bool(
+                    m and len(m.group(0)) >= SEYREK_SOZCUK_ASGARI
+                    and uc[-1:] in ",—–" and not _vurgu_isareti_son(sol))
+            if not sozcuk_tanidik:
+                return False
+            if (acik or _UZUN_TIRE_SON_RE.search(uc) or _MATEMATIK_SON_RE.search(uc)
+                    or _KISALTMA_SON_RE.search(uc)):
+                return True
+            # "…; [şekil] на второй ступени — …": noktalı virgülle süren
+            # cümle. İki noktayla açılmış sıralama ("Kayıplar: …;") ayrı
+            # maddeler olabilir, dokunulmaz.
+            son_cumle = re.split(r"[.!?…]\s+(?=[^\W\d_])", b.metin)[-1]
+            return (uc.endswith(";") and ":" not in son_cumle
+                    and _ilk_gorunur(b.satirlar[0]).isupper()
+                    and _ic_cumle_sonu(b.metin)
+                    and _cumle_sonu_ile_biter(c.satirlar[-1])
+                    and not _son_temiz(c.satirlar[-1]).endswith(";"))
+        # Küçük harfle başlamayan devam: ilk yarı sıradan (küçük harfli)
+        # sözcükle ya da virgülle kesilmiş olmalı.
+        m = re.search(r"([^\W\d_]+),?$", uc)
+        if not acik or not m or not m.group(1).islower():
+            return False
+        # "… имеет следующий вид" [şekil] "ЖРД находят …": ilk yarı şekli
+        # duyuran, noktası düşmüş tam cümledir; ardından yeni paragraf gelir.
+        if _DUYURU_SONU_RE.search(uc):
+            return False
+        t = sag.lstrip()
+        m = _AYRACLI_DEVAM_RE.match(t)
+        if m:
+            return m.group(1).islower()
+        if _MATEMATIK_NOKTALAMA_RE.match(t):
+            return True
+        # Sayı ve kısaltma yeni paragraf da açabilir: ilk yarı kesin düzyazı.
+        if not self._kesin_duzyazi(b):
+            return False
+        m = _SAYI_DEVAM_RE.match(t)
+        if m:
+            return m.group(1).islower()
+        m = _KISALTMA_DEVAM_RE.match(t)
+        return bool(m and m.group(1).isupper() and m.group(2).islower()
+                    and self.sozluk.get(m.group(1).casefold(), 0)
+                    >= KISALTMA_TEKRAR_ASGARI)
 
     def _ust_bilgi_ekle(self, p: int, ust: Optional[str]) -> None:
         """Birleşen yarıdan ayıklanan üst bilgiyi (varsa) birleşik bloğun
@@ -2510,6 +2678,129 @@ def _hucre_devami_birlestir(satirlar: List[str]) -> Tuple[List[str], int]:
 # ---------------------------------------------------------------------------
 # Genel arayüz
 # ---------------------------------------------------------------------------
+
+# -- sıkışmış tablo satırı --------------------------------------------------
+# OCR birkaç tablo satırını tek satıra sıkıştırıp değerleri hücre içinde
+# <br> ile alt alta yazabiliyor ("| 0,1<br>0,2 | 1125<br>2227 | …"); <br>
+# sonradan boşluk olunca değerler yan yana dizilir, satır düzeni kaybolur.
+_HUCRE_BR_RE = re.compile(r"\s*<br\s*/?>\s*", re.IGNORECASE)
+_HUCRE_MATEMATIK_RE = re.compile(r"^\$([^$]+)\$$")
+# Sayı, aralık ("1000—1150", "4,2—3,0—1,8") ya da oran ("8/3").
+_SAYI_PARCASI_RE = re.compile(
+    r"^[-+−–—~≈<>]?\s*\d[\d.,;]*(?:\s*[-–—÷/…]\s*\d[\d.,;]*)*\s*%?$")
+# Satırı bölmek için en az bu kadar hücre aynı sayıda sayı taşımalı.
+TABLO_BOL_HUCRE_ASGARI = 2
+# Bir hücrede bu kadar <br> parçası tablo değil OCR yineleme döngüsüdür
+# (ölçülen döngü 250-290 parça; gerçek sıkışmış satırda en çok 6).
+TABLO_DONGU_PARCA = 50
+_TABLO_KAYIT_KARAKTER = 160
+
+
+@dataclass
+class TabloKaydi:
+    """Kaynak sayfayla karşılaştırılması gereken tablo satırı (OCR raporunun
+    şüpheli kaydı biçiminde)."""
+    satir: int               # Markdown satır numarası (1 tabanlı)
+    tur: str                 # "tabloya_bak"
+    once: str
+    sonra: str = ""
+
+
+def _hucre_parcalari(h: str) -> List[str]:
+    """Hücrenin alt alta değerleri: <br> ile ya da tek matematikte ortam
+    dışı "\\\\" ile ("$0,1 \\\\ 0,2$") ayrılmış parçalar."""
+    if not h:
+        return []
+    m = _HUCRE_MATEMATIK_RE.match(h)
+    if m and "\\\\" in m.group(1) and "\\begin" not in m.group(1):
+        return ["$%s$" % x.strip() for x in m.group(1).split("\\\\") if x.strip()]
+    parca = _HUCRE_BR_RE.split(h)
+    while len(parca) > 1 and not parca[-1]:
+        parca.pop()
+    return parca
+
+
+def _sayi_parcasi_mi(p: str) -> bool:
+    return bool(_SAYI_PARCASI_RE.match(re.sub(r"[*_`$\\]", "", p).strip()))
+
+
+def _kirilmis_metin_mi(parca: List[str]) -> bool:
+    """Parçalar ayrı değerler değil, satırlara kırılmış tek metin mi
+    ("Керосин" / "(85,7% C," / "14,3% H)")?"""
+    return any(once.rstrip().endswith(("-", ",")) or p[:1] == "(" or p[:1].islower()
+               for once, p in zip(parca, parca[1:]))
+
+
+def _satir_bol(hucreler: List[str]) -> Tuple[Optional[List[List[str]]], bool]:
+    """(bölünmüş satırlar ya da None, şüpheli mi).
+
+    Güvenli bölme: sayı taşıyan çok parçalı hücrelerin hepsi aynı k sayıda
+    parça taşır; öteki dolu hücreler ya aynı k parçalı ayrı değerlerdir ya da
+    ilk sütundaki satır etiketidir (etiket ilk satırda kalır, altındaki
+    satırlarda boştur). Herhangi biri uymazsa satıra dokunulmaz: değerin
+    hangi satıra ait olduğu bilinemez.
+    """
+    parcalar = [_hucre_parcalari(h) for h in hucreler]
+    if max(map(len, parcalar), default=0) >= TABLO_DONGU_PARCA:
+        return None, True
+    sayili = [i for i, p in enumerate(parcalar)
+              if len(p) >= 2 and all(map(_sayi_parcasi_mi, p))]
+    if len(sayili) < TABLO_BOL_HUCRE_ASGARI:
+        return None, False
+    k = len(parcalar[sayili[0]])
+    etiket = None
+    for i, p in enumerate(parcalar):
+        if not p or (len(p) == k and (i in sayili or not _kirilmis_metin_mi(p))):
+            continue
+        if i == 0 and not any(map(_sayi_parcasi_mi, p)):
+            etiket = hucreler[0]
+            continue
+        return None, True
+    satirlar = [[p[r] if p else "" for p in
+                 ([[]] + parcalar[1:] if etiket is not None else parcalar)]
+                for r in range(k)]
+    if etiket is not None:
+        satirlar[0][0] = etiket
+    return satirlar, False
+
+
+def tablo_satirlarini_bol(markdown: str) -> Tuple[str, int, List[TabloKaydi]]:
+    """OCR'ın tek satıra sıkıştırdığı tablo satırlarını böl.
+
+    Ham Markdown üzerinde, <br> silinmeden ÖNCE çağrılır. Dönüş: (metin,
+    bölünen satır sayısı, bölünemeyen şüpheli satırların kayıtları). Başlık
+    ve ayraç satırına, kod çitine dokunulmaz; hücre metni değişmez.
+    """
+    if "<br" not in markdown.lower() and "|" not in markdown:
+        return markdown, 0, []
+    out: List[str] = []
+    kayitlar: List[TabloKaydi] = []
+    bolunen = 0
+    cit = False
+    sira = -1                       # tablo içindeki satır sırası
+    for no, s in enumerate(markdown.split("\n"), 1):
+        if _CIT_RE.match(s):
+            cit = not cit
+        if cit or not _TABLO_RE.match(s):
+            sira = -1
+            out.append(s)
+            continue
+        sira += 1
+        if sira == 0 or _ayrac_mi(s) or ("<br" not in s.lower() and "\\\\" not in s):
+            out.append(s)
+            continue
+        satirlar, supheli = _satir_bol(_hucreler(s))
+        if satirlar is None:
+            out.append(s)
+            if supheli:
+                kayitlar.append(TabloKaydi(
+                    no, "tabloya_bak",
+                    re.sub(r"\s{2,}", " ", s.strip())[:_TABLO_KAYIT_KARAKTER]))
+            continue
+        bolunen += 1
+        out.extend(_satir_yaz(h) for h in satirlar)
+    return "\n".join(out), bolunen, kayitlar
+
 
 def onar_ayrintili(markdown: str) -> Tuple[str, Dict[str, int], List[Dict[str, str]]]:
     """(onarılmış metin, sayım sözlüğü, değişiklik listesi).

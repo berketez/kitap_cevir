@@ -125,6 +125,8 @@ from config.defaults import (  # noqa: F401 — yamalanabilir yeniden dışa akt
     DEFAULT_RETRY_BASE_DELAY_S,
     DEFAULT_RETRY_COUNT,
     ENGINE_CHECK_HTTP_TIMEOUT_S,
+    MT_HTTP_SERVER_ERROR_MAX_ITEMS,
+    MT_HTTP_TIMEOUT_MAX_ITEMS,
     MT_MODEL_LOAD_TIMEOUT_S,
     MT_THINK_ALLOWANCE_BASE_TOKENS,
     MT_THINK_ALLOWANCE_CAP_TOKENS,
@@ -220,29 +222,6 @@ _sleep = time.sleep
 
 # Hata ayrıntısından iletiye alınan en çok karakter (ileti tek satır kalsın).
 _DETAIL_MAX_CHARS = 300
-
-# 2026-09-29 (F4-05): sunucu AYAKTA ama art arda bu kadar parçada (yeniden
-# denemeler tükendikten sonra) HTTP hatası döndürdüyse devre açılır
-# (MSG_SERVER_FAILING). Tek paragrafa özgü kalıcı 500 (o girdide çöken model
-# çalıştırıcısı) öğe hatasıdır; bitişik birkaç "zehirli" paragraf koşuyu
-# durdurmaz. Bağlantı düzeyi sayaç (MT_HTTP_CIRCUIT_MAX_FAILURES) ayrıdır.
-# Yamalanabilir (çağrı anında ``backends.MT_HTTP_SERVER_ERROR_MAX_ITEMS``).
-# NOT: config/defaults.py'ye taşınmalı (bu dalgada dondurulmuş dosya).
-MT_HTTP_SERVER_ERROR_MAX_ITEMS = 5
-
-# Sunucu bağlantıyı kabul edip hiç yanıt vermiyor (çalıştırıcı asılı kaldı) ya
-# da model her istekte zaman aşımını aşacak kadar yavaş: art arda bu kadar
-# üretim isteği zaman aşımına uğrarsa devre açılır (MSG_SERVER_TIMEOUTS; koşu
-# "model kullanılamıyor" ile biter, kaldığı yerden devam edilebilir). Araya
-# giren başarılı yanıt sayacı sıfırlar. Değer, TEK bir paragrafın en kötü
-# durumda art arda gönderdiği istekten (toplu geçişte 1 + kurtarma zincirinin
-# varsayılan bütçesi 6, latex_pipeline.yerel_kurtarma.KURTARMA_DENEME_BUTCESI)
-# büyük seçildi: sağlıklı sunucuda zaman aşımına uğrayan tek uzun paragraf
-# devreyi tek başına açamaz. Akışlı istekte veri gelmişse (model düşünüyor ya
-# da yazıyor) zaman aşımı sayılmaz: o durumu düşünme bekçisi yönetir.
-# Yamalanabilir (çağrı anında ``backends.MT_HTTP_TIMEOUT_MAX_ITEMS``).
-# NOT: config/defaults.py'ye taşınmalı (bu dalgada başka düzeltmenin dosyası).
-MT_HTTP_TIMEOUT_MAX_ITEMS = 8
 
 
 # ---------------------------------------------------------------------------

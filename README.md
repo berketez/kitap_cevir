@@ -24,14 +24,14 @@ Genel amaçlı çeviri araçları akademik kitabı bozar: LaTeX komutlarını ç
 
 *In English: Kitapçevir is a macOS (Apple Silicon) app that translates academic and technical books (PDF/EPUB) into Turkish and typesets the result with XeLaTeX, keeping equations, figures, tables, footnotes and cross-references intact.*
 
-> **Durum:** Sürüm 1.1.1. Proje bakım modunda: yalnız hata düzeltmeleri.
+> **Durum:** Sürüm 1.1.2. Geliştirme tamamlandı; yeni özellik planlanmıyor.
 
 ## Öne çıkanlar
 
 - **İki çeviri yolu.** "PDF'den TeX çıkar" ile çeviriyi siz ya da bir yapay zekâ asistanı (ör. Claude Code) yaparsınız, "Yerel model ile çevir" ile bilgisayarınızdaki model çevirir. İkisinde de dizgi ve denetim aynıdır.
 - **Altı kaynak dil.** İngilizce, Almanca, Rusça, Fransızca, İspanyolca, İtalyanca. Hedef dil her zaman Türkçe.
 - **Kayıpsız çeviri.** Hiçbir cümle, dipnot, tablo hücresi ya da altyazı bilerek atlanmaz. Yalnız sayfalama artıkları (sayfa numarası, sızmış üst bilgi, devam eden tablonun yinelenen başlığı) silinir ve sayılır. Kalite denetiminin kayıpsızlık bölümü, kanıtı bulunan her içerik kaybını ya da eklenen içeriği konumuyla `qc_report.txt`'e yazar.
-- **Kaynak PDF'den onarım.** PDF çıkarımının (Marker) düşürdüğü kalın/italik vurgu, çerçeveli kutular, dipnot numaraları, bölünmüş paragraf ve tablolar, kesintili numaralı listeler ve dar bağlantılar kaynak PDF'nin metin ve çizim katmanından geri getirilir.
+- **Kaynak PDF'den onarım.** PDF çıkarımının (Marker) düşürdüğü kalın/italik vurgu (kod bloklarındakiler dahil), çerçeveli kutular (zemin ve çizgi rengiyle), dipnot numaraları, bölünmüş paragraf ve tablolar, kesintili numaralı listeler ve dar bağlantılar kaynak PDF'nin metin ve çizim katmanından geri getirilir. Taranmış sayfalar macOS'un metin tanımasıyla ikinci kez okunur.
 - **Kitap sözlüğü.** Her kitap kendi terim sözlüğünü (`glossary_shared.tsv`) kaynak dilde tutar; terim tutarlılığı bu sözlükle denetlenir.
 - **Kalite denetimi.** Çevrilmeden kalan cümle, bozulan formül, kayan numara, eksik dipnot ve yapı farkları raporlanır; derleme günlüğünden TeX hataları ve eksik glifler okunur.
 - **Yerel ve çevrim dışı.** Yerel model yolunda metin internete gönderilmez. Önerilen model Hy-MT2 7B; `models/` klasöründeki MLX ve GGUF modelleri, Ollama, LM Studio ve OpenAI uyumlu yerel sunucular da seçilebilir.
@@ -39,7 +39,7 @@ Genel amaçlı çeviri araçları akademik kitabı bozar: LaTeX komutlarını ç
 
 ## İndir ve kur
 
-1. [Releases](https://github.com/berketez/kitap_cevir/releases/latest) sayfasından `Kitapcevir-1.1.1.dmg`'yi indirin, açın ve **Kitapçevir**'i **Uygulamalar** klasörüne sürükleyin.
+1. [Releases](https://github.com/berketez/kitap_cevir/releases/latest) sayfasından `Kitapcevir-1.1.2.dmg`'yi indirin, açın ve **Kitapçevir**'i **Uygulamalar** klasörüne sürükleyin.
 2. Uygulama imzasızdır. İlk açılışta Finder'da uygulamaya sağ tıklayıp **Aç**'ı seçin. macOS 15 ve sonrasında gerekirse **Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç**.
 3. Uygulamanın içindeki **kurulum sihirbazı** Mac'inizi denetler, lisansları gösterip onaylatır ve seçtiğiniz bileşenleri yayıncılarının sunucularından indirir. Zorunlu kurulum (Hafif TeX ile) yaklaşık 3,8 GB indirir, diskte 5 GB yer kaplar. Hy-MT2 7B çeviri modeli isteğe bağlıdır (yaklaşık 16 GB).
 
@@ -149,10 +149,10 @@ Testler çeviri modeli gerektirmez: `pip install pytest && python -m pytest -q`.
 
 - Yalnız macOS + Apple Silicon.
 - "Yerel model ile çevir" yolunun çıktısı gözden geçirilmemiş makine çevirisidir. Kalite seçilen modele bağlıdır ve TeX yolundaki dikkatli çeviriden belirgin biçimde düşüktür.
-- Kayıpsızlık denetimi, cümleye katılan bazı parantez içi açıklamaları kayıp sayabilir; rapordaki satırı kaynağıyla karşılaştırın.
+- Kayıpsızlık denetimi içeriği kanıtla arar: iz bırakmayan bir kayıp gözden kaçabilir, cümleye başka sözcüklerle katılan bir parantez içi açıklama seyrek olarak kayıp görünebilir. Rapordaki satırı kaynağıyla karşılaştırın.
 - Hy-MT2 7B'nin tam sürümü en az 32 GB bellek ister. 16–24 GB'lık Mac için önerilen 8 bit sürümün tam sürüme göre kalitesi ölçülmedi.
-- Kaynak PDF'den onarımlar metin katmanı gerektirir; taranmış PDF'lerde yapılamaz.
-- Gerçek kod bloklarında (düzyazı olmayan) kalın/italik vurgu gösterilmez; çerçeveli kutular tek tip (gri) basılır.
+- Kaynak PDF'den onarımların çoğu metin katmanı gerektirir. Taranmış sayfalarda (kitabın yalnız bir bölümü taranmışsa o sayfalarda) metin macOS'un metin tanımasıyla ikinci kez okunur: çıkarımın düşürdüğü düzyazı geri konur, dikey çizgili tablolarda tek satıra sıkışmış satırlar sayfadaki yerlerine göre açılır. Yerine konamayan metin, denklem numarası, altyazı, tablo ve okumaların ayrıştığı tablo hücreleri kitap klasöründeki `sayfa_denetimi.json`'da sayfa numarasıyla listelenir. Formüllerin içeriği bu denetime girmez, dikey çizgisi olmayan tablo açılmaz, cümle içinden düşen kısa sözcük gözden kaçabilir.
+- Kod bloğunda yalnız renkle ayrılan sözdizimi gösterilmez; kalın ve italik, metin katmanı olan PDF'lerde kaynaktan alınır.
 
 ## Telif notu
 

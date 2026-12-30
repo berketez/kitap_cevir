@@ -35,7 +35,9 @@ Akış (2026-09-28, düşünme bütçesi testleri): parçalar TEK TEK yazılır 
 durur. ``FakeRequest.stream_chunks`` gönderilebilen parça sayısını,
 ``stream_closed_early`` istemcinin akışı erken kapattığını kaydeder
 (sunucu tarafında "istek hemen kesildi" kanıtı). Parçalar içeriği birebir
-korur (boşluklar dahil; birleşim = tam içerik).
+korur (boşluklar dahil; birleşim = tam içerik). ``stream_hold_after`` verilirse
+sunucu o kadar parçadan sonra durup istemcinin bağlantıyı kapatmasını bekler
+(en çok ``STREAM_HOLD_TIMEOUT_S``): erken kesme, makine yükünden bağımsız sınanır.
 - ``flavor="lmstudio"``: openai rotaları + ``GET /api/v1/models`` (LM Studio
   0.4 REST) + ``GET /api/v0/models`` (eski REST). ``jit=False`` iken
   ``/v1/models`` yalnız yüklü modelleri listeler ve yüklü olmayan modele
@@ -58,6 +60,8 @@ import hashlib
 import inspect
 import json
 import re
+import select
+import socket
 import threading
 import time
 from dataclasses import dataclass
@@ -79,6 +83,8 @@ __all__ = [
 ]
 
 FLAVORS = ("ollama", "openai", "lmstudio")
+# stream_hold_after: istemcinin bağlantıyı kapatması en çok bu kadar beklenir.
+STREAM_HOLD_TIMEOUT_S = 60.0
 REPLY_PREFIX = "ÇEVRİLDİ: "
 THINK_BLOCK = "<think>\nBu metni Türkçeye çevirmeliyim.\n</think>\n\n"
 THINKING_TEXT = "Bu metni Türkçeye çevirmeliyim."
@@ -241,6 +247,7 @@ class FakeLLMServer:
                  reject_body_keys: Iterable[str] = (), content_none: bool = False,
                  jit: bool = True, strict_model: bool = True,
                  stream_chunk_delay_s: float = 0.0, reasoning_field: str = "reasoning_content",
+                 stream_hold_after: Optional[int] = None,
                  native_chat: bool = False, reject_reasoning: bool = False,
                  props_n_ctx: Optional[int] = None,
                  host: str = "127.0.0.1", start: bool = True):
@@ -262,6 +269,7 @@ class FakeLLMServer:
         self.jit = jit
         self.strict_model = strict_model
         self.stream_chunk_delay_s = stream_chunk_delay_s
+        self.stream_hold_after = stream_hold_after
         self.reasoning_field = reasoning_field
         # G2b-1 önerisi: LM Studio yerel REST POST /api/v1/chat (varsayılan KAPALI;
         # açılırsa reasoning "off" isteyen düşünen modeller bu uca geçer).
@@ -540,6 +548,11 @@ def _make_handler(server: FakeLLMServer):
             if self.command != "HEAD":
                 self.wfile.write(data)
 
+        def _client_closed(self) -> bool:
+            """İstemci bağlantıyı STREAM_HOLD_TIMEOUT_S içinde kapattı mı?"""
+            ready, _, _ = select.select([self.connection], [], [], STREAM_HOLD_TIMEOUT_S)
+            return bool(ready) and self.connection.recv(1, socket.MSG_PEEK) == b""
+
         def _send_stream(self, lines: List[bytes], content_type: str) -> None:
             """Akışı parça parça yaz (Content-Length yok; HTTP/1.0 bağlantı sonu).
 
@@ -554,7 +567,9 @@ def _make_handler(server: FakeLLMServer):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             try:
-                for line in lines:
+                for index, line in enumerate(lines):
+                    if index == self.srv.stream_hold_after and self._client_closed():
+                        break
                     self.wfile.write(line)
                     self.wfile.flush()
                     if rec is not None:

@@ -3,7 +3,7 @@
 
 Tek komut (proje kökünden; sürüm makinesi, Xcode Komut Satırı Araçları gerekli)::
 
-    ./venv/bin/python packaging/surum/surum_cikar.py --surum 1.1.1 \\
+    ./venv/bin/python packaging/surum/surum_cikar.py --surum 1.1.2 \\
         --kaynak <commit|etiket|HEAD|calisma-agaci> --lisans-kabul pdf
 
 Adımlar:

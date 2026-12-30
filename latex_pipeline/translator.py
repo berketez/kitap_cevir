@@ -41,7 +41,7 @@ from latex_pipeline.config import PipelineConfig
 # LatexTranslator MT ÇIKTISINI temizler (Yol B) — tam liste doğrudur
 # ("Çeviri/Çevirmen notu" MT-only kalıpları dahil; A-1, 2026-07-27).
 from latex_pipeline.patterns import ALL_PROMPT_LEAK_PATTERNS as PROMPT_LEAK_PATTERNS
-from latex_pipeline.kutu_onarim import ORTAM as _KUTU_ORTAMI
+from latex_pipeline.kutu_onarim import SATIR_DESENI as _KUTU_SATIRI
 # B1 (2026-11-11): modelden bağımsız kurtarma ve Türkçe dizgi yardımcıları.
 from latex_pipeline import yerel_display as _display
 from latex_pipeline import yerel_dizgi as _dizgi
@@ -244,6 +244,10 @@ def _heading_keeps_source_words(source: str, result: str) -> bool:
     return len(kept) >= _SHORT_HEADING_MIN_KEPT
 
 
+# İyelik ve kısaltma kuyruğu ("Newton's", "Don't"); "D'Alembert" değil.
+_CONTRACTION_TAIL_RE = re.compile(r"(?<=[^\W\d_])['’](?:S|T|D|M|Ll|Re|Ve)(?![^\W\d_])")
+
+
 def _smart_title_case(text: str) -> str:
     """ALL-CAPS metni title case'e cevir, kisaltmalari koru.
 
@@ -258,8 +262,10 @@ def _smart_title_case(text: str) -> str:
         if word.upper() in _KNOWN_ACRONYMS or _looks_like_acronym(word):
             result.append(word.upper())
         else:
-            # str.title() hyphen-aware: "SOLID-PROPELLANT" -> "Solid-Propellant"
-            result.append(word.title())
+            # str.title() hyphen-aware: "SOLID-PROPELLANT" -> "Solid-Propellant";
+            # kesme işaretinden sonrasını da büyütür ("NEWTON'S" -> "Newton'S").
+            result.append(_CONTRACTION_TAIL_RE.sub(
+                lambda m: m.group(0).lower(), word.title()))
     return " ".join(result)
 
 
@@ -424,6 +430,10 @@ class TranslationStats:
     # bitiştirildi; tek başına bağlaç paragrafı tablodan çevrildi; çok
     # display'li bağlam grubu tek display'li alt gruplara bölündü;
     capital_i_fixed: int = 0
+    # Cümle başında küçük kalıp büyütülen harf ve çeviride cümlenin içine kayıp
+    # başa alınan şekil/tablo etiketi.
+    sentence_case_fixed: int = 0
+    caption_labels_moved: int = 0
     math_suffix_attached: int = 0
     connective_table_used: int = 0
     context_groups_split: int = 0
@@ -459,8 +469,9 @@ class TranslationStats:
     display_punct_merged: int = 0
     display_suffix_attached: int = 0
     # C1 (2026-11-11, dalga C; okuma bulgusu B-1): gövde yazılmadan önce
-    # display'den sonra satır başında kalan kesme işaretli ek display'in
-    # sonuna metin kipinde alındı ("\text{'tür.}") / tek başına noktalama
+    # display'den sonra satır başında kalan kesme işaretli ek giderildi
+    # (taşıyıcı ad "ifadesini", düşen bildirme eki ya da emin olunmayan
+    # ekte display'in sonunda "\text{'ydı}") / tek başına noktalama
     # display'in sonuna alındı (display_punct_moved'a eklenir) / display'in
     # başka noktalaması çevirininkiyle değişti / alınamadı (kapanışı
     # bulunamayan display; beklenmez).
@@ -1237,7 +1248,7 @@ _LIST_ENV_RE = re.compile(
     # kendi başına durduğu için modele hiç gitmez (eskiden
     # "\begin{kckutu}" satırı modele gidiyor, model öne/arkaya metin
     # ekleyebiliyordu).
-    r"|\\(?:begin|end)\{" + _KUTU_ORTAMI + r"\}"
+    r"|" + _KUTU_SATIRI
 )
 
 # Titlepage: the ENTIRE block should be stashed so that brace structure
@@ -3169,8 +3180,41 @@ class LatexTranslator:
     def kitap_sozlugu_ata(self, sozluk) -> None:
         """Kitap sözlüğünü bağla (yüklüyse çevirmene de; G2c, KARAR 25)."""
         self.kitap_sozlugu = sozluk
+        # Sözlüğe göre süzülen önbellekler (başlık sözlüğü, yanlış karşılık
+        # listesi) yeni sözlükle yeniden kurulur.
+        self._kitap_secimleri_cache = None
+        self._wrong_alt_cache = None
         if getattr(self, "_translator", None) is not None:
             self._translator.kitap_sozlugu = sozluk
+
+    def _kitap_secimleri(self):
+        """Kitap sözlüğünün seçtiği karşılıklar (``KarsilikSecimleri``);
+        sözlük yoksa None. Genel sözlüklerin (başlık sözlüğü, curated yanlış
+        karşılıkları) kitabın seçimiyle çelişen kuralları uygulanmaz."""
+        from latex_pipeline.kitap_sozlugu import KarsilikSecimleri, KitapSozlugu
+
+        sozluk = getattr(self, "kitap_sozlugu", None)
+        if not isinstance(sozluk, KitapSozlugu) or not len(sozluk):
+            return None
+        onbellek = getattr(self, "_kitap_secimleri_cache", None)
+        if not isinstance(onbellek, tuple) or onbellek[0] is not sozluk:
+            secimler = KarsilikSecimleri(sozluk)
+            basliklar = {
+                en: tr for en, tr in self._HEADING_GLOSSARY.items()
+                if not (secimler.celisir_mi(en, tr)
+                        or secimler.alt_terimi_celisir_mi(en, tr))}
+            onbellek = (sozluk, secimler, basliklar)
+            self._kitap_secimleri_cache = onbellek
+        return onbellek[1]
+
+    def _baslik_sozlugu(self) -> Dict[str, str]:
+        """Başlık ve tablo hücresinde kullanılan genel başlık sözlüğü, kitap
+        sözlüğüyle çelişen girişleri çıkarılmış olarak. Çelişen terim modele
+        gider; istemde kitabın karşılığını görür, başlık gövdeyle aynı terimi
+        kullanır."""
+        if LatexTranslator._kitap_secimleri(self) is None:
+            return self._HEADING_GLOSSARY
+        return self._kitap_secimleri_cache[2]
 
     def kitap_sozlugu_hazirla(self, latex_body: str, kitap_klasoru):
         """Kitap sözlüğünü hazırla ve bağla (G2c, KARAR 25).
@@ -3519,6 +3563,16 @@ class LatexTranslator:
         #     sonraki satır kesme işaretli ekle ya da noktalamayla
         #     başlamasın (ek ve noktalama display'in sonuna alınır).
         body = self._settle_display_tails(body)
+
+        # 5a2. Başlıkta Türkçe büyük İ / I ("Özgül Impuls" → "Özgül İmpuls"):
+        #      karar, sözcüğün gövdedeki küçük harfli yazımına dayanır.
+        if getattr(self, "target_lang", "tr") == "tr":
+            body, _n_i = _dizgi.baslik_buyuk_i_onar(
+                body, latex_body, glued_turkish_suffix)
+            if _n_i:
+                self._bump_stat_by("capital_i_fixed", _n_i)
+                logger.info("Başlıkta %d sözcüğün büyük İ / I harfi "
+                            "gövdedeki yazıma göre düzeltildi.", _n_i)
 
         # 5b. C1 (2026-11-11, dalga C; B-7): özgün dilde bırakılan parçada
         #     açılmış vurgu kabuğu geri yazılır (\\textit{i.e.}): çevrilemeyen
@@ -4641,7 +4695,7 @@ class LatexTranslator:
             return text
         result = text
         terms = sorted(
-            self._HEADING_GLOSSARY.items(),
+            LatexTranslator._baslik_sozlugu(self).items(),
             key=lambda kv: len(kv[0]), reverse=True,
         )
         for en, tr in terms:
@@ -4734,7 +4788,7 @@ class LatexTranslator:
         #    2026-09-28 (K5): sözlük EN->TR; İngilizce dışı kaynakta atlanır.
         for lookup_text in ([text_for_lookup, text_clean]
                             if self._source_is_english() else []):
-            for en, tr in self._HEADING_GLOSSARY.items():
+            for en, tr in LatexTranslator._baslik_sozlugu(self).items():
                 if lookup_text.strip().lower() == en.lower():
                     logger.info("Heading glossary hit: '%s' -> '%s'", text_clean, tr)
                     return self._sanitize_heading_artifacts(tr)
@@ -4846,6 +4900,12 @@ class LatexTranslator:
                 # düzelt (substring değil; 'Section' 'Sectional'ı bozmaz).
                 result = self._apply_heading_glossary_wb(result)
                 result = self._turkish_title_case(result.strip())
+                if getattr(self, "target_lang", "tr") == "tr":
+                    # Paragraf yolundaki ünlü uyumu kuralı ("Ikinci" →
+                    # "İkinci") başlığa uğramıyordu.
+                    result, _n_i = _dizgi.noktasiz_buyuk_i_onar(
+                        result, text_clean)
+                    self._bump_stat_by("capital_i_fixed", _n_i)
                 return self._sanitize_heading_artifacts(result)
 
             # MT başarısız (echo/İngilizce/yarım). Kelime-sınırlı glossary
@@ -4898,6 +4958,8 @@ class LatexTranslator:
 
     def _translate_structured(self, body: str) -> str:
         """Translate inner text of headings and captions."""
+        # Gövde başlıklarının bu koşudaki çevirileri (içindekiler hücreleri).
+        self._heading_translations: Dict[Tuple[str, ...], str] = {}
 
         def _translate_heading(match: re.Match) -> str:
             cmd = match.group(1)       # e.g. \section*
@@ -4944,6 +5006,11 @@ class LatexTranslator:
 
             # Use heading-specific translation (glossary + MT)
             translated = self._translate_heading_text(title_text)
+            if translated.strip() != title_text:
+                # İçindekiler tablosu aynı başlığı buradan alır.
+                self._heading_translations[
+                    _heading_echo_key(title_text, drop_articles=False)
+                ] = translated.strip()
             return f"{cmd}{opt_out}{{{num_prefix}{translated}}}"
 
         # NOT (F18): Basliklar TEKLI yolda kalir — _translate_heading_text
@@ -4974,6 +5041,9 @@ class LatexTranslator:
             _cap_translated = self._translate_lines_preserving_placeholders_batch(
                 _cap_inners,
             )
+            _cap_translated = [
+                self._caption_label_first(src, out)
+                for src, out in zip(_cap_inners, _cap_translated)]
             _cap_iter = iter(range(len(caption_matches)))
 
             def _caption_repl(m: re.Match) -> str:
@@ -5664,8 +5734,15 @@ class LatexTranslator:
             return self._translate_cell_mt(cell_text, trimmed, leading,
                                            trailing)
 
+        # 0. İçindekiler satırı ("6.5 Summary … 85"): gövdedeki aynı başlığın
+        #    çevirisi (içindekiler ile bölüm başlığı aynı adı taşır).
+        from_heading = self._toc_cell_from_heading(trimmed)
+        if from_heading is not None:
+            return leading + from_heading + trailing
+
         # 1. Exact match in heading glossary
-        for en, tr in self._HEADING_GLOSSARY.items():
+        baslik_sozlugu = LatexTranslator._baslik_sozlugu(self)
+        for en, tr in baslik_sozlugu.items():
             if trimmed.lower() == en.lower():
                 logger.debug("Tabular cell glossary hit: %r -> %r", trimmed, tr)
                 return leading + tr + trailing
@@ -5675,7 +5752,7 @@ class LatexTranslator:
         if num_match:
             num_prefix = num_match.group(1)
             title_part = num_match.group(2).strip()
-            for en, tr in self._HEADING_GLOSSARY.items():
+            for en, tr in baslik_sozlugu.items():
                 if title_part.lower() == en.lower():
                     logger.debug(
                         "Tabular numbered cell glossary hit: %r -> %r",
@@ -5689,7 +5766,7 @@ class LatexTranslator:
         #    'Proof'⊂'Proofreading' -> 'İspatreading' gibi sözcük içi
         #    eşleşme üretiyordu (ikinci başlık otoritesi tutarsızlığı).
         matches: List[tuple] = []
-        for en, tr in self._HEADING_GLOSSARY.items():
+        for en, tr in baslik_sozlugu.items():
             if len(en) >= 4 and re.search(
                 r"\b" + re.escape(en) + r"\b", trimmed, re.IGNORECASE
             ):
@@ -5728,10 +5805,22 @@ class LatexTranslator:
                 # _SINGLE_WORD_FALLBACK while preserving Turkish words and
                 # punctuation.
                 result = self._sweep_single_word_fallbacks(result)
-                logger.debug(
-                    "Tabular cell partial glossary: %r -> %r", trimmed, result,
-                )
-                return leading + result + trailing
+                # Sözlük hücrenin yalnız bir bölümünü karşılıyorsa sonuç
+                # yarım karışımdır ("Özet ve practical considerations"):
+                # yazılmaz, hücre gövde başlığından ya da modelden çevrilir.
+                # Edatla bağlanan parçalarda Türkçe sıra tersinir ("Summary of
+                # Results" -> "Sonuçların Özeti"): yama yazılmaz.
+                if (not self._joined_by_preposition(trimmed, matches)
+                        and self._partial_glossary_is_complete(
+                            trimmed, result, matches)):
+                    logger.debug(
+                        "Tabular cell partial glossary: %r -> %r",
+                        trimmed, result,
+                    )
+                    return leading + result + trailing
+                from_heading = self._toc_cell_from_heading(trimmed, whole=True)
+                if from_heading is not None:
+                    return leading + from_heading + trailing
 
         # 3.5 FAZ F1 / B20: no partial glossary match, but the cell is already
         # partially Turkish. A common case is tabular TOC cells whose long
@@ -5750,6 +5839,64 @@ class LatexTranslator:
 
         # 4. MT fallback (preserves original behaviour)
         return self._translate_cell_mt(cell_text, trimmed, leading, trailing)
+
+    # İçindekiler hücresinin sonundaki sayfa numarası (önünde boşluk ya da
+    # nokta dizisi): "Introduction 37", "Orbits . . . 52".
+    _TOC_CELL_PAGE_RE = re.compile(r"[\s.…]*\s\d{1,4}\Z")
+
+    def _toc_cell_from_heading(self, trimmed: str,
+                               whole: bool = False) -> Optional[str]:
+        """İçindekiler hücresinin gövde başlığından gelen çevirisi ya da None.
+
+        Hücre "numara başlık sayfa" biçimindedir (numara ya da sayfa olabilir);
+        ikisi de yoksa yalnız *whole* True iken bakılır (sıradan tablonun kısa
+        hücresi başlık gibi büyük harfle yazılmasın). Numara ve sayfa aynen
+        kalır."""
+        known = getattr(self, "_heading_translations", None)
+        if not known:
+            return None
+        head = tail = ""
+        title = trimmed
+        m = self._TABULAR_NUMBERED_PREFIX_RE.match(title)
+        if m:
+            head, title = title[:m.start(2)], m.group(2)
+        m = self._TOC_CELL_PAGE_RE.search(title)
+        if m:
+            title, tail = title[:m.start()], m.group(0)
+        if not (head or tail or whole):
+            return None
+        key = _heading_echo_key(title, drop_articles=False)
+        tr = known.get(key) if key else None
+        return None if tr is None else head + tr + tail
+
+    _EN_PREPOSITION_RE = re.compile(
+        r"\b(?:of|for|to|in|on|at|by|with|from|into|through|between|under|"
+        r"over|via|as|during|within|without|against|across|along)\b",
+        re.IGNORECASE)
+
+    @classmethod
+    def _joined_by_preposition(cls, source: str, matches: List[tuple]) -> bool:
+        """Sözlük terimleri çıkınca hücrede İngilizce edat kalıyor mu? Terimin
+        kendi edatı ("First Law of Thermodynamics") sayılmaz."""
+        rest = source
+        for en, _tr, _n in matches:
+            rest = re.sub(r"\b" + re.escape(en) + r"\b", " | ", rest,
+                          count=1, flags=re.IGNORECASE)
+        return bool(cls._EN_PREPOSITION_RE.search(rest))
+
+    def _partial_glossary_is_complete(self, source: str, result: str,
+                                      matches: List[tuple]) -> bool:
+        """Sözcük sözcük sözlük yaması hücrenin TAMAMINI karşıladı mı?
+
+        Kaynağın hiçbir sözcüğü çıktıda aynen kalmamalı; sözlük karşılığının
+        kendisi olan sözcük ("Film Soğutma", "Mach Sayısı") ve büyük harfli
+        kısaltma sayılmaz. Noktalamaya yapışık kaldığı için silinemeyen
+        İngilizce bağlaç da ("(Giriş to)") yarım işaretidir."""
+        allowed = {w for _en, tr, _n in matches for w in _heading_words(tr, 1)}
+        allowed |= {w.lower() for w in _HEADING_ACRONYM_RE.findall(source)}
+        left = set(_heading_words(source, 1)) & set(_heading_words(result, 1))
+        return not {w for w in left - allowed
+                    if len(w) >= 3 or w in self._TABULAR_CELL_STOP_WORDS}
 
     def _translate_cell_mt(self, cell_text: str, trimmed: str, leading: str,
                            trailing: str) -> str:
@@ -5831,6 +5978,18 @@ class LatexTranslator:
         if len(inner.strip()) < 3:
             return None
         return head + self._translate_cell_checked(inner) + tail
+
+    def _short_word_tr(self, text: str) -> Optional[str]:
+        """Tek başına duran iki harfli yanıt / bağlacın Türkçesi (kapalı
+        tablo, model çağrısı yok; çevrilen parça sayılır) ya da None
+        (:func:`yerel_dizgi.kisa_sozcuk_karsiligi`)."""
+        if getattr(self, "target_lang", "tr") != "tr":
+            return None
+        tr = _dizgi.kisa_sozcuk_karsiligi(text, self._source_code())
+        if tr is not None:
+            self._bump_stat("segments_total")
+            self._bump_stat("segments_translated")
+        return tr
 
     def _translate_cell_checked(self, cell: str) -> str:
         """C1 (2026-11-11, dalga C; okuma bulgusu B-17): hücreyi çevir ve
@@ -5959,9 +6118,16 @@ class LatexTranslator:
                           and getattr(self, "target_lang", "tr") == "tr")
         label_cols = (self._tabular_label_columns(rows)
                       if localize_cells else set())
+        # İçindekiler tablosunda "4.1" bölüm numarasıdır, ondalık değil.
+        plain_rows = [[self._split_cell_rules(c)[1]
+                       for c in _CELL_SEPARATOR_RE.split(r)]
+                      if not re.match(r"\s*(?:\\\\|\\tabularnewline\b)", r) else []
+                      for r in rows]
+        number_cells = (_tablo.icindekiler_numaralari(plain_rows)
+                        if localize_cells else set())
 
         translated_rows: List[str] = []
-        for row_part in rows:
+        for row_no, row_part in enumerate(rows):
             # If this is a \\ or \tabularnewline delimiter, keep as-is
             if re.match(r"^\s*(?:\\\\|\\tabularnewline\b)", row_part):
                 translated_rows.append(row_part)
@@ -5999,6 +6165,25 @@ class LatexTranslator:
                 # düşürüyordu. Baştaki/sondaki kural komutları ayrılır,
                 # yalnız aradaki metin çevrilir, komutlar AYNEN geri eklenir.
                 rule_head, cell, rule_tail = self._split_cell_rules(cell)
+                # İki harfli yanıt / bağlaç ("No", "Ja"): kapalı tablodan;
+                # numara sütununun "No" başlığı yanıt değildir.
+                if (cell.strip().lower() != "no"
+                        or _tablo.no_yanit_mi(plain_rows, row_no, col)):
+                    short = self._short_word_tr(cell)
+                    if short is not None:
+                        self._bump_stat("table_cells_translated")
+                        translated_cells.append(rule_head + short + rule_tail)
+                        continue
+                # FX3 (MT-15 kısmen): yalnız sayıdan oluşan hücre (kural
+                # komutunun ardındaki ilk hücre de: sütun tek biçimde kalır).
+                if (localize_cells and col not in label_cols
+                        and (row_no, col) not in number_cells):
+                    localized = localize_numeric_cell(cell)
+                    if localized is not None:
+                        self._bump_stat("decimal_separators_localized")
+                        translated_cells.append(
+                            rule_head + localized + rule_tail)
+                        continue
                 if rule_head or rule_tail:
                     translated_cells.append(
                         rule_head + self._translate_cell_keep_rules(cell)
@@ -6006,13 +6191,6 @@ class LatexTranslator:
                     continue
                 cell_stripped = cell.strip()
 
-                # FX3 (MT-15 kısmen): yalnız sayıdan oluşan hücre.
-                if localize_cells and col not in label_cols:
-                    localized = localize_numeric_cell(cell)
-                    if localized is not None:
-                        self._bump_stat("decimal_separators_localized")
-                        translated_cells.append(localized)
-                        continue
 
                 # C1 (2026-11-11, dalga C; B-17): vurgu kabuklu hücre
                 # ("\textbf{shape}") ve "nicelik bağlaç birim" başlığı ("ρ
@@ -6246,8 +6424,12 @@ class LatexTranslator:
                             # Nothing left after stash. Parça eklenmez:
                             # eskiden modele gidip sonucu atılıyor ama
                             # "çevrildi" sayılıyordu (kısa hücreyle aynı:
-                            # sayılmaz, satır aynen kalır).
-                            line_list.append((line, None))
+                            # sayılmaz, satır aynen kalır). İki harfli yanıt
+                            # / bağlaç ("No", "Ja") tablodan çevrilir.
+                            short = self._short_word_tr(text)
+                            line_list.append((
+                                line if short is None
+                                else f"{leading}{prefix}{short}", None))
                         else:
                             seg_idx = _add_segment(text)
                             line_list.append((
@@ -6261,7 +6443,9 @@ class LatexTranslator:
                 # Regular text line
                 cleaned = re.sub(r"<<LATEX_\d+>>", "", stripped).strip()
                 if len(cleaned) < 3:
-                    line_list.append((line, None))
+                    short = self._short_word_tr(stripped)
+                    line_list.append((line if short is None
+                                      else leading + short, None))
                     continue
 
                 if "<<LATEX_" not in stripped:
@@ -6301,7 +6485,11 @@ class LatexTranslator:
         # yeniden kurma geçişi onu çevirir — toplu geçiş boş kalır)
         has_groups = any(isinstance(e, tuple) for e in para_entries)
         if not all_segments and not has_groups:
-            return "".join(paragraphs)
+            # Satırlar toplama geçişinden alınır (kısa sözcük orada çevrildi).
+            return "".join(
+                paragraphs[k] if entry is None
+                else "\n".join(line for line, _action in entry)
+                for k, entry in enumerate(para_entries))
 
         # ---- Batch MT pass ----
         translated = (self._execute_batch_translation(all_segments)
@@ -6719,7 +6907,8 @@ class LatexTranslator:
     def _settle_display_tails(self, body: str) -> str:
         """C1 (2026-11-11, dalga C; okuma bulgusu B-1): SON GEÇİŞ — yer
         tutucular geri yazıldıktan sonra display matematiğin ardından satır
-        başında kalan kesme işaretli ek ("'tür.", "’nin …") ve noktalama
+        başında kalan kesme işaretli ek taşıyıcı ada geçer ("'ü verir" →
+        "ifadesini verir"; tek başına bildirme eki "'tür." düşer), noktalama
         ("; burada …") display'in sonuna alınır
         (:func:`yerel_display.display_sonrasi_onar`).
 
@@ -6730,7 +6919,7 @@ class LatexTranslator:
         display'de noktalama da bitişik kalıyordu. Düz metin üzerinde tek
         geçiş her yolun (bağlam grubu, tekli yol, kurtarma) çıktısını
         kapsar; stash'e yan etkisi yoktur. Ek yalnız hedef dil Türkçe iken
-        taşınır. Kayıpsız: harf silinmez / eklenmez, yalnız yeri değişir."""
+        taşınır. Modelin yazdığı sözcüklerin hepsi yerinde kalır."""
         if not isinstance(body, str) or not body:
             return body
         try:
@@ -6741,15 +6930,18 @@ class LatexTranslator:
             logger.warning("Display sonrası ek / noktalama geçişi "
                            "çalışmadı (%s); gövde değişmedi.", exc)
             return body
-        self._bump_stat_by("display_suffix_moved", counts["ek"])
+        suffixes = counts["ek"] + counts["tasiyici"] + counts["bildirme"]
+        self._bump_stat_by("display_suffix_moved", suffixes)
         self._bump_stat_by("display_punct_moved", counts["noktalama"])
         self._bump_stat_by("display_punct_replaced", counts["noktalama_degisti"])
         self._bump_stat_by("display_tail_unfixed", counts["kalan"])
-        if counts["ek"] or counts["noktalama"]:
+        if suffixes or counts["noktalama"]:
             logger.info(
-                "Display sonrası satır başı: %d ek display'in sonuna alındı, "
-                "%d noktalama display'e alındı (%d display'in noktalaması "
-                "çevirininkiyle değişti).", counts["ek"], counts["noktalama"],
+                "Display sonrası satır başı: %d ek taşıyıcı adla yazıldı "
+                "(\"ifadesini …\"), %d bildirme eki düştü, %d ek display'in "
+                "sonuna alındı, %d noktalama display'e alındı (%d display'in "
+                "noktalaması çevirininkiyle değişti).", counts["tasiyici"],
+                counts["bildirme"], counts["ek"], counts["noktalama"],
                 counts["noktalama_degisti"])
         if counts["kalan"]:
             logger.warning(
@@ -7498,7 +7690,9 @@ class LatexTranslator:
                 prefix = item_match.group(1)
                 text = item_match.group(2)
                 if text and not self._is_placeholder_only(text):
-                    translated = self._safe_translate(text)
+                    translated = self._short_word_tr(text)
+                    if translated is None:
+                        translated = self._safe_translate(text)
                     # Preserve leading whitespace
                     leading = line[: len(line) - len(line.lstrip())]
                     result_lines.append(f"{leading}{prefix}{translated}")
@@ -7566,6 +7760,9 @@ class LatexTranslator:
         çevrilmediyse *line* aynen döner (çağıran özdeşlik denetler).
         G2a-1 (2026-10-05): eski "parçalara böl, parçaları çevir" yolu yok.
         """
+        short = self._short_word_tr(line)
+        if short is not None:
+            return short
         # Quick check: anything translatable?
         cleaned = re.sub(r"<<LATEX_\d+>>", "", line).strip()
         if len(cleaned) < 3:
@@ -7644,6 +7841,38 @@ class LatexTranslator:
         if any_translated:
             return "".join(result_parts)
         return line
+
+    # Altyazının başındaki etiket: yer tutucu (varsa ardındaki ":" ya da "."
+    # ile) ve yer tutucunun içeriği "sözcük + numara" ("\\textbf{Tabelle 1.1:}",
+    # "Figure 1.2").
+    _CAPTION_LEAD_RE = re.compile(r"\s*(<<LATEX_(\d+)>>)([ \t]*[:.])?(?=\s*\S)")
+    _CAPTION_LABEL_RE = re.compile(
+        r"\W*(?:\\text(?:bf|it)\s*\{\s*)?[^\W\d_]{2,14}\.?[\s~]*"
+        r"[A-Z]?\d{1,3}(?:[.\-–]\d{1,3})*[a-z]?\W*")
+
+    def _caption_label_first(self, source: str, translated: str) -> str:
+        """Kaynakta başta duran şekil/tablo etiketi çeviride de başta durur.
+
+        Etiket altyazının cümlesine ait değildir; model yer tutucusunu
+        cümlenin içine taşıyabiliyor ("… yoğunluğunun ve <<LATEX_3>> ısı …"
+        diye "Tablo 1.1:" altyazının ortasında basılıyordu). Yalnız etiketin
+        yeri değişir, sözcüklere dokunulmaz."""
+        m = self._CAPTION_LEAD_RE.match(source)
+        stash = getattr(self, "_stash_list", None) or []
+        if (not m or translated.lstrip().startswith(m.group(1))
+                or translated.count(m.group(1)) != 1
+                or int(m.group(2)) >= len(stash)
+                or not self._CAPTION_LABEL_RE.fullmatch(stash[int(m.group(2))])):
+            return translated
+        lead = m.group(1) + (m.group(3) or "")
+        mark = r"[ \t]*[:.]?" if m.group(3) else ""
+        rest = re.sub(r"\s*" + re.escape(m.group(1)) + mark + r"\s*", " ",
+                      translated).strip()
+        rest = re.sub(r"\s+(?=[,;:.!?)])", "", rest)
+        if not rest:
+            return translated
+        self._bump_stat("caption_labels_moved")
+        return f"{lead} {rest}"
 
     def _translate_lines_preserving_placeholders_batch(
         self, lines: List[str],
@@ -8691,7 +8920,7 @@ class LatexTranslator:
         r"|\\(?:begin|end)\{(?:titlepage|center|flushleft|flushright"
         r"|quote|quotation)\}"
         # E (2026-10-06): kaynak PDF kutusu (bkz. _LIST_ENV_RE)
-        r"|\\(?:begin|end)\{" + _KUTU_ORTAMI + r"\}"
+        r"|" + _KUTU_SATIRI +
         r")"
     )
 
@@ -9542,6 +9771,8 @@ class LatexTranslator:
         if self.target_lang == "tr":
             result, n_i = _dizgi.noktasiz_buyuk_i_onar(result, original)
             self._bump_stat_by("capital_i_fixed", n_i)
+            result, n_cb = _dizgi.cumle_basi_buyut(result, original)
+            self._bump_stat_by("sentence_case_fixed", n_cb)
             result, n_ek = _dizgi.matematik_eki_bitistir(
                 result, original, self._is_inline_math_placeholder,
                 glued_turkish_suffix)
@@ -9899,13 +10130,17 @@ class LatexTranslator:
         if cached is not None:
             return cached
         pairs: List[Tuple["re.Pattern[str]", str]] = []
+        # Kitabın seçtiği karşılık yanlış sayılmaz: kitap sözlüğü "nozul"
+        # derken gövdede "lüle"ye çevirmek başlıkla gövdeyi ayırıyordu.
+        secimler = LatexTranslator._kitap_secimleri(self)
         engine = getattr(self, "_glossary_engine", None)
         if engine is not None:
             try:
                 for entry in engine.get_all_terms():
                     alts = getattr(entry, "wrong_alternatives", None) or ()
                     for wrong in alts:
-                        if not wrong:
+                        if not wrong or (secimler is not None
+                                         and secimler.secili_mi(wrong)):
                             continue
                         pairs.append((re.compile(
                             r"\b" + re.escape(wrong) + r"\b", re.IGNORECASE),
@@ -9952,7 +10187,10 @@ class LatexTranslator:
             # ('asiri ogrenmeye' -> 'asiri uyumye') ve cumle basindaki
             # buyuk harf sabit-case ikameyle dusuyordu.
             from latex_pipeline.glossary import _match_case as _mc
+            _secimler = LatexTranslator._kitap_secimleri(self)
             for wrong, correct in self._WRONG_TERMS.items():
+                if _secimler is not None and _secimler.secili_mi(wrong):
+                    continue
                 part = re.sub(
                     r"(?<!\w)" + re.escape(wrong) + r"(?!\w)",
                     lambda m, _c=correct: _mc(m.group(0), _c),

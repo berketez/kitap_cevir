@@ -260,12 +260,14 @@ class TestCokSozcukluAltTerim:
                           "angular rate sensor": ks.NEDEN_CELISKI}
         assert turetilen == {}
 
-    def test_ortak_sozcugu_olmayan_bilesik_kalir(self):
+    def test_ortak_sozcugu_olmayan_bilesik_elenir(self):
+        # Tek uymayan bileşik ve hiçbir kanıt yok: ikisi de girmez.
         girdiler = [_g("heat flux", "ısı akısı"),
                     _g("heat flux density", "termal yoğunluk")]
         kalan, elenen, _t = _calistir(girdiler)
-        assert kalan == {"heat flux density": "termal yoğunluk"}
-        assert elenen == {"heat flux": ks.NEDEN_CELISKI}
+        assert kalan == {}
+        assert elenen == {"heat flux": ks.NEDEN_CELISKI,
+                          "heat flux density": ks.NEDEN_CELISKI}
 
     def test_elle_dogrulanmis_bilesik_elenmez(self):
         girdiler = [_g("angular rate", "dönme oranı"),

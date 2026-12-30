@@ -449,6 +449,11 @@ EUROPEAN_FAMILY_WORDS: FrozenSet[str] = frozenset().union(
 # ---------------------------------------------------------------------------
 # LaTeX temizliği (ölçüm öncesi)
 # ---------------------------------------------------------------------------
+# Ortamın köşeli ayraçlı seçeneği düzyazı değildir ("\\begin{enumerate}[start=3]",
+# "\\begin{kckutu}[zemin=D6DFF7,cizgi=608DC7]"): yalnız "}"ya bitişik olan.
+# Metin taşıyan seçenek (teorem başlığı: "[Newton'un ikinci yasası]") kalır.
+_ENV_OPTION_RE = re.compile(
+    r"(\\begin\{[A-Za-z]+\*?\})\[(?:[!hHtbp]+|[^\]\n]*=[^\]\n]*)\]")
 
 _COMMENT_RE = re.compile(r"(?<!\\)%[^\n]*")
 _VERBATIM_ENV_RE = re.compile(
@@ -628,6 +633,7 @@ def clean_latex_for_detection(text: str) -> str:
     out = _blank_spans(out, [(s, e, True) for s, e in bracket_display_spans(out)])
     out = _PAREN_INLINE_RE.sub(_blank_keep_newlines, out)
     out = _URL_RE.sub(" ", out)
+    out = _ENV_OPTION_RE.sub(r"\1", out)
     out = _NONPROSE_CMD_RE.sub(" ", out)
     out = _CMD_NAME_RE.sub(" ", out)
     return out

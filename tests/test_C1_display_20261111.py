@@ -2,9 +2,10 @@
 matematikten sonra ekle ya da noktalamayla başlayan satır.
 
 Hedef: display'den sonraki satır / paragraf kesme işaretli bir ekle ya da
-'.', ',', ';', ':' ile BAŞLAMAZ; içerik ve anlam kaybolmaz. Ek ve ona
-bitişik noktalama display'in sonuna metin kipinde yazılır
-(``latex_pipeline.yerel_display``).
+'.', ',', ';', ':' ile BAŞLAMAZ; içerik ve anlam kaybolmaz. Durum eki
+taşıyıcı ada geçer ("'ü verir" → "ifadesini verir"), tek başına bildirme eki
+düşer, noktalama display'in sonuna yazılır (``latex_pipeline.yerel_display``;
+24 Aralık 2026'ya dek ek, display'in sonuna metin kipinde yazılıyordu).
 
 Bütün cümleler SENTETİKTİR. Model yok (sahte model, iki profil).
 """
@@ -115,42 +116,42 @@ class TestDisplaySonrasiOnar:
     def _onar(self, metin):
         return yd.display_sonrasi_onar(metin, glued_turkish_suffix)
 
-    @pytest.mark.parametrize("devam, ek, kalan", [
-        ("'dir. Sonraki cümle burada başlar.", "\\text{'dir.}",
-         "Sonraki cümle burada başlar."),
-        ("’nin iki katını alarak sonuç bulunur.", "\\text{’nin}",
-         "iki katını alarak sonuç bulunur."),
-        ("'i verir.", "\\text{'i}", "verir."),
-        ("'ı anımsamak", "\\text{'ı}", "anımsamak"),
-        ("'dir ve bu da kuralı gösterir.", "\\text{'dir}",
-         "ve bu da kuralı gösterir."),
+    @pytest.mark.parametrize("devam, ek, kalan, sayac", [
+        ("'dir. Sonraki cümle burada başlar.", ".",
+         "Sonraki cümle burada başlar.", "bildirme"),
+        ("’nin iki katını alarak sonuç bulunur.", "",
+         "ifadesinin iki katını alarak sonuç bulunur.", "tasiyici"),
+        ("'i verir.", "", "ifadesini verir.", "tasiyici"),
+        ("'ı anımsamak", "", "ifadesini anımsamak", "tasiyici"),
+        ("'dir ve bu da kuralı gösterir.", "",
+         "ve bu da kuralı gösterir.", "bildirme"),
+        # Emin olunmayan ek dizisi: eski biçim.
+        ("'ydı. Sonra değişti.", "\\text{'ydı.}", "Sonra değişti.", "ek"),
     ])
-    def test_ek_displaye_alinir_kalan_harfle_baslar(self, devam, ek, kalan):
+    def test_satir_harfle_baslar(self, devam, ek, kalan, sayac):
         govde = _govde("Giriş cümlesi şöyle olan", D1 + "\n" + devam, "Son paragraf.")
         out, sayim = self._onar(govde)
         assert "r = a - b" + ek + "\n\\]\n" + kalan in out, out
         assert not SATIR_BASI.search(out), out
-        assert _harfler(out.replace("\\text", "")) == _harfler(govde)
-        assert sayim["ek"] == 1 and sayim["kalan"] == 0
+        assert sayim[sayac] == 1 and sayim["kalan"] == 0
         assert yd.display_sonrasi_say(out, glued_turkish_suffix) == 0
 
     def test_yalniz_ekten_olusan_satir_kalmaz(self):
         govde = _govde("Değer şudur", D1 + "\n'dür.", "zaman sabiti ile")
         out, _ = self._onar(govde)
-        assert out == _govde("Değer şudur", "\\[\nr = a - b\\text{'dür.}\n\\]",
+        assert out == _govde("Değer şudur", "\\[\nr = a - b.\n\\]",
                              "zaman sabiti ile")
 
     def test_bos_satirla_ayrilmis_ek_paragrafi(self):
         govde = _govde("Değer şudur", D1, "'dir ve sonra değişmez.")
         out, sayim = self._onar(govde)
-        assert out == _govde("Değer şudur", "\\[\nr = a - b\\text{'dir}\n\\]",
-                             "ve sonra değişmez.")
-        assert sayim["ek"] == 1
+        assert out == _govde("Değer şudur", D1, "ve sonra değişmez.")
+        assert sayim["bildirme"] == 1
 
     def test_pes_pese_displaylerden_sonuncusuna(self):
         govde = _govde("Şunları", D1, D2 + "\n'ı anımsayarak ilerleriz.")
         out, _ = self._onar(govde)
-        assert D1 + "\n\n\\[\nv = c - d\\text{'ı}\n\\]\nanımsayarak ilerleriz." in out
+        assert D1 + "\n\n" + D2 + "\nifadesini anımsayarak ilerleriz." in out
 
     def test_baska_noktalamayla_biten_displayde_cevirinin_noktalamasi(self):
         eq = ("\\begin{equation*}\nB = \\frac{k L}{m}, \\tag{2.1}\n"
@@ -158,8 +159,8 @@ class TestDisplaySonrasiOnar:
         govde = _govde("Bu oran şöyle adlandırılır,", eq + "\n; burada k bir katsayıdır.")
         out, sayim = self._onar(govde)
         assert "\\frac{k L}{m}; \\tag{2.1}\n\\end{equation*}\nburada k" in out, out
-        assert sayim == {"ek": 0, "noktalama": 1, "noktalama_degisti": 1,
-                         "kalan": 0}
+        assert sayim == {"ek": 0, "tasiyici": 0, "bildirme": 0,
+                         "noktalama": 1, "noktalama_degisti": 1, "kalan": 0}
         assert not SATIR_BASI.search(out)
 
     def test_ayni_noktalama_yinelenmez(self):
@@ -214,7 +215,7 @@ class TestUctanUca:
             lambda t, tr: re.sub(PH + r"\s*", r"\1'tür. ", tr, count=1))])
         govde = _govde(self.C1D_GIRIS, D1, self.C1D_DEVAM)
         out = lt.translate(govde)
-        assert "\\[\nr = a - b\\text{'tür.}\n\\]" in out, out
+        assert "\\[\nr = a - b.\n\\]" in out and "'tür" not in out, out
         assert not SATIR_BASI.search(out), out
         assert lt.stats.display_suffix_moved == 1
         assert lt.stats.kept_source_segments == 0
@@ -224,7 +225,7 @@ class TestUctanUca:
             re.escape(self.C1D_GIRIS) + " " + PH,
             lambda t, tr: re.sub(PH + r"\s*", r"\1’nin ", tr, count=1))])
         out = lt.translate(_govde(self.C1D_GIRIS, D1, self.C1D_DEVAM))
-        m = re.search(r"\\text\{’nin\}\n\\\]\n(\S+)", out)
+        m = re.search(r"r = a - b\n\\\]\nifadesinin (\S+)", out)
         assert m is not None, out
         assert m.group(1)[0].isalpha()
         assert not SATIR_BASI.search(out), out
@@ -240,14 +241,14 @@ class TestUctanUca:
         assert lt.stats.display_punct_replaced == 1
 
     def test_icerik_kaybolmaz(self, kur):
-        """Ek taşınınca hiçbir harf kaybolmaz: kuralsız çıktıyla aynı harfler
-        + ekin harfleri."""
+        """Yalnız ek değişir: çıktı, kuralsız çıktıyla aynı harfler + taşıyıcı
+        adın harfleridir."""
         govde = _govde(self.C1D_GIRIS, D1, self.C1D_DEVAM)
         _, duz = kur([])
         temel = duz.translate(govde)
         model, lt = kur([(
             re.escape(self.C1D_GIRIS) + " " + PH,
-            lambda t, tr: re.sub(PH + r"\s*", r"\1'dir ", tr, count=1))])
+            lambda t, tr: re.sub(PH + r"\s*", r"\1'den ", tr, count=1))])
         out = lt.translate(govde)
-        assert _harfler(out.replace("\\text{'dir}", "")) == _harfler(temel)
-        assert "\\text{'dir}" in out
+        assert out.count("ifadesinden ") == 1, out
+        assert _harfler(out.replace("ifadesinden ", "")) == _harfler(temel)

@@ -43,6 +43,27 @@ class TestKosucuSayisi:
         path.unlink()
         assert runner.kept_source_counts(out, now - 60) == (0, 0)
 
+    def test_sonradan_cevrilen_parca_sayilmaz(self, tmp_path):
+        from ui import runner
+        out = tmp_path / "kitap"
+        (out / "source").mkdir(parents=True)
+        kalan = "The pressure in the synthetic chamber remains constant during the whole test."
+        onarilan = "The second synthetic paragraph was translated by a later repair step."
+        parcalar = [{"neden": "kaynak dilde kaldı", "kismi": False, "kaynak": kalan},
+                    {"neden": "kaynak dilde kaldı", "kismi": False, "kaynak": onarilan},
+                    {"neden": "yer tutucu kaybı", "kismi": True, "kaynak": onarilan},
+                    {"neden": "kaynak dilde kaldı", "kismi": False, "kaynak": "Short note."}]
+        (out / OZGUN_KALAN_RAPORU_ADI).write_text(
+            json.dumps({"parcalar": parcalar}, ensure_ascii=False), encoding="utf-8")
+        now = time.time()
+        assert runner.kept_source_counts(out, now - 60) == (4, 1)     # gövde yok: kayıt aynen
+        body = out / "source" / "translated_body.tex"
+        body.write_text("Birinci paragraf çevrildi.\n\n" + kalan.replace(" remains", "\nremains")
+                        + "\n\nİkinci paragraf sonradan çevrildi.\n", encoding="utf-8")
+        assert runner.kept_source_counts(out, now - 60) == (3, 1)     # kısa ve kısmi parça durur
+        _stale(body)
+        assert runner.kept_source_counts(out, now - 60) == (4, 1)     # eski gövde kanıt değil
+
     def test_model_outputs_alani(self, tmp_path, monkeypatch):
         from ui import runner
         monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)

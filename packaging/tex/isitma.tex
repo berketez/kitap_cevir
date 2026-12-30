@@ -1,6 +1,6 @@
-%% isitma.tex — tectonic paket önbelleğini kurulum sırasında doldurmak için ısıtma belgesi (PROTOTİP).
-%% Önsöz: latex_pipeline/templates/turkish_book.tex'in 29 Eylül 2026 HEAD (f20f7a6) çıktısından (bir EPUB derlemesinin book_tr.tex önsözü).
-%% Şablon değişirse bu dosya yeniden üretilmeli (bkz. RAPOR.md).
+%% isitma.tex — kurulumda Hafif TeX'in paket önbelleğini dolduran belge.
+%% ÜRETİLMİŞ DOSYA: elle düzenlemeyin; packaging/surum/isitma_uret.py yazar
+%% (önsöz: latex_pipeline/templates/turkish_book.tex).
 %% turkish_book.tex -- XeLaTeX preamble for Turkish book typesetting
 %% This file is used as a template by template_engine.py.
 %% Placeholders: DOCUMENT_CLASS, PAPER_SIZE, FONT_SIZE,
@@ -12,6 +12,16 @@
 \usepackage{polyglossia}
 \setmainlanguage{turkish}
 \setotherlanguage{english}
+% polyglossia Türkçede "=" iminin önüne boşluk koyar: "x=1" -> "x =1"; satır
+% içi kod, adres metni ve düzyazı da bozulur. Kaynağın aralığı korunur (dile
+% her dönüşte yeniden kurulduğu için kuralın kendisi değiştirilir). "!" ve ":"
+% yalnız kaynakta önünde boşluk varsa inceltilir; onlara dokunulmaz.
+\makeatletter
+\ifcsname turkish@punctuation\endcsname
+  \let\kc@turkishpunctuation\turkish@punctuation
+  \def\turkish@punctuation{\kc@turkishpunctuation\XeTeXcharclass`\==\z@}
+\fi
+\makeatother
 
 %% --- Fonts (fontspec -- XeLaTeX only) --------------------------------------
 \usepackage{fontspec}
@@ -20,14 +30,49 @@
 % bulur; macOS texlive XeTeX'in fontconfig/CoreText isim-lookup sorununu
 % baypas eder). 2026-07-17 (#53): placeholder'lar baslikta belgelenmis ama
 % govdede hic kullanilmiyordu — layout font eslemesi sessizce cope gidiyordu.
-\IfFontExistsTF{STIX Two Text}{%
-  \setmainfont{STIX Two Text}%
-}{%
-  \setmainfont{lmroman10-regular.otf}[
-    BoldFont=lmroman10-bold.otf,
-    ItalicFont=lmroman10-italic.otf,
-    BoldItalicFont=lmroman10-bolditalic.otf]%
-}
+% G3b (2026-10-05; F3 notu, mt okuma MT-46): macOS'un STIX Two Text'i tek
+% dosyalık değişken yazı tipidir (STIXTwoText.ttf); XeTeX adla yüklerken
+% kalın kesimi bulamıyordu ('Could not resolve font "STIX Two Text/B"') ve
+% bütün belgede \textbf düz basılıyordu. İstenen STIX Two Text ise ve TeX
+% Live'ın dört ayrı OTF dosyası varsa yazı tipi dosya adıyla yüklenir (aynı
+% tasarım, gerçek kalın/eğik). Başka yazı tipinde kalın kesim bulunamadıysa
+% (fontspec b/n biçimini tanımlamadıysa) sahte kalın kullanılır
+% (FakeBold=2: fontspec belgesindeki ölçülü kalınlaştırma katsayısı).
+% fontspec'in AutoFakeBold seçeneği KULLANILMAZ: açık BoldFont verilmeyen
+% her yazı tipinde gerçek kalını da sahtesiyle değiştiriyordu (ölçüldü:
+% Helvetica Neue kalın -> "embolden=2", kalın eğik -> düz eğik).
+% Metin Latin Modern ise (adıyla istendi ya da istenen yazı tipi yok)
+% matematik de Latin Modern Math olur (aşağıda).
+\makeatletter
+\def\kc@mainreq{STIX Two Text}
+\def\kc@stixtextname{STIX Two Text}
+\def\kc@lmtextname{Latin Modern Roman}
+\newif\ifkc@lmmain
+\newif\ifkc@stixfiles
+\ifx\kc@mainreq\kc@stixtextname
+  \IfFontExistsTF{STIXTwoText-Bold.otf}{\kc@stixfilestrue}{}%
+\fi
+\ifx\kc@mainreq\kc@lmtextname \kc@lmmaintrue \fi
+\ifkc@stixfiles
+  \setmainfont{STIXTwoText}[
+    Extension=.otf, UprightFont=*-Regular, ItalicFont=*-Italic,
+    BoldFont=*-Bold, BoldItalicFont=*-BoldItalic]%
+\else
+  \IfFontExistsTF{STIX Two Text}{%
+    \setmainfont{STIX Two Text}%
+    \ifcsname TU/\rmdefault/b/n\endcsname\else
+      \setmainfont{STIX Two Text}[
+        BoldFont={STIX Two Text}, BoldFeatures={FakeBold=2}]%
+    \fi
+  }{%
+    \kc@lmmaintrue
+    \setmainfont{lmroman10-regular.otf}[
+      BoldFont=lmroman10-bold.otf,
+      ItalicFont=lmroman10-italic.otf,
+      BoldItalicFont=lmroman10-bolditalic.otf]%
+  }
+\fi
+\makeatother
 \IfFontExistsTF{Helvetica Neue}{%
   \setsansfont{Helvetica Neue}%
 }{%
@@ -36,13 +81,19 @@
     ItalicFont=lmsans10-oblique.otf,
     BoldItalicFont=lmsans10-boldoblique.otf]%
 }
+% G3b (2026-10-05; elle onarım kuralı genelleştirildi): eş aralıklı yazıda
+% sözcük bölünmez (tire yok) ve sözcük arası boşluk esnemez (makine
+% dizgileri, belirteçler, kod). fontspec eş aralıklı yazı tipini tanıyınca
+% bunu zaten yapıyor (ölçüldü: Menlo'da \hyphenchar=-1, \fontdimen3/4=0);
+% tanınmayan yazı tipi için açıkça verilir.
 \IfFontExistsTF{Menlo}{%
-  \setmonofont{Menlo}%
+  \setmonofont{Menlo}[HyphenChar=None,WordSpace={1,0,0}]%
 }{%
   \setmonofont{lmmono10-regular.otf}[
     BoldFont=lmmonolt10-bold.otf,
     ItalicFont=lmmono10-italic.otf,
-    BoldItalicFont=lmmonolt10-boldoblique.otf]%
+    BoldItalicFont=lmmonolt10-boldoblique.otf,
+    HyphenChar=None,WordSpace={1,0,0}]%
 }
 
 %% --- Mathematics -----------------------------------------------------------
@@ -50,11 +101,23 @@
 \usepackage{amssymb}
 \usepackage{mathtools}
 \usepackage{unicode-math}
-\IfFontExistsTF{STIX Two Math}{%
-  \setmathfont{STIX Two Math}%
+% G3b (2026-10-05; mt okuma MT-46): Latin Modern metin + STIX Two Math
+% formül uyuşmuyordu (satır içi m, F metinden farklı). Metin Latin Modern
+% ise ve matematik yazı tipi varsayılan (STIX Two Math) bırakıldıysa
+% Latin Modern Math kullanılır; açıkça başka matematik yazı tipi
+% istendiyse ona dokunulmaz.
+\makeatletter
+\def\kc@mathreq{STIX Two Math}
+\def\kc@stixmathname{STIX Two Math}
+\ifkc@lmmain\ifx\kc@mathreq\kc@stixmathname
+  \def\kc@mathreq{latinmodern-math.otf}%
+\fi\fi
+\expandafter\IfFontExistsTF\expandafter{\kc@mathreq}{%
+  \expandafter\setmathfont\expandafter{\kc@mathreq}%
 }{%
   \setmathfont{latinmodern-math.otf}%
 }
+\makeatother
 % Marker bold vektörler için \bm üretir; bm paketi unicode-math ile çakışır.
 % \bm -> \symbf (unicode-math native bold) alias'ı (math kitapları için):
 \newcommand{\bm}[1]{\symbf{#1}}
@@ -164,6 +227,73 @@
   \fi
 }
 \DeclareHookRule{begindocument/end}{kitapcevir/fallback}{after}{polyglossia}
+% (2b) Simge ve emoji yedeği (G3b, 2026-10-05; elle onarım kuralı genelleştirildi):
+% ✅ (U+2705), ❌ (U+274C), ✓, ★ gibi işaretler ne ana yazı tipinde ne
+% birinci yedekte (FreeSerif ailesi) her kesimde var; PDF'te boş kalıyordu
+% ("Missing character"; bir test raporunun tablosunda 7 kez; eski şablonda bu deneme
+% dizisinin 8 simgesi). Çeşitli simgeler, dingbat ve emoji bloklarında ana
+% yazı tipinde olmayan ve birinci yedeğe atanmamış harfler önce TeX Live'daki
+% tek renkli Noto Emoji'den, onda da yoksa FreeSerif'in DÜZ kesiminden
+% basılır. İki aile de tek kesimlidir: kalın/eğik bağlamda NFSS düz kesimi
+% kullanır, simge yine basılır (FreeSerif'in kalın/eğik kesimlerinde ✓ ✗ ★
+% yok, ölçüldü). Yazı tipi yoksa ilgili adım atlanır.
+\IfFontExistsTF{NotoEmoji-Regular.ttf}{%
+  \newfontfamily\kc@emojifamily{NotoEmoji-Regular.ttf}%
+  \font\kc@emojiprobe="[NotoEmoji-Regular.ttf]" at 10pt\relax
+  \chardef\kc@haveemoji=1
+}{\chardef\kc@haveemoji=0 }
+\IfFontExistsTF{FreeSerif.otf}{%
+  \newfontfamily\kc@symbolfamily{FreeSerif.otf}[Scale=MatchLowercase]%
+  \font\kc@symbolprobe="[FreeSerif.otf]" at 10pt\relax
+  \chardef\kc@havesymbol=1
+}{\chardef\kc@havesymbol=0 }
+\newXeTeXintercharclass\kc@emojiclass
+\newXeTeXintercharclass\kc@symbolclass
+% #1: kaynak sınıf, #2: yedek sınıf, #3: yedek aile (geçişler birinci
+% yedekteki gibi; sınıf 0'ın geçiş dizgisi grubun dışında korunur).
+\def\kc@classtoks#1#2#3{%
+  \XeTeXinterchartoks#1#2=\expandafter{%
+    \the\XeTeXinterchartoks#1\z@\begingroup#3}%
+  \XeTeXinterchartoks#2#1=\expandafter{%
+    \expandafter\endgroup\the\XeTeXinterchartoks\z@#1}}
+% #1–#2: harf aralığı, #3: yoklama yazı tipi, #4: sınıf. Ana yazı tipinde
+% olmayan ve henüz bir yedeğe atanmamış (sınıf 0) harfler.
+\def\kc@classscan#1#2#3#4{%
+  \kc@cp=#1\relax
+  \loop
+    \iffontchar\font\kc@cp\else
+      \ifnum\XeTeXcharclass\kc@cp=\z@
+        \iffontchar#3\kc@cp
+          \global\XeTeXcharclass\kc@cp=#4\relax
+        \fi
+      \fi
+    \fi
+  \ifnum\kc@cp<#2\relax \advance\kc@cp\@ne \repeat}
+% #1: sınıf, #2: aile — her sınıftan (ve 4095 sınırından) geçiş.
+\def\kc@classloop#1#2{%
+  \kc@cp=\z@
+  \loop
+    \kc@classtoks\kc@cp#1#2%
+  \ifnum\kc@cp<\numexpr#1-\@ne\relax \advance\kc@cp\@ne \repeat
+  \kc@classtoks{4095}#1#2}
+\AddToHook{begindocument/end}[kitapcevir/simge]{%
+  \begingroup
+    \normalfont
+    \ifnum\kc@haveemoji=\@ne
+      \kc@classscan{"2600}{"27BF}\kc@emojiprobe\kc@emojiclass% simge, dingbat
+      \kc@classscan{"2B00}{"2BFF}\kc@emojiprobe\kc@emojiclass% simge ve oklar
+      \kc@classscan{"1F300}{"1FAFF}\kc@emojiprobe\kc@emojiclass% emoji
+    \fi
+    \ifnum\kc@havesymbol=\@ne
+      \kc@classscan{"2600}{"27BF}\kc@symbolprobe\kc@symbolclass
+      \kc@classscan{"2B00}{"2BFF}\kc@symbolprobe\kc@symbolclass
+    \fi
+  \endgroup
+  \ifnum\kc@haveemoji=\@ne \kc@classloop\kc@emojiclass\kc@emojifamily \fi
+  \ifnum\kc@havesymbol=\@ne \kc@classloop\kc@symbolclass\kc@symbolfamily \fi
+  \XeTeXinterchartokenstate=\@ne
+}
+\DeclareHookRule{begindocument/end}{kitapcevir/simge}{after}{kitapcevir/fallback}
 % (3) Ondalık virgül: matematikte virgülden hemen sonra rakam geliyorsa
 % virgül noktalama değil sayı parçasıdır ("998,2" -> "998, 2" olmaz).
 % icomma paketinin unicode-math uyumlu, yalnız rakama bakan eşdeğeri:
@@ -187,14 +317,67 @@
 
 %% --- Graphics & Figures ----------------------------------------------------
 \usepackage{graphicx}
+\graphicspath{{images/}}
 \usepackage{float}
 
 %% --- Tables ----------------------------------------------------------------
 \usepackage{booktabs}
+% G3b (2026-10-05; mt okuma MT-25): tablonun dışındaki altyazı
+% paragrafı tabloyla aynı kutuya alınınca (sanitizer, Phase 6 birimi)
+% arada yalnız \lineskip (1 pt) kalıyor, altyazı üst/alt çizgiye
+% değiyordu (ölçüldü: 1,4 pt). booktabs'ın çizgi dışı payları (varsayılan
+% 0 pt) açılır: çizgi ile bitişik satır arasında en az 4 pt + \lineskip
+% (booktabs \belowrulesep ~0,65ex ~3 pt'tan biraz geniş; gerçek \caption'lı
+% tabloda \abovecaptionskip'e eklenir).
+\setlength{\abovetopsep}{4pt}
+\setlength{\belowbottomsep}{4pt}
 \usepackage{longtable}
 \usepackage{array}
+% V1 denetimi (2026-09-29): sayfadan taşan tablo. Sanitizer (yalnız
+% derlenecek tam belge) doğal genişliği metin genişliğini aşan tabloyu
+% kcfit ortamına alır: tablo \linewidth'ten gerçekten genişse sığacak kadar
+% küçültülür (hiç büyütülmez); eskiden sağdaki sütunlar sayfa dışında
+% kalıp görünmüyordu.
+% D3 (2026-11-10): çok geniş tablo (11+ sütunlu sayı ızgarası) sayfa
+% genişliğine küçültülünce okunmaz oluyordu (10 pt metin 4-5 pt'ye iniyordu).
+% Tablo \linewidth'in \kcfitdondur katından genişse önce yan yatırılmış hâli
+% ölçülür (genişlik en çok 0.82\textheight, yükseklik en çok \linewidth);
+% yan yatırmak tabloyu en az %15 daha büyük basıyorsa tablo 90 derece
+% döndürülür, değilse eskisi gibi küçültülür.
+\newsavebox{\kctablebox}
+\newsavebox{\kctableyanbox}
+\newcommand{\kcfitdondur}{1.6}
+\newenvironment{kcfit}{\begin{lrbox}{\kctablebox}}{\end{lrbox}%
+  \ifdim\wd\kctablebox>\linewidth
+    \ifdim\wd\kctablebox>\kcfitdondur\linewidth
+      \sbox{\kctableyanbox}{%
+        \ifdim\wd\kctablebox>0.82\textheight
+          \resizebox{0.82\textheight}{!}{\usebox{\kctablebox}}%
+        \else\usebox{\kctablebox}\fi}%
+      \ifdim\dimexpr\ht\kctableyanbox+\dp\kctableyanbox\relax>\linewidth
+        \sbox{\kctableyanbox}{%
+          \resizebox*{!}{\linewidth}{\usebox{\kctableyanbox}}}%
+      \fi
+      \ifdim\wd\kctableyanbox>1.15\linewidth
+        \rotatebox{90}{\usebox{\kctableyanbox}}%
+      \else
+        \resizebox{\linewidth}{!}{\usebox{\kctablebox}}%
+      \fi
+    \else
+      \resizebox{\linewidth}{!}{\usebox{\kctablebox}}%
+    \fi
+  \else\usebox{\kctablebox}\fi}
 
 %% --- Code listings ---------------------------------------------------------
+% L-1 (2026-09-29): listings paketi XeLaTeX'te Latin-1 dışı harfleri (ğ ş ı İ
+% Ğ Ş) yanlış diziyor ("değiştirebilir" -> "ğşdeitirebilir"; literate,
+% extendedchars, alsoletter çözmüyor). Çevrilen kod yorumları ve alıntı
+% blokları bozuk basılıyordu. lstlisting ortamı artık fvextra'nın Verbatim'i
+% ile dizilir (UTF-8 harfleri doğru). listings yalnız \lstinline / \lstset
+% için yüklü kalır. Seçenekli kullanım (\begin{lstlisting}[language=Python])
+% derleme hatası vermez: Verbatim karşılığı olmayan listings seçenekleri yok
+% sayılır, caption/title çerçeve başlığı olarak basılır (kayıpsız), label
+% "Kod N" numarasına bağlanır, frame=tb/trbl eşdeğerine çevrilir.
 \usepackage{listings}
 \lstset{
     basicstyle=\ttfamily\small,
@@ -204,6 +387,76 @@
     numberstyle=\tiny,
     tabsize=4,
 }
+\usepackage{fvextra}
+\makeatletter
+\newcounter{kclisting}
+\providecommand\kclistingname{Kod}
+\newif\ifkc@lststepped
+\let\kc@lsttext\@empty
+\def\kc@lststep{\ifkc@lststepped\else
+  \refstepcounter{kclisting}\kc@lststeppedtrue\fi}
+% Çerçeve başlığı: numaralıysa (caption ya da label) "Kod N[: metin]",
+% değilse (yalnız title) metnin kendisi.
+\def\kc@lstsetlabel{\ifkc@lststepped
+    \ifx\kc@lsttext\@empty\kc@FVlabel{\kclistingname~\thekclisting}%
+    \else\kc@FVlabel{\kclistingname~\thekclisting: \kc@lsttext}\fi
+  \else\ifx\kc@lsttext\@empty\else\kc@FVlabel{\kc@lsttext}\fi\fi}
+% Verbatim'de karşılığı olmayan listings seçenekleri: yok sayılır. FV'de
+% zaten tanımlı olanlara (numbers, tabsize, firstnumber, breaklines, ...)
+% dokunulmaz.
+\def\kc@lstignore#1{\@ifundefined{KV@FV@#1}{\define@key{FV}{#1}[]{}}{}}
+\@for\kc@key:=language,style,keywordstyle,commentstyle,stringstyle,%
+identifierstyle,numberstyle,showstringspaces,captionpos,escapeinside,%
+escapechar,escapebegin,escapeend,morekeywords,otherkeywords,deletekeywords,%
+keywords,ndkeywords,sensitive,keepspaces,columns,flexiblecolumns,%
+extendedchars,inputencoding,literate,backgroundcolor,emph,emphstyle,float,%
+floatplacement,aboveskip,belowskip,lineskip,linewidth,breakatwhitespace,%
+breakautoindent,breakindent,prebreak,postbreak,showlines,alsoletter,%
+alsodigit,alsoother,moredelim,morecomment,morestring,frameround,%
+framexleftmargin,framexrightmargin,framextopmargin,framexbottommargin,%
+belowcaptionskip,abovecaptionskip,name,texcl,tabsize,numberblanklines,%
+numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
+  \expandafter\kc@lstignore\expandafter{\kc@key}}
+\let\kc@FVlabel\KV@FV@label
+\let\kc@FVframe\KV@FV@frame
+\def\kc@lstcap#1{\@ifnextchar[{\kc@lstcap@ii}{\kc@lstcap@ii[]}#1\@nil}
+\def\kc@lstcap@ii[#1]#2\@nil{\kc@lststep\def\kc@lsttext{#2}\kc@lstsetlabel}
+\def\kc@lstframe#1{\def\@tempa{#1}\def\@tempb{tb}%
+  \ifx\@tempa\@tempb\kc@FVframe{lines}\else
+  \def\@tempb{trbl}\ifx\@tempa\@tempb\kc@FVframe{single}\else
+  \def\@tempb{shadowbox}\ifx\@tempa\@tempb\kc@FVframe{single}\else
+  \kc@FVframe{#1}\fi\fi\fi}
+% Yalnız lstlisting içinde (ortamın grubunda, varsayılan seçeneklerden sonra
+% gelen kullanıcı seçenekleri için) listings anlamı: label/caption/title/
+% frame/basicstyle.
+% Kodda "=", "!", ":" önündeki boşluk olduğu gibi kalır: polyglossia Türkçede
+% bu imlerin önündeki boşluğu değiştirir, kodun sütunları kayardı.
+\define@key{FV}{kclst}[]{%
+  \XeTeXcharclass`\==\z@\XeTeXcharclass`\!=\z@\XeTeXcharclass`\:=\z@
+  \kc@lststeppedfalse\let\kc@lsttext\@empty
+  \define@key{FV}{label}{\kc@lststep\label{##1}\kc@lstsetlabel}%
+  \define@key{FV}{caption}{\kc@lstcap{##1}}%
+  \define@key{FV}{title}{\def\kc@lsttext{##1}\kc@lstsetlabel}%
+  \define@key{FV}{frame}{\kc@lstframe{##1}}%
+  \define@key{FV}{basicstyle}{\fvset{formatcom=##1}}}
+% Kaynakta kalın/italik dizilmiş kod parçası: derlemeden hemen önce bloğa
+% [kckodvurgu,commandchars=…] eklenir (latex_pipeline/kod_vurgu.py:
+% derleme_vurgusu) ve kaçış karakteri + rakam yazı biçimini değiştirir.
+% Argümansız anahtar: fvextra uzun satırı komut argümanının içinde kırmaz.
+\define@key{FV}{kckodvurgu}[]{%
+  \expandafter\def\csname 0\endcsname{\mdseries\upshape}%
+  \expandafter\def\csname 1\endcsname{\mdseries\itshape}%
+  \expandafter\def\csname 2\endcsname{\bfseries\upshape}%
+  \expandafter\def\csname 3\endcsname{\bfseries\itshape}}
+\renewcommand\theFancyVerbLine{\tiny\arabic{FancyVerbLine}}
+\let\lstlisting\relax\let\endlstlisting\relax
+% V1 denetimi (2026-09-29): breakanywhere — fvextra breaklines yalnız
+% boşlukta kırar; boşluksuz uzun belirteç (URL, düzenli ifade) sayfa
+% kenarından taşıp kesiliyordu. listings breaklines gibi gerekince her
+% yerde kırar (boşluk yine önceliklidir).
+\DefineVerbatimEnvironment{lstlisting}{Verbatim}{kclst,breaklines=true,breakanywhere=true,%
+  fontsize=\small,frame=single,numbers=left,tabsize=4}
+\makeatother
 
 %% --- Hyperlinks & Colors ---------------------------------------------------
 \usepackage[dvipsnames]{xcolor}
@@ -216,7 +469,18 @@
 % Uzun URL'ler dar metin sutununda margin disina tasiyor; xurl her yerden
 % kirilmasini saglar. emergencystretch son care satir esnetmesi. (Yol A, 2026-06-19)
 \usepackage{xurl}
-\emergencystretch=3em
+% G3b (2026-10-05): xurl harfler arasına esneyen boşluk koyar (\Urlmuskip =
+% 0mu plus 1mu); gevşek satırda URL harf harf açılıyordu (ölçüldü: bir test
+% kitabında "h t t p s : / / w w w ..."). Kırılma noktaları kalır, yalnız esneme
+% kalkar: satırın esnemesi sözcük aralarına düşer.
+\Urlmuskip=0mu\relax
+% G3b (2026-10-05): 3em -> 6em. Büyük harfle başlayan sözcük artık
+% bölünmediği için (\uchyph=0, aşağıda) dar satırdaki uzun özel ad
+% ("Wolkensteinberger") satırı taşırıyordu; son çare esnetmesi yalnız
+% başka türlü dizilemeyen paragrafa uygulanır. Ölçüldü: bir test kitabında
+% taşan satır 4 -> 3 (eski şablonla aynı), büyük bir İngilizce kitapta
+% 51 -> 31 (eski şablon 48).
+\emergencystretch=6em
 
 %% --- Misc ------------------------------------------------------------------
 % \sout (ustu cizili, Markdown ~~...~~) icin; normalem: \emph davranisi
@@ -231,23 +495,399 @@
 \geometry{margin=2.5cm}
 
 
+%% --- Bölüm etiketi taşıyan başlık ("Bölüm 1", "Bölüm 1: Giriş") -----------
+% Kaynakta adı yalnız "Chapter 1" olan (ya da etiketi başlığa yazılmış) bölümde
+% sınıfın kendi "Bölüm 1" öneki ile başlık aynı şeyi iki kez basıyordu.
+% Temizleyici (yalnız derlenecek tam belgede) böyle bir \chapter'ın önüne
+%   \kcbolumetiket{tür}{etiketteki sayı}{etiketten sonraki ad}
+% yazar; başlığın kendisi değişmez. Türler: 0 = başlık yalnız etiket,
+% 1 = "etiket: ad", 2 = "etiket ad" (ayraçsız).
+% Başlık, İçindekiler girdisi ve üst bilgi kaynaktaki gibi kalır, yalnız
+% sınıfın ürettiği yineleme basılmaz:
+%   * sayaç etiketle aynıysa tür 1 önekle ve adla basılır ("Bölüm 1" /
+%     "Giriş"); öteki durumda önek yerine başlığın tamamı basılır;
+%   * sayaç etiketle aynı değilse (ikinci kısımda yeniden 1'den başlayan
+%     bölüm) kaynağın etiketi geçerlidir; tür 2'de sayı başka bir bölümü
+%     anlatabilir ("Bölüm 3 Soruları"), hiçbir şey değişmez;
+%   * önek zaten basılmıyorsa (ön/arka madde, numarasız) ya da "Ek A" ise
+%     (cevap eki) yineleme yoktur, hiçbir şey değişmez.
+% Aynı komut \part önünde de kullanılır ("Kısım I", "Kısım I: Temeller").
+\makeatletter
+\newif\ifkc@etiketli
+\newif\ifkc@etiketetkin
+\newif\ifkc@etiketayri
+\let\kc@etiketad\@empty
+\newcommand\kcbolumetiket[3]{%
+  \global\kc@etiketlitrue
+  \gdef\kc@etikettur{#1}\gdef\kc@etiketno{#2}\gdef\kc@etiketad{#3}}
+% #1: sayaç. Sayaç etiketle aynı mı; hangi biçim basılacak?
+\def\kc@etiketkarsilastir#1{%
+  \global\kc@etiketetkintrue
+  \ifnum\numexpr#1+\@ne\relax=\kc@etiketno\relax
+    \ifnum\kc@etikettur=\@ne \global\kc@etiketayritrue \fi
+  \else
+    \ifnum\kc@etikettur=\tw@ \global\kc@etiketetkinfalse \fi
+  \fi}
+% \@chapter'ın başında: sınıf önek basacak mı?
+\def\kc@etikethazirla{%
+  \global\kc@etiketetkinfalse\global\kc@etiketayrifalse
+  \ifkc@etiketli
+    \ifnum\c@secnumdepth>\m@ne \if@mainmatter
+      \protected@edef\@tempa{\@chapapp}\protected@edef\@tempb{\chaptername}%
+      \ifx\@tempa\@tempb
+        \kc@etiketkarsilastir\c@chapter
+      \fi
+    \fi\fi
+  \fi
+  \global\kc@etiketlifalse
+  \ifkc@etiketetkin
+    \let\kc@addcontentsline\addcontentsline
+    \let\addcontentsline\kc@etikettoc
+  \fi}
+\def\kc@etiketbitir{%
+  \ifkc@etiketetkin
+    \let\addcontentsline\kc@addcontentsline
+    \global\kc@etiketetkinfalse
+  \fi}
+% İçindekiler girdisi: "1  Bölüm 1" yerine "Bölüm 1" (etiket zaten numaralı).
+\def\kc@etikettoc#1#2#3{%
+  \in@{\numberline}{#3}%
+  \ifin@\kc@etikettoc@ii{#1}{#2}#3\@nil
+  \else\kc@addcontentsline{#1}{#2}{#3}\fi}
+\def\kc@etikettoc@ii#1#2\protect\numberline#3#4\@nil{%
+  \kc@addcontentsline{#1}{#2}{#4}}
+\@ifundefined{chapter}{}{%
+  \let\kc@chapter\@chapter
+  \def\@chapter[#1]#2{%
+    \kc@etikethazirla\kc@chapter[{#1}]{#2}\kc@etiketbitir}}
+% Kısım: sınıfın \@part'ı öneki kendi basar; etkin durumda aynı dizgi
+% yinelemesiz kurulur (sayaç, İçindekiler girdisi ve bağ hedefi aynıdır).
+\@ifundefined{@endpart}{}{%
+  \let\kc@part\@part
+  \def\@part[#1]#2{%
+    \global\kc@etiketetkinfalse\global\kc@etiketayrifalse
+    \ifkc@etiketli\ifnum\c@secnumdepth>-2\relax
+      \kc@etiketkarsilastir\c@part\fi\fi
+    \global\kc@etiketlifalse
+    \ifkc@etiketetkin
+      \global\kc@etiketetkinfalse
+      \refstepcounter{part}%
+      \addcontentsline{toc}{part}{#1}%
+      \markboth{}{}%
+      {\centering\interlinepenalty\@M\normalfont
+       \ifkc@etiketayri
+         \huge\bfseries\partname\nobreakspace\thepart\par
+         \vskip 20\p@
+         \Huge\bfseries\kc@etiketad\par
+       \else\Huge\bfseries #2\par\fi}%
+      \@endpart
+    \else
+      \kc@part[{#1}]{#2}%
+    \fi}}
+\makeatother
+
+%% --- Tireleme: başlıklar ve özel adlar (G3b, 2026-10-05) -------------------
+% Elle onarılmış bir kitabın özel önsöz dosyasında doğrulanan genel kurallar
+% şablona alındı (kitaba özgü \hyphenation listesi kitapta kalır).
+\makeatletter
+% (1) Başlıklarda sözcük bölünmez ("yapılandı-rılması"). Ölçüler
+% book sınıfındakiyle aynı; yalnız \raggedright\hyphenpenalty\@M eklendi.
+% \paragraph ve \subparagraph başlığı ayrı satırda durur (Markdown
+% başlığı kendi satırındadır; book sınıfı ardından gelen paragrafa
+% yapıştırıyordu). Kitaba özel önsöz bunları yine ezebilir (sonra gelir).
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-3.5ex \@plus -1ex \@minus -.2ex}{2.3ex \@plus.2ex}%
+  {\normalfont\Large\bfseries\raggedright\hyphenpenalty\@M}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-3.25ex\@plus -1ex \@minus -.2ex}{1.5ex \@plus .2ex}%
+  {\normalfont\large\bfseries\raggedright\hyphenpenalty\@M}}
+\renewcommand\subsubsection{\@startsection{subsubsection}{3}{\z@}%
+  {-3.25ex\@plus -1ex \@minus -.2ex}{1.5ex \@plus .2ex}%
+  {\normalfont\normalsize\bfseries\raggedright\hyphenpenalty\@M}}
+\renewcommand\paragraph{\@startsection{paragraph}{4}{\z@}%
+  {3.25ex \@plus1ex \@minus.2ex}{1ex \@plus .2ex}%
+  {\normalfont\normalsize\bfseries\raggedright\hyphenpenalty\@M}}
+\renewcommand\subparagraph{\@startsection{subparagraph}{5}{\parindent}%
+  {3.25ex \@plus1ex \@minus .2ex}{1ex \@plus .2ex}%
+  {\normalfont\normalsize\bfseries\raggedright\hyphenpenalty\@M}}
+% Bölüm başlığı (\chapter, \chapter*): book sınıfı zaten \raggedright;
+% bölünme de kapatılır.
+\@ifundefined{@makechapterhead}{}{%
+  \let\kc@makechapterhead\@makechapterhead
+  \def\@makechapterhead#1{\begingroup\hyphenpenalty\@M
+    \ifkc@etiketetkin
+      \ifkc@etiketayri
+        \kc@makechapterhead{\kc@etiketad}%
+      \else
+        \@mainmatterfalse\kc@makechapterhead{#1}%
+      \fi
+    \else
+      \kc@makechapterhead{#1}%
+    \fi\endgroup}%
+  \let\kc@makeschapterhead\@makeschapterhead
+  \def\@makeschapterhead#1{\begingroup\hyphenpenalty\@M
+    \kc@makeschapterhead{#1}\endgroup}}
+\makeatother
+% (2) Büyük harfle başlayan sözcük satır sonunda bölünmez (\uchyph=0):
+% Türkçe heceleme kalıpları yabancı özel adları ve marka/belirteç adlarını
+% yanlış bölüyordu (ör. "Mar-kOne", "Data-Vault'u", "Nord-Quist",
+% "TOKEN-ONE"). Polyglossia dili begindocument/end'de kurduğu için onun
+% ardından verilir.
+\AddToHook{begindocument/end}[kitapcevir/bolme]{\uchyph=0\relax}
+\DeclareHookRule{begindocument/end}{kitapcevir/bolme}{after}{polyglossia}
+
+%% --- Ön/ana madde sayfa numarası (G3b, 2026-10-05) -------------------------
+% mt okuma MT-27 (2026-10-05): book sınıfında \mainmatter sayfa sayacını 1'e
+% çeker. Ana maddeye geçiş varsa şablon motoru ön sayfaları \frontmatter ile
+% roma rakamına alır (template_engine.py). Geçiş numaralı bölümlerden SONRA
+% geliyorsa (dönüştürücü geçişi yanlış yerde yaptı) numaralar ikinci kez
+% 1'den başlıyordu: o durumda \mainmatter yalnız sayfayı keser, sayfa
+% numarasını sıfırlamaz.
+\makeatletter
+\@ifundefined{mainmatter}{}{\@ifundefined{c@chapter}{}{%
+  \let\kc@mainmatter\mainmatter
+  \renewcommand\mainmatter{%
+    \ifnum\numexpr\c@chapter+\c@part\relax>\z@
+      \clearpage\@mainmattertrue
+    \else
+      \kc@mainmatter
+    \fi}}}
+\makeatother
+
+%% --- Çerçeveli kutu (2026-10-06) ------------------------------------------
+% Kaynak PDF'te çerçeve ya da renkli zemin içindeki yan metin ("Exkurs",
+% yasalar kutusu) dönüştürücüde \begin{kckutu} … \end{kckutu} olur
+% (latex_pipeline/kutu_onarim.py). Yalnız çekirdek LaTeX ve zaten yüklü
+% xcolor kullanılır: paketlenen hafif TeX'in (tectonic) ısıtma önbelleğine
+% yeni dosya gerekmez. İçerik önce kutu genişliğinde bir \vbox'ta dizilir.
+% Yüksekliği \kckutusiniri'ni (metin alanının yarısı) aşmıyorsa gri zeminli,
+% çerçeveli tek parça basılır (sayfaya sığmazsa sonraki sayfaya geçer);
+% aşıyorsa bölünemeyen kutu sayfadan taşacağı için içerik \unvbox ile akışa
+% döner (sayfalar arasında bölünür) ve yalnız üst/alt çizgiyle ayrılır:
+% metin hiçbir durumda kesilmez. Kutu başındaki başlığın üst boşluğu
+% minipage'deki gibi yutulur (\@minipagetrue). Kayan nesne, tablo, dipnot
+% ve bölüm başlığı içeren kutuyu dönüştürücü zaten basmaz.
+%
+% Renk kaynaktan: \begin{kckutu}[zemin=RRGGBB,cizgi=RRGGBB]; "yok" değeri
+% kaynakta zemin (cizgi) olmadığını söyler. Seçeneksiz kutu, tanınmayan
+% anahtar ve altı onaltılık hane olmayan değer aşağıdaki gri görünümü verir;
+% değer çalıştırılmaz, \detokenize ile metin olarak sınanır. Çizgisiz UZUN
+% kutunun üst/alt çizgisi varsayılan gridir (zemin basılmadığı için sınırı
+% yalnız çizgi gösterir).
+\definecolor{kckutucerceve}{gray}{0.45}
+\definecolor{kckutuzemin}{gray}{0.95}
+\newsavebox{\kckutubox}
+\newlength{\kckutusiniri}
+\makeatletter
+\newif\ifkc@kutucizgi
+\newif\ifkc@onaltilik
+\edef\kc@haneler{\detokenize{0123456789ABCDEFabcdef}}
+\edef\kc@yok{\detokenize{yok}}
+\edef\kc@kutuzeminad{\detokenize{zemin}}
+\edef\kc@kutucizgiad{\detokenize{cizgi}}
+\def\kc@haneleri#1{%
+  \ifx#1\@nnil\else
+    \expandafter\in@\expandafter#1\expandafter{\kc@haneler}%
+    \ifin@\advance\@tempcnta\@ne\else\kc@onaltilikfalse\fi
+    \expandafter\kc@haneleri
+  \fi}
+% #1: sınanacak değeri taşıyan makro
+\def\kc@onaltilikmi#1{%
+  \kc@onaltiliktrue\@tempcnta\z@
+  \expandafter\kc@haneleri#1\@nnil
+  \ifnum\@tempcnta=6 \else\kc@onaltilikfalse\fi}
+\def\kc@kutuoge#1=#2=#3\@nil{%
+  \edef\kc@ad{\zap@space#1 \@empty}%
+  \edef\kc@deger{\zap@space#2 \@empty}%
+  \ifx\kc@ad\kc@kutuzeminad
+    \ifx\kc@deger\kc@yok \colorlet{kckutuzemin}{white}\else
+      \kc@onaltilikmi\kc@deger
+      \ifkc@onaltilik\definecolor{kckutuzemin}{HTML}{\kc@deger}\fi\fi
+  \else\ifx\kc@ad\kc@kutucizgiad
+    \ifx\kc@deger\kc@yok \kc@kutucizgifalse\else
+      \kc@onaltilikmi\kc@deger
+      \ifkc@onaltilik\definecolor{kckutucerceve}{HTML}{\kc@deger}\fi\fi
+  \fi\fi}
+\def\kc@kutusecenek[#1]{%
+  \edef\kc@liste{\detokenize{#1}}%
+  \@for\kc@oge:=\kc@liste\do{\expandafter\kc@kutuoge\kc@oge==\@nil}%
+  \kc@kutuac}
+% Seçenek yalnız "}"ya bitişik köşeli ayraçtır: \@ifnextchar satır sonunu da
+% atlar, kutunun "[1] ..." diye başlayan ilk satırını seçenek sanıp yutardı.
+\newenvironment{kckutu}{%
+  \kc@kutucizgitrue\futurelet\kc@sonraki\kc@kutubak
+}{%
+  \par\egroup
+  \ifdim\dimexpr\ht\kckutubox+\dp\kckutubox\relax>\kckutusiniri
+    \noindent{\color{kckutucerceve}\rule{\linewidth}{\fboxrule}}\par
+    \nobreak\vskip\fboxsep
+    \unvbox\kckutubox\par
+    \vskip\fboxsep
+    \noindent{\color{kckutucerceve}\rule{\linewidth}{\fboxrule}}\par
+  \else
+    \ifkc@kutucizgi\else\colorlet{kckutucerceve}{kckutuzemin}\fi
+    \noindent\fcolorbox{kckutucerceve}{kckutuzemin}{\usebox{\kckutubox}}\par
+  \fi
+  \addvspace{\medskipamount}%
+}
+\def\kc@kutubak{%
+  \ifx\kc@sonraki[\expandafter\kc@kutusecenek\else\expandafter\kc@kutuac\fi}
+\def\kc@kutuac{%
+  \par\addvspace{\medskipamount}%
+  \setlength{\fboxsep}{6pt}\setlength{\fboxrule}{0.6pt}%
+  \setlength{\kckutusiniri}{0.5\textheight}%
+  \setbox\kckutubox\vbox\bgroup
+    \hsize\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax
+    \@parboxrestore
+    \@minipagetrue\everypar{\@minipagefalse\everypar{}}%
+    \setlength{\parskip}{0.5\baselineskip}%
+}
+\makeatother
+
 %% --- Custom commands (convenience) -----------------------------------------
 %% None yet -- add project-specific macros here.
 
+%% --- D2 (2026-11-10): uzun bölüm adı sayfa üst bilgisinden taşmasın ---------
+% Sınıfın "headings" üst bilgisi bölüm adını tek satıra, büyük harfle basar;
+% uzun ad sayfa numarasının üstüne taşıyordu ("BÖLÜM 2. SIVI YAKITLI … T").
+% Ad üst bilgiye sığmıyorsa yalnız bölüm (kısım) numarası basılır.
+\makeatletter
+\newif\ifkc@ustsigar
+\newcommand{\kc@ustolc}[1]{%
+  \settowidth{\@tempdima}{\normalfont\slshape #1}%
+  \ifdim\@tempdima>0.84\textwidth\kc@ustsigarfalse\else\kc@ustsigartrue\fi}
+\@ifundefined{chapter}{}{%
+  \g@addto@macro\ps@headings{%
+    \def\chaptermark#1{%
+      \ifkc@etiketetkin\kc@etiketmark{#1}\else\kc@bolummark{#1}\fi}%
+    \def\kc@etiketmark#1{%
+      \kc@ustolc{\MakeUppercase{#1}}%
+      \ifkc@ustsigar\def\kc@ustad{#1}\else
+        \def\kc@ustad{\@chapapp\ \kc@etiketno}\fi
+      \if@twoside
+        \markboth{\MakeUppercase{\kc@ustad}}{}%
+      \else
+        \markright{\MakeUppercase{\kc@ustad}}%
+      \fi}%
+    \def\kc@bolummark#1{%
+      \kc@ustolc{\MakeUppercase{\@chapapp\ \thechapter.\ #1}}%
+      \ifkc@ustsigar
+        \if@twoside
+          \markboth{\MakeUppercase{\ifnum\c@secnumdepth>\m@ne
+            \if@mainmatter\@chapapp\ \thechapter.\ \fi\fi #1}}{}%
+        \else
+          \markright{\MakeUppercase{\ifnum\c@secnumdepth>\m@ne
+            \if@mainmatter\@chapapp\ \thechapter.\ \fi\fi #1}}%
+        \fi
+      \else
+        \if@twoside
+          \markboth{\MakeUppercase{\ifnum\c@secnumdepth>\m@ne
+            \if@mainmatter\@chapapp\ \thechapter\fi\fi}}{}%
+        \else
+          \markright{\MakeUppercase{\ifnum\c@secnumdepth>\m@ne
+            \if@mainmatter\@chapapp\ \thechapter\fi\fi}}%
+        \fi
+      \fi}%
+    \if@twoside
+      \def\sectionmark#1{%
+        \kc@ustolc{\MakeUppercase{\thesection.\ #1}}%
+        \ifkc@ustsigar
+          \markright{\MakeUppercase{\ifnum\c@secnumdepth>\z@\thesection.\ \fi #1}}%
+        \else
+          \markright{\MakeUppercase{\ifnum\c@secnumdepth>\z@\thesection\fi}}%
+        \fi}%
+    \fi}%
+  \pagestyle{headings}}
+\makeatother
+
+
+% -- Kitaba özel preamble (preamble_ozel.tex) --
+\usepackage{pdfpages}
+\usepackage{pdflscape}
+
 \begin{document}
+
+
+\begin{titlepage}
+\centering{\Huge\bfseries Isıtma belgesi\par}\vspace{1cm}{\Large\itshape Kurulum\par}
+\end{titlepage}
 \frontmatter
 \tableofcontents
 \mainmatter
-\chapter{Isıtma}
-\section{Türkçe karakterler}
-Çalışma, ğ, ı, İ, ö, ş, ü; Ç, Ğ, Ö, Ş, Ü. \textit{Eğik}, \textbf{kalın}, \texttt{eşaralıklı}, \textsf{düz yazı}.
-\begin{otherlanguage}{english}The quick brown fox.\end{otherlanguage}
-\section{Matematik ve tablo}
-\[ E = mc^2, \qquad \int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}, \qquad \alpha\beta\gamma \]
+\part{Yapılar}
+\chapter{Metin}
+\section{Türkçe karakterler}\label{bolum}
+Çalışma, ğ, ı, İ, ö, ş, ü; Ç, Ğ, Ö, Ş, Ü. \textit{Eğik}, \textbf{kalın},
+\textbf{\textit{kalın eğik}}, \textsc{Küçük Büyük Harf}, \textsl{yatık},
+\texttt{eşaralıklı}, \texttt{\textbf{kalın kod}}, \texttt{\textit{eğik kod}},
+\textsf{düz}, \textsf{\textbf{düz kalın}}, \textsf{\textit{düz eğik}}.
+\uline{Altı çizili}, \sout{üstü çizili}, \textsuperscript{üst}, \textsubscript{alt}.
+{\tiny En küçük} {\scriptsize daha küçük} {\footnotesize küçük} {\large büyük}
+{\LARGE daha büyük} {\Huge en büyük}. Dipnot\footnote{Dipnotta \textbf{kalın} ve $x^2$.}.
+Yunanca Αθήνα ωμέγα, Kiril Привет \textbf{Кирилл} \textit{Курсив}, im ✓ ★ ✅ ❌ → ≤ ∞ ′.
+\begin{otherlanguage}{english}The quick brown fox jumps over the lazy dog.\end{otherlanguage}
+\subsection{Alt bölüm $E=mc^2$}
+Bkz. bölüm~\ref{bolum}, sayfa~\pageref{bolum}, \hyperref[bolum]{bağ}, kaynak~\cite{kaynak},
+\url{https://example.org/a_b?c=d}, \href{https://example.org}{adres}.
+\subsubsection{Daha alt}
+\paragraph{Paragraf başlığı} Metin. \subparagraph{Alt paragraf} Metin.
+\begin{itemize}\item Madde \begin{itemize}\item İç madde \begin{itemize}\item En iç
+\end{itemize}\end{itemize}\end{itemize}
+\begin{enumerate}[start=3]\item Üç \begin{enumerate}\item a \begin{enumerate}\item i
+\end{enumerate}\end{enumerate}\end{enumerate}
+\begin{description}\item[Terim] Açıklama\end{description}
+\begin{quote}\textit{Alıntı.}\end{quote}
+\begin{quotation}Uzun alıntı.\end{quotation}
+\begin{verse}Dize\\ dize\end{verse}
+\begin{center}Orta\end{center}
+\chapter{Matematik, tablo, kod}
+\section{Matematik}
+\begin{equation}\label{denklem} \int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2},
+\qquad \boldsymbol{\alpha}\beta\Gamma \in \mathbb{R}, \mathcal{L}, \mathfrak{g}, \mathscr{H},
+\mathbf{x}, \mathsf{T}, \mathtt{n}, \mathrm{d}, \bm{v} \tag{1.1} \end{equation}
+\begin{align} a &= b + \sum_{i=1}^{n} \binom{n}{i} \\ c &\le d \implies \vec{e} \otimes \hat{f} \end{align}
+\begin{gather*} \underbrace{x+y}_{z} \quad \overline{ab} \quad \xrightarrow{k} \end{gather*}
+\begin{multline*} a+b+c \\ +d+e+f \end{multline*}
+\[ \begin{cases} 1 & x>0 \\ 0 & \text{değilse} \end{cases}
+\quad \begin{pmatrix} a & b \\ c & d \end{pmatrix}
+\quad \begin{bmatrix} 1 \\ 2 \end{bmatrix} \quad \begin{vmatrix} 1 & 2 \\ 3 & 4 \end{vmatrix}
+\quad \left\{\begin{aligned} x &= 1 \\ y &= 2 \end{aligned}\right.
+\quad \begin{array}{c|c} p & q \\ \hline r & s \end{array} \]
+\section{Tablo ve şekil}
 \begin{table}[H]\centering
-\begin{tabular}{lr}\toprule Ad & Değer \\ \midrule Bir & 1 \\ İki & 2 \\ \bottomrule\end{tabular}
-\caption{Deneme tablosu}
+\begin{tabular}{l|r|p{3cm}}\toprule Ad & Değer & Not \\ \midrule Bir & 1 & \multicolumn{1}{c}{orta} \\
+\cmidrule(lr){1-2} İki & 2 & Uzun hücre metni \\ \hline \bottomrule\end{tabular}
+\caption{Deneme tablosu}\label{tablo}
 \end{table}
-\begin{itemize}\item Madde\end{itemize}
-\url{https://example.org}
+\begin{longtable}{ll}\caption{Uzun tablo}\\ \toprule A & B \\ \midrule \endhead 1 & 2 \\ \bottomrule\end{longtable}
+\begin{figure}[H]\centering
+\begin{subfigure}{0.4\textwidth}\centering\rule{2cm}{1cm}\caption{Sol}\end{subfigure}
+\begin{subfigure}{0.4\textwidth}\centering\rotatebox{90}{\rule{1cm}{1cm}}\caption{Sağ}\end{subfigure}
+\caption[Kısa]{Deneme şekli}
+\end{figure}
+\resizebox{0.5\textwidth}{!}{Sığdırılan metin} \fbox{çerçeve} \colorbox{yellow}{renkli zemin}
+\begin{landscape}Yan sayfa\end{landscape}
+\section{Kod ve kutu}
+\begin{lstlisting}[language=Python,caption={Örnek kod},label=kod,numbers=left]
+def topla(a, b=2):   # açıklama
+    return "uzun bir metin " + str(a + b) + " satırı kıracak kadar uzun bir metin " + "son"
+\end{lstlisting}
+\begin{lstlisting}[kckodvurgu,commandchars=!<>]
+!2def!0 f(x): !1# eğik!0 !3iki!0
+\end{lstlisting}
+\begin{Verbatim}[fontsize=\small,frame=single]
+ham metin
+\end{Verbatim}
+\begin{kckutu}Kutu metni.\end{kckutu}
+\begin{kckutu}[zemin=D6DFF7,cizgi=608DC7]
+Renkli kutu metni.
+\end{kckutu}
+\begin{thebibliography}{9}
+\bibitem{kaynak} Yazar, \textit{Eser}, 2026.
+\end{thebibliography}
+\appendix
+\chapter{Ek}
+Ek metni.
+
+
 \end{document}

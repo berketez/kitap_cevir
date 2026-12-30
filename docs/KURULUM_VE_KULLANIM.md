@@ -861,6 +861,8 @@ Her kitap kendi klasöründe toplanır: kaynak koddan kurulumda
 ├── glossary_shared.tsv       kitap sözlüğü (Bölüm 8.1)
 ├── glossary_shared.rapor.json  sözlük kurulumunun raporu: elenen terimler ve nedenleri (yerel model)
 ├── ocr_onarim.json           taranmış kitapta OCR onarımları ve şüpheli yerler (varsa)
+├── sayfa_denetimi.json       taranmış sayfalarda çıkarımın düşürdüğü içerik, sayfa sayfa (varsa)
+├── sayfa_gozu.json           bu denetim için macOS'un metin tanımasının okuması (yeniden okunmasın diye saklanır)
 ├── matematik_supheli.json    kaynak PDF'yle uyuşmayan formüller (PDF kaynağında)
 ├── source/                   ara LaTeX dosyaları ve görseller
 ├── compiled/                 derlenmiş PDF

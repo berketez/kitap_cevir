@@ -88,11 +88,11 @@ def test_display_ile_bolunmus_grup_tutarli_sayilir():
 
 
 def test_kisa_madde_modele_gitmez_ve_cevrildi_sayilmaz():
-    govde = ("\\begin{itemize}\n\\item No\n\\item or\n\\end{itemize}\n\n"
+    govde = ("\\begin{itemize}\n\\item Re\n\\item kg\n\\end{itemize}\n\n"
              + P1 + "\n")
     model = SahteModel()
     lt = sahte_cevirmenli(model)
     out = lt.translate(govde)
-    assert "\\item No" in out and "\\item or" in out
-    assert model.istek_sayisi("No") == 0
+    assert "\\item Re" in out and "\\item kg" in out
+    assert model.istek_sayisi("Re") == 0
     assert _sayac(lt) == (1, 1, 0, 0)

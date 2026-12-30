@@ -21,6 +21,7 @@ CLI:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -76,6 +77,11 @@ _TEX_MEMORY_TRAILER = "Here is how much of TeX's memory you used:"
 # Kesilmiş günlükte yeni kayıt başlatan satır başları: bunlar önceki 79
 # karakterlik satırın devamı sayılmaz.
 _TEX_LOG_RECORD_STARTS = ("Missing character: There is no ", "! ")
+
+
+# Makro tanımındaki parametre ("#2", iç içe tanımda "##1"): dosya adı değildir
+# ("\newcommand{\Gorsel}[2][]{\includegraphics[#1]{#2}}").
+_MACRO_PARAM_RE = re.compile(r"#\d")
 
 
 def _tex_log_is_wrapped(lines: List[str], width: int) -> bool:
@@ -215,6 +221,99 @@ def tex_log_counts(log_path: Path) -> Tuple[int, int]:
 
 
 # ---------------------------------------------------------------------------
+# Raporun kapsamı ve taranmış kitabın OCR denetim özetleri
+# ---------------------------------------------------------------------------
+# Puan yalnız TeX ve PDF yapısından hesaplanır (``_calculate_score``): OCR'ın
+# yanlış okuduğu ya da düşürdüğü metin puanı değiştirmez. Taranmış kitapta
+# "100/100" bu yüzden içerik doğruluğu sanılıyordu; rapor neyi ölçtüğünü
+# yazar ve kitap klasöründe duran OCR kayıtlarının özetini gösterir.
+SCORE_SCOPE_NOTE = (
+    "Puanın kapsamı: yalnız TeX ve PDF yapısı (derleme hatası, eksik görsel, "
+    "eksik karakter, boş sayfa). Çevirinin ve OCR metninin doğruluğu bu "
+    "puana girmez; kayıp ve çeviri denetimi qc_report.txt dosyasındadır."
+)
+# Sayfa denetimi: taranmış sayfaların ikinci bir okumayla karşılaştırması.
+PAGE_AUDIT_FILE = "sayfa_denetimi.json"
+_PAGE_AUDIT_KINDS = {
+    "duzyazi": "düzyazı", "denklem_no": "denklem numarası",
+    "altyazi": "altyazı", "tablo": "tablo",
+}
+# Raporda tek tek listelenen en çok kayıp yer (gerisi sayılır).
+PAGE_AUDIT_MAX_LISTED = 40
+_PAGE_AUDIT_TEXT_CHARS = 100
+
+
+def book_dir_of(tex_path: Path) -> Path:
+    """Kitap klasörü: ``<kitap>/source/book_tr.tex`` -> ``<kitap>``."""
+    parent = Path(tex_path).resolve().parent
+    return parent.parent if parent.name == "source" else parent
+
+
+def read_page_audit(book_dir: Path) -> Dict[str, object]:
+    """``sayfa_denetimi.json`` içeriği; dosya yok ya da okunamıyorsa ``{}``."""
+    try:
+        data = json.loads(
+            (Path(book_dir) / PAGE_AUDIT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("ozet"), dict):
+        return {}
+    return data
+
+
+def _audit_int(value: object) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) \
+        else None
+
+
+def page_audit_summary(data: Dict[str, object]) -> List[str]:
+    """Sayfa denetiminin rapor satırları. Yalnız dosyada bulunan sayılar
+    yazılır; eksik alan uydurulmaz."""
+    if not data:
+        return []
+    ozet = data.get("ozet")
+    ozet = ozet if isinstance(ozet, dict) else {}
+    out: List[str] = []
+    checked, total = _audit_int(data.get("denetlenen")), _audit_int(data.get("sayfa"))
+    if checked is not None:
+        text = f"denetlenen sayfa: {checked}"
+        if total is not None:
+            text += f"/{total}"
+        if data.get("yontem"):
+            text += f" ({data['yontem']})"
+        out.append(text)
+    lost = _audit_int(ozet.get("kayip"))
+    if lost is not None:
+        text = f"çıkarılan metinde bulunamayan yer: {lost}"
+        pages = _audit_int(ozet.get("kayip_sayfa"))
+        if lost and pages is not None:
+            text += f" ({pages} sayfada)"
+        out.append(text)
+    for key, label in (("kurtarilan", "sayfadan geri kazanılan yer"),
+                       ("dondurulen_sayfa", "döndürülerek okunan sayfa")):
+        n = _audit_int(ozet.get(key))
+        if n:
+            out.append(f"{label}: {n}")
+    return out
+
+
+def page_audit_losses(data: Dict[str, object]) -> List[str]:
+    """Denetimin kayıp saydığı yerler: "s. 268, denklem numarası: (9.87)"."""
+    items = data.get("kayip") if data else None
+    out: List[str] = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("tur") or "")
+        text = " ".join(str(item.get("metin") or "").split())
+        if len(text) > _PAGE_AUDIT_TEXT_CHARS:
+            text = text[:_PAGE_AUDIT_TEXT_CHARS].rstrip() + "…"
+        out.append(f"s. {item.get('sayfa', '?')}, "
+                   f"{_PAGE_AUDIT_KINDS.get(kind, kind or 'yer')}: {text}")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Report data classes
 # ---------------------------------------------------------------------------
 
@@ -306,6 +405,11 @@ class QualityReport:
     # Overall score
     score: float = 0.0  # 0-100
 
+    # Taranmış kitap: OCR onarımlarının tek satırlık özeti ve sayfa denetimi
+    # (kitap klasöründeki dosyalardan; dosya yoksa boş, rapora yazılmaz).
+    ocr_repairs: str = ""
+    page_audit: Dict[str, object] = field(default_factory=dict)
+
     @property
     def tex_error_count(self) -> int:
         """Günlükteki TeX hatası sayısı (tekilleştirilmiş kayıt)."""
@@ -331,6 +435,15 @@ class QualityReport:
         # Score
         grade = "A" if self.score >= 90 else "B" if self.score >= 75 else "C" if self.score >= 60 else "D" if self.score >= 40 else "F"
         print(f"\n⭐ Score: {self.score:.0f}/100 ({grade})")
+        print(f"   {SCORE_SCOPE_NOTE}")
+        audit = page_audit_summary(self.page_audit)
+        if self.ocr_repairs or audit:
+            print("\nTaranmış kitap (OCR denetimi, puana girmez):")
+            if self.ocr_repairs:
+                print(f"   OCR onarımları: {self.ocr_repairs} "
+                      "(ayrıntı: ocr_onarim.json)")
+            for line in audit:
+                print(f"   Sayfa denetimi, {line}")
 
         # Formulas
         f = self.formulas
@@ -405,6 +518,15 @@ class QualityReport:
                     print(f"  - {img.filename} (line {img.line_num}) "
                           f"-> {img.actual_path}")
 
+        losses = page_audit_losses(self.page_audit)
+        if losses:
+            print("\n--- SAYFA DENETİMİ: ÇIKARILAN METİNDE BULUNAMAYAN YERLER ---")
+            for line in losses[:PAGE_AUDIT_MAX_LISTED]:
+                print(f"  - {line}")
+            if len(losses) > PAGE_AUDIT_MAX_LISTED:
+                print(f"  ... +{len(losses) - PAGE_AUDIT_MAX_LISTED} yer daha "
+                      f"({PAGE_AUDIT_FILE})")
+
         if self.warnings:
             print(f"\n--- WARNINGS ({len(self.warnings)}) ---")
             for w in self.warnings[:10]:
@@ -470,6 +592,13 @@ class QualityInspector:
             report.pdf_size = pdf_path.stat().st_size
             self._analyze_pdf(pdf_path, report)
 
+        # Taranmış kitabın OCR kayıtları (puanı etkilemez)
+        from latex_pipeline import ocr_rapor
+        book_dir = book_dir_of(tex_path)
+        report.ocr_repairs = ocr_rapor.ozet_cumlesi(
+            ocr_rapor.ozet_oku(str(book_dir)))
+        report.page_audit = read_page_audit(book_dir)
+
         # Calculate score
         report.score = self._calculate_score(report)
 
@@ -508,7 +637,8 @@ class QualityInspector:
         # Images
         img_re = re.compile(r"\\includegraphics(?:\[.*?\])?\{([^}]+)\}")
         for i, line in enumerate(lines, 1):
-            m = img_re.search(line)
+            m = next((x for x in img_re.finditer(line)
+                      if not _MACRO_PARAM_RE.search(x.group(1))), None)
             if m:
                 filename = m.group(1)
                 found = False

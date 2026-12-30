@@ -688,8 +688,11 @@ def _ru_sifat_yalini(sozcuk: str, aile: Mapping[str, int], cins: str
     if not kok_duz or cins not in _RU_SIFAT_YALIN:
         return None
     kok = sozcuk[: len(kok_duz)]
-    # Kitapta geçen yalın biçim önceliklidir (vurgulu "-ой" dahil).
-    for b in sorted(aile, key=lambda x: (-aile[x], x)):
+    # Kitapta geçen yalın biçim önceliklidir (vurgulu "-ой" dahil). "-ой"
+    # dişil çekim eki de olabilir ("ракетной"): "-ый/-ий" yazımı görüldüyse
+    # daha seyrek olsa da yalın biçim odur.
+    for b in sorted(aile, key=lambda x: (_ru_duz(x).endswith("ой"),
+                                         -aile[x], x)):
         d = _ru_duz(b)
         if any(d == kok_duz + y for y in _RU_SIFAT_YALIN[cins]):
             return b
@@ -985,6 +988,7 @@ _GENEL_ADLAR: Dict[str, Tuple[str, ...]] = {
            "смысл", "слово", "человек", "день", "работа", "очередь"),
 }
 
+
 #: Özel ad adayı çıkarılan diller (C2, 2026-11-11): Kiril yazılı özel adın
 #: Latin harfli yazımı modelden alınıp sözlük girişi yapılır; başlıkta ve
 #: tabloda adın Kiril kalmasını önler. Latin alfabeli dillerde ad zaten
@@ -1166,6 +1170,18 @@ def _aday_sozluk_bicimi(anahtar: Tuple[str, ...], yuzeyler: Counter,
         return secilen, yalin, yalin and tekil
     secilen = _gozlenen_sozluk_bicimi(yuzeyler, dil)
     return secilen, True, _tekil_gorunumlu(secilen, dil)
+
+
+def _baslik_sozcukleri(latex_govde: str) -> List[List[str]]:
+    """Başlıkların sözcük dizileri (öbek sınırında bölünmüş; özgün yazım)."""
+    out: List[List[str]] = []
+    for bm in _BASLIK_RE.finditer(latex_govde or ""):
+        icerik = bm.group(0)[bm.group(0).rindex("{") + 1:-1]
+        for parca in _OBEK_SINIRI_RE.split(govdeyi_temizle(icerik)):
+            toks = _belirtecler(parca)
+            if toks:
+                out.append(toks)
+    return out
 
 
 def aday_terimler(latex_govde: str, kaynak_dil: str,
@@ -1557,6 +1573,9 @@ KAYNAK_CURATED = "curated"
 #: Girdinin kaynağı: ``glossary_shared.tsv``'den okundu (kullanıcı, TeX
 #: yolu çevirmeni ya da önceki koşu).
 KAYNAK_DOSYA = "dosya"
+#: Girdinin kaynağı: gezegen adı (:func:`gezegen_girisleri`; kitapta başka
+#: gezegen adları da geçtiği için anlamı kesin).
+KAYNAK_GEZEGEN = "gezegen"
 
 
 @dataclass
@@ -2133,8 +2152,11 @@ class KitapSozlugu:
 
     def _metin_kok_adaylari(self, sozcuk: str) -> FrozenSet[str]:
         """Metindeki sözcüğün kök adayları. Almancada büyük harfli sözcük ad
-        da olabilir, cümle başındaki sıfat da: iki okuma birlikte."""
+        da olabilir, cümle başındaki sıfat da: iki okuma birlikte. İngilizce
+        iyelik ekli biçim ("Mercury's") yalın girişi de bulur."""
         adaylar = _kok_adaylari(sozcuk, self.kaynak_dil)
+        if self.kaynak_dil == "en" and sozcuk[-2:] in ("'s", "’s"):
+            adaylar = adaylar | _kok_adaylari(sozcuk[:-2], self.kaynak_dil)
         if self.kaynak_dil == "de" and sozcuk[:1].isupper():
             adaylar = adaylar | _kok_adaylari(sozcuk.lower(), self.kaynak_dil)
         return adaylar
@@ -2228,7 +2250,16 @@ class KitapSozlugu:
                 if id(g) in bolunenler:
                     self._istem_atlamayi_say(metin, g)
             gecen = [g for g in gecen if id(g) not in bolunenler]
-        return [(g.kaynak, g.hedef) for g in gecen[:max(0, int(en_cok))]]
+        sinir = max(0, int(en_cok))
+        if len(gecen) > sinir:
+            # Sınır aşılıyorsa çok sözcüklü (daha özgül) terim önce seçilir:
+            # sık geçen tek sözcükler onu istemin dışına itmesin. Seçilenler
+            # metindeki sırayla verilir.
+            sirali = sorted(range(len(gecen)),
+                            key=lambda i: " " not in gecen[i].kaynak)
+            secilen = set(sirali[:sinir])
+            gecen = [g for i, g in enumerate(gecen) if i in secilen]
+        return [(g.kaynak, g.hedef) for g in gecen]
 
     def _istem_atlamayi_say(self, metin: str, g: SozlukGirdisi) -> None:
         """İsteme eklenmeyen (segment, terim) çiftini bir kez say; terimi
@@ -2846,6 +2877,73 @@ def kitaptaki_curated(latex_govde: str,
         gorulen.add(t.lower())
         out.append(SozlukGirdisi(t, curated[t], kaynak_turu=KAYNAK_CURATED))
     return out
+
+
+#: Gezegen adları: kaynak yazım -> Türkçesi. Yazımı ya da anlamı alanla
+#: kesinleşen tek özel ad kümesi: tek başına sorulunca "Mercury" metal
+#: ("cıva"), "Jupiter" özgün yazımıyla döner. Yazımı aynı kalan "Mars" yalnız
+#: kanıttır, giriş olmaz.
+_GEZEGEN_ADLARI: Dict[str, Dict[str, str]] = {
+    dil: dict(zip(adlar, ("Merkür", "Venüs", "Mars", "Jüpiter", "Satürn",
+                          "Uranüs", "Neptün", "Plüton")))
+    for dil, adlar in {
+        "en": ("Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus",
+               "Neptune", "Pluto"),
+        "de": ("Merkur", "Venus", "Mars", "Jupiter", "Saturn", "Uranus",
+               "Neptun", "Pluto"),
+        "fr": ("Mercure", "Vénus", "Mars", "Jupiter", "Saturne", "Uranus",
+               "Neptune", "Pluton"),
+        "es": ("Mercurio", "Venus", "Marte", "Júpiter", "Saturno", "Urano",
+               "Neptuno", "Plutón"),
+        "it": ("Mercurio", "Venere", "Marte", "Giove", "Saturno", "Urano",
+               "Nettuno", "Plutone"),
+        "ru": ("Меркурий", "Венера", "Марс", "Юпитер", "Сатурн", "Уран",
+               "Нептун", "Плутон"),
+    }.items()
+}
+# Ardından tireli sayı gelen ad araç adıdır ("Saturn-5", "Venera-9"):
+# gezegen kanıtı değildir.
+_ARAC_ADI_RE = re.compile(r"[^\W\d_]+[-‐–—]\d\w*")
+#: Bir gezegen adının anlamı, kitapta en az bu kadar BAŞKA gezegen adı
+#: geçiyorsa kesindir (kimya kitabındaki "Mercury" cıvadır).
+GEZEGEN_KANITI_EN_AZ = 2
+
+
+def gezegen_girisleri(latex_govde: str, kaynak_dil: str
+                      ) -> List[SozlukGirdisi]:
+    """Kitapta geçen gezegen adlarının kesin sözlük girişleri.
+
+    Ad büyük harfle geçmeli ve kitapta en az :data:`GEZEGEN_KANITI_EN_AZ`
+    başka gezegen adı bulunmalı. Aynı sözcük küçük harfle de geçiyorsa
+    ("mercury", "уран": metal) o ad girmez: sözlük eşleşmesi harf
+    büyüklüğüne bakmaz, metali de gezegen yapardı.
+    """
+    dil = (kaynak_dil or "en").lower()
+    adlar = _GEZEGEN_ADLARI.get(dil)
+    if not adlar or not latex_govde:
+        return []
+    kokler = {ad: _kok_adaylari(ad, dil) for ad in adlar}
+    buyukler: Set[str] = set()
+    kucukler: Set[str] = set()
+    metin = _ARAC_ADI_RE.sub(" ", govdeyi_temizle(latex_govde))
+    for tok in dict.fromkeys(_belirtecler(metin)):
+        # Uzunluk sınırı: kök adayları kaba kesimdir, ek en çok üç harftir
+        # ("Меркурия"); daha uzun sözcük başka addır.
+        for ad, k in kokler.items():
+            if (abs(len(tok) - len(ad)) <= 3
+                    and _iyeliksiz_kokler(tok, dil) & k):
+                (buyukler if _buyuk_harf(tok) else kucukler).add(ad)
+    if len(buyukler) <= GEZEGEN_KANITI_EN_AZ:
+        return []
+    return [SozlukGirdisi(ad, hedef, kaynak_turu=KAYNAK_GEZEGEN)
+            for ad, hedef in adlar.items()
+            if ad in buyukler and ad not in kucukler and ad != hedef]
+
+
+def _iyeliksiz_kokler(tok: str, dil: str) -> FrozenSet[str]:
+    """Sözcüğün kök adayları; İngilizce ve Almanca iyelik eki ("Mercury's")
+    atılmış biçimiyle."""
+    return _kok_adaylari(re.sub(r"['’]s?$", "", tok), dil)
 
 
 def _baglamli_metin(aday: TerimAdayi) -> str:
@@ -3476,13 +3574,11 @@ def anahtar_terimler(adaylar: Iterable["TerimAdayi"], latex_govde: str,
     if not tekler:
         return frozenset()
     baslik_kokleri: Set[str] = set()
-    for bm in _BASLIK_RE.finditer(latex_govde or ""):
-        icerik = bm.group(0)[bm.group(0).rindex("{") + 1:-1]
-        for parca in _OBEK_SINIRI_RE.split(govdeyi_temizle(icerik)):
-            for tok in _belirtecler(parca):
-                baslik_kokleri |= _kok_adaylari(tok, dil)
-                if dil != "de":
-                    baslik_kokleri |= _kok_adaylari(tok.lower(), dil)
+    for toks in _baslik_sozcukleri(latex_govde):
+        for tok in toks:
+            baslik_kokleri |= _kok_adaylari(tok, dil)
+            if dil != "de":
+                baslik_kokleri |= _kok_adaylari(tok.lower(), dil)
     sik = sorted(tekler, key=lambda a: -a.siklik)[:ANAHTAR_TERIM_UST_SIRA]
     secilen = {a.terim.lower() for a in sik}
     for a in tekler:
@@ -3572,11 +3668,17 @@ def sozluk_ici_tutarlilik(girdiler: Iterable[SozlukGirdisi], kaynak_dil: str,
          sözlükte biliniyorsa geriye kalan sözcük terimin karşılığıdır
          ("force" -> "kuvvet", "thrust force" -> "itiş kuvveti": "thrust" ->
          "itiş"). Terim sözlükte KALIR.
+       * ÇOK SÖZCÜKLÜ terimin sık geçmesi doğruluğuna kanıt değildir (yanlışsa
+         sözlük onu bütün kitaba yayar). Terim ancak bileşiklerin en az yarısı
+         onu taşıyorsa ya da iki dilde aynı yazılan sözcüğü yalnız o
+         koruyorsa ("angular momentum" -> "açısal momentum") kalır; uymayan
+         bileşik ("angular momentum vector" -> "eylemsizlik vektörü")
+         türetilir ya da elenir. Kanıt yoksa ikisi de sözlüğe girmez.
        * Bu yapılamıyorsa: anahtar terim (*anahtar_terimler*; tek sözcüklü)
          kendi karşılığıyla kalır, uymayan bileşik türetilir ya da elenir.
          Öteki terim elenir; onunla aynı sözcüğü paylaşıp yine de uyuşmayan
-         bileşik de elenir (bağımsız bir okuma değil, tutarsız bir kısaltma),
-         ortak sözcüğü olmayan bileşik kalır.
+         ya da tek başına uymayan bileşik de elenir (hangisinin bozuk olduğu
+         bilinemez), birbirini destekleyen bileşikler kalır.
     3. Ortak sözcük çoğunluğu (:data:`NEDEN_CELISKI`): aynı kaynak sözcüğü
        paylaşan en az :data:`BILESEN_GRUP_EN_AZ` girişten biri dışında hepsi
        aynı Türkçe sözcüğü taşıyorsa o bir giriş elenir ("… body": dört
@@ -3772,6 +3874,28 @@ def sozluk_ici_tutarlilik(girdiler: Iterable[SozlukGirdisi], kaynak_dil: str,
                    for t in _tr_sozcukler(a) for u in _tr_sozcukler(b)
                    if len(u) >= BILESEN_SOZCUK_EN_AZ_HARF)
 
+    def _yazim_kaniti(a: int, i: int) -> int:
+        """*a* teriminin kaynak sözcüklerinden kaçı *i*'nin karşılığında aynı
+        yazımla duruyor ("angular momentum" -> "açısal momentum": 1)? İki
+        dilde aynı yazılan sözcük, karşılığın doğruluğuna modelden bağımsız
+        kanıttır."""
+        hedefte = {_tr_kucuk(t) for t in hedef_tok[i]}
+        return sum(t.lower() in hedefte for t in girdiler[a].kaynak.split()
+                   if len(t) >= BILESEN_SOZCUK_EN_AZ_HARF)
+
+    def _kisa_terim_baskin(a: int, uyan: Sequence[int],
+                           uymayan: Sequence[int]) -> bool:
+        """Çok sözcüklü *a* terimi, uymayan bileşiklere karşı kalır mı?
+
+        Kısa terimin sık geçmesi doğruluğuna kanıt değildir: yanlışsa sözlük
+        onu bütün kitaba yayar. Ya bileşiklerin en az yarısı onu destekler ya
+        da yazım kanıtı uymayanların hepsinden güçlüdür."""
+        if len(kokler[a]) < 2 or any(_korunan(b) for b in uymayan):
+            return False
+        if uyan:
+            return len(uymayan) <= len(uyan)
+        return all(_yazim_kaniti(a, a) > _yazim_kaniti(a, b) for b in uymayan)
+
     for a in range(n):
         if not _canli(a) or not kokler[a]:
             continue
@@ -3786,7 +3910,8 @@ def sozluk_ici_tutarlilik(girdiler: Iterable[SozlukGirdisi], kaynak_dil: str,
         if not uymayan:
             continue
         tek_sozcuk = len(kokler[a]) == 1
-        if not (_korunan(a) or len(uyan) > len(uymayan)):
+        if not (_korunan(a) or len(uyan) > len(uymayan)
+                or _kisa_terim_baskin(a, uyan, uymayan)):
             # Terimin kendi karşılığını bileşikler desteklemiyor.
             if tek_sozcuk and not uyan:
                 cozum = _bilesikten_coz(a, uymayan)
@@ -3809,8 +3934,13 @@ def sozluk_ici_tutarlilik(girdiler: Iterable[SozlukGirdisi], kaynak_dil: str,
                              f"bileşik terimde başka karşılık: "
                              f"'{girdiler[b].kaynak}' -> '{girdiler[b].hedef}'")
                 if not tek_sozcuk:
+                    # Tek başına uymayan bileşiğin de kanıtı yoktur: hangisinin
+                    # doğru olduğu bilinmiyorsa ikisi de sözlüğe girmez.
                     for b in uymayan:
-                        if not _korunan(b) and _ortak_sozcuk_var(a, b):
+                        if (not _korunan(b)
+                                and _yazim_kaniti(a, b) <= _yazim_kaniti(a, a)
+                                and (_ortak_sozcuk_var(a, b)
+                                     or (not uyan and len(uymayan) == 1))):
                             elenen[b] = (
                                 NEDEN_CELISKI,
                                 f"alt terim '{girdiler[a].kaynak}' -> "
@@ -4497,9 +4627,23 @@ def kitap_sozlugu_hazirla(latex_govde: str, kaynak_dil: str, kitap_klasoru,
         adaylar = [a for a in adaylar
                    if a.terim.lower() not in alinan
                    and not any(y.lower() in alinan for y, _n in a.yuzeyler)]
+    # Gezegen adları modele sorulmaz: başka gezegenler de geçiyorsa karşılık
+    # kesindir. Elle doğrulanmış giriş varsa o kalır.
+    var_olan = {g.kaynak.lower() for g in girdiler}
+    gezegenler = [g for g in gezegen_girisleri(latex_govde, dil)
+                  if g.kaynak.lower() not in var_olan]
+    if gezegenler:
+        girdiler.extend(gezegenler)
+        for g in gezegenler:
+            rapor.giris(g.kaynak, g.hedef, kaynak_turu=KAYNAK_GEZEGEN)
+        alinan_gezegen = {g.kaynak.lower() for g in gezegenler}
+        adaylar = [a for a in adaylar if a.terim.lower() not in alinan_gezegen
+                   and not any(y.lower() in alinan_gezegen
+                               for y, _n in a.yuzeyler)]
     rapor.aday_sayisi = len(adaylar)
-    logger.info("Kitap sözlüğü: %d aday terim (%s), %d curated terim.",
-                len(adaylar), dil, len(girdiler))
+    logger.info("Kitap sözlüğü: %d aday terim (%s), %d curated terim, "
+                "%d gezegen adı.", len(adaylar), dil,
+                len(girdiler) - len(gezegenler), len(gezegenler))
 
     cevirmen = None
     if adaylar and cevirmen_saglayici is not None:
@@ -4794,6 +4938,15 @@ def _alan_bicimleri(alan: str) -> List[str]:
     return out
 
 
+#: Türemiş terimin ("tokenization") tabanı sayılacak en kısa giriş (harf):
+#: kısa sözcük başka sözcüğün başına rastlantıyla denk gelir ("mass" /
+#: "massage").
+TURETME_TABANI_EN_AZ_HARF = 5
+#: Aynı kökten iki Türkçe karşılığın ortak baş harf sayısı ("dönüşüm" /
+#: "dönüştürücü").
+TURETME_ORTAK_BAS_HARF = 4
+
+
 class KarsilikSecimleri:
     """Kitap sözlüğünün seçtiği Türkçe karşılıklar (QC: genel sözlük
     kuralıyla çelişki denetimi; sözlüğe dokunmaz).
@@ -4864,10 +5017,47 @@ class KarsilikSecimleri:
 
     def celisir_mi(self, terim: str, beklenen: str) -> bool:
         """Kitap kaynak dildeki *terim*i tanımlıyor ve seçtiği karşılık genel
-        sözlüğün *beklenen* karşılığı DEĞİL mi? (çelişki yoksa False)"""
-        secilenler = self._terimler.get(self._kok(terim))
+        sözlüğün *beklenen* karşılığı DEĞİL mi? (çelişki yoksa False)
+
+        Terimin kendisi kitapta yoksa türediği tek sözcüklü giriş geçerlidir:
+        kitap "token" için "jeton" seçtiyse genel sözlüğün "tokenization" ->
+        "belirteçleme" kuralı da kitabın seçimiyle çelişir."""
+        kok = self._kok(terim)
+        secilenler = self._terimler.get(kok)
         bek = _tr_belirtecler(beklenen)
-        if not secilenler or not bek:
+        if not bek:
             return False
+        if not secilenler:
+            return self._turetme_celisir(kok, bek)
         return not any(self._eslesir(bek, b, ekli_icerik=True)
                        for b in secilenler)
+
+    def alt_terimi_celisir_mi(self, terim: str, beklenen: str) -> bool:
+        """Çok sözcüklü *terim*in içinde kitabın tanımladığı bir terim geçiyor
+        ama *beklenen* karşılık kitabın o terime seçtiği karşılığı taşımıyor
+        mu? (genel başlık sözlüğünün "Thrust Coefficient" -> "İtki Katsayısı"
+        girişi, kitapta "thrust" -> "itme kuvveti" iken)"""
+        kok, bek = self._kok(terim), _tr_belirtecler(beklenen)
+        return bool(bek) and any(
+            len(k) < len(kok) and _alt_dizi_mi(k, kok)
+            and not any(_hedef_gecer_mi(bek, b) for b in bicimler)
+            for k, bicimler in self._terimler.items())
+
+    def _turetme_celisir(self, kok: Sequence[str], bek: Sequence[str]) -> bool:
+        """Tek sözcüklü terim, kitaptaki tek sözcüklü bir girişten türemiş
+        (onunla başlıyor; en uzunu) ve beklenen karşılığın başı o girişin
+        karşılığıyla ortak değil mi? ("orbital" -> "yörüngesel", kitapta
+        "orbit" -> "yörünge": ortak, çelişki yok)"""
+        if len(kok) != 1 or len(bek) != 1:
+            return False
+        tabanlar = [k for k in self._terimler
+                    if len(k) == 1 and len(k[0]) >= TURETME_TABANI_EN_AZ_HARF
+                    and len(k[0]) < len(kok[0]) and kok[0].startswith(k[0])]
+        if not tabanlar:
+            return False
+        bicimler = [b for b in self._terimler[max(tabanlar,
+                                                  key=lambda k: len(k[0]))]
+                    if len(b) == 1]
+        return bool(bicimler) and not any(
+            len(os.path.commonprefix([b[0], bek[0]])) >= TURETME_ORTAK_BAS_HARF
+            for b in bicimler)

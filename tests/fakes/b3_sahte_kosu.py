@@ -130,7 +130,8 @@ def markdown(adet: int) -> str:
 # Sahte sunucunun yanıtı ve istek sınıflaması
 # ---------------------------------------------------------------------------
 #: Sözlük-önce terim isteği: "ilk cümle\n\nterim" (kitap_sozlugu._baglamli_metin)
-#: ya da tek başına terim. Segment isteği paragraftır ("Section N" taşır).
+#: ya da tek başına terim. Segment isteği paragraftır ("Section N" taşır);
+#: terim isteğinin bağlam cümlesi de taşıyabilir, bu yüzden SON parçaya bakılır.
 _SEGMENT_IZI = re.compile(r"\bSection\s+\d+\b|<<")
 
 
@@ -177,7 +178,7 @@ class SahteYanit:
 
     def __call__(self, text: str, body) -> str:
         talimat, metin = istek_metni(body)
-        if _SEGMENT_IZI.search(metin):
+        if _SEGMENT_IZI.search(metin.rstrip().split("\n\n")[-1]):
             tur = "segment"
         elif metin.strip() == KITAP_BASLIGI:
             tur = "baslik"          # başlık sayfasının kitap adı

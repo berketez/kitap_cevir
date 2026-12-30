@@ -89,6 +89,7 @@ _JSON_FIELDS = (
     "ok", "error", "slug", "book_name", "output_dir", "export_tex",
     "export_tr_tex", "directive", "chapters", "extraction_reused",
     "export_tr_exists", "export_changed", "failed_pages", "ocr_onarim",
+    "sayfa_denetimi",
 )
 
 # F1-03 (2026-09-29): EXPORT.tex üretildi ama bazı PDF sayfaları çıkarılamadı
@@ -508,6 +509,13 @@ def main() -> int:
     if ocr_ozet:
         print(f"    OCR onarımı:      {ocr_rapor.ozet_cumlesi(ocr_ozet)}")
         print(f"                      Ayrıntı: {output_dir / ocr_rapor.DOSYA_ADI}")
+    # Taranmış kitapta sayfaların ikinci okumayla kayıp denetimi (dosya yalnız
+    # denetim yapıldıysa vardır).
+    sayfa_ozet = (ocr_rapor.sayfa_denetimi_oku(str(output_dir))
+                  if input_format == "pdf" else {})
+    if sayfa_ozet:
+        print(f"    Sayfa denetimi:   {ocr_rapor.sayfa_denetimi_cumlesi(sayfa_ozet)}")
+        print(f"                      Ayrıntı: {output_dir / ocr_rapor.SAYFA_DENETIMI_ADI}")
     print(f"{'='*60}")
     print("  Sıradaki adım:")
     print(f"    1) EXPORT.tex'i çevir → {export_tr_path.name} olarak KAYDET")
@@ -530,6 +538,7 @@ def main() -> int:
         export_changed=export_changed,
         failed_pages=failed_pages,
         ocr_onarim=ocr_ozet or None,
+        sayfa_denetimi=sayfa_ozet or None,
         **known,
     )
     return EXIT_PAGES_FAILED if failed_pages else 0

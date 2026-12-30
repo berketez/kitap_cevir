@@ -19,6 +19,14 @@ Dönüştürücü işaretleri satırlar işlenmeden önce ayıklar
 (:func:`isaretleri_ayikla`; yapı planı işaretleri hiç görmez) ve kutuyu
 ``\\begin{kckutu}`` … ``\\end{kckutu}`` olarak basar (ortam şablonda).
 
+Kutunun zemin ve çizgi rengi sayfanın görüntüsünden ölçülür
+(:func:`kutu_renkleri`) ve açılış satırında seçenek olur::
+
+    \\begin{kckutu}[zemin=D7DFF7,cizgi=618DC8]
+
+Değer altı onaltılık hane ya da ``yok``'tur (kaynakta zemin / çizgi yok).
+Seçeneksiz yazım ve ölçülemeyen renk şablonun varsayılan gri görünümüdür.
+
 Temkin ("emin değilsen dokunma"); aday dikdörtgen şu durumlarda kutu sayılmaz:
 
 - sayfa kenarına değiyor (taşma, çift sayfa yayılımı), sayfanın büyük
@@ -71,6 +79,46 @@ KUTU_BAS = "<!-- kc:kutu-bas -->"
 KUTU_SON = "<!-- kc:kutu-son -->"
 # Şablondaki LaTeX ortamının adı (latex_pipeline/templates/turkish_book.tex).
 ORTAM = "kckutu"
+ACILIS = "\\begin{" + ORTAM + "}"
+# Kutunun açılış satırı (isteğe bağlı köşeli ayraçta kaynak kutunun rengi) ve
+# kapanış satırı. Çevirmen satırı yer tutucuya alır, kalite denetimi metinden
+# çıkarır; ikisi de aynı deseni kullanır.
+SATIR_DESENI = (r"\\(?:begin\{" + ORTAM + r"\}(?:\[[^\]\n]*\])?"
+                r"|end\{" + ORTAM + r"\})")
+
+# --- Kutu renkleri -----------------------------------------------------------
+# Seçenek anahtarları ve şablondaki varsayılan renkler (turkish_book.tex:
+# kckutuzemin gray 0.95, kckutucerceve gray 0.45).
+VARSAYILAN_RENKLER = {"zemin": "F2F2F2", "cizgi": "737373"}
+# Kaynakta zemin ya da çizgi olmadığını anlatan seçenek değeri.
+RENK_YOK = "yok"
+_RENK_RE = re.compile(r"[0-9A-Fa-f]{6}|" + RENK_YOK)
+# Kutu metni siyah basılır: zeminin siyah metinle karşıtlığı WCAG 2'nin
+# normal metin eşiğinin (AA, 4,5:1) altındaysa zemin açılır.
+ZEMIN_KARSITLIGI_EN_AZ = 4.5
+# Koyu zemin, kendi renginin beyaza bu payla karışmış açık tonuna iner
+# (xcolor'daki "renk!15"): ton korunur, en koyu renkte bile karşıtlık 14:1'i
+# geçer.
+KOYU_ZEMIN_PAYI = 0.15
+# İki renk, bileşenlerinden biri bu kadar (0-255) ayrılıyorsa farklıdır
+# (BEYAZ_ESIGI ile aynı açıklık farkı).
+RENK_FARKI = 5
+# Ölçülen renk varsayılana bu kadar yakınsa varsayılandır (yuvarlama).
+VARSAYILAN_PAYI = 2
+# Zemin ölçümünün ve kenar ölçümünün büyütmesi (72 dpi'nin katı). Kenarda
+# 0,4 pt'lik çizgi en az iki tam piksel satırı kaplamalıdır.
+ZEMIN_OLCEGI = 2
+KENAR_OLCEGI = 8
+# Kenar şeridi: kenarın iki yanında bu kadar pt taranır; köşeler (yuvarlak
+# köşe, komşu kenarın çizgisi) uzunluğun bu oranı kadar dışarıda bırakılır.
+KENAR_PAYI = 4.0
+KOSE_ORANI = 0.1
+# Şeritteki bir piksel satırının en az bu oranı aynı renkteyse o satır
+# çizgidir: metin satırı ya da çizginin üstüne binen etiket bunu sağlamaz.
+CIZGI_DOLULUK_ORANI = 0.6
+# Çizgi, dört kenarın en az bu kadarında görülmelidir. Üç: sayfa sonunda
+# bölünen kutunun o yandaki kenarı çizilmez.
+CIZGI_KENAR_EN_AZ = 3
 
 # --- Çizim sınıflandırması ---------------------------------------------------
 # Çizgi (kural) sayılan çizimin ince kenarı en çok bu kadar (pt). \fbox /
@@ -573,6 +621,203 @@ def _ic_cizim_sayisi(aday: _Aday, ilkeller: List[_Ilkel]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Kutu renkleri
+# ---------------------------------------------------------------------------
+
+Renk = Tuple[int, int, int]
+
+
+def _renk_farki(a: Sequence[float], b: Sequence[float]) -> float:
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def _hex(renk: Sequence[int]) -> str:
+    return "%02X%02X%02X" % tuple(renk)
+
+
+def _hexten(deger: str) -> Renk:
+    return tuple(int(deger[k:k + 2], 16) for k in (0, 2, 4))  # type: ignore
+
+
+def siyah_metin_karsitligi(deger: str) -> float:
+    """Altı haneli rengin üstündeki siyah metnin WCAG 2 karşıtlık oranı."""
+    agirlik = (0.2126, 0.7152, 0.0722)
+    parlaklik = 0.0
+    for a, b in zip(agirlik, _hexten(deger)):
+        c = b / 255
+        parlaklik += a * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
+    return (parlaklik + 0.05) / 0.05
+
+
+def okunur_zemin(deger: str) -> str:
+    """Siyah metnin okunmadığı koyu zemini aynı tonun açığına indir."""
+    if siyah_metin_karsitligi(deger) >= ZEMIN_KARSITLIGI_EN_AZ:
+        return deger
+    return _hex([round(255 - KOYU_ZEMIN_PAYI * (255 - c)) for c in _hexten(deger)])
+
+
+def secenek_yaz(zemin: Optional[str], cizgi: Optional[str]) -> str:
+    """Açılış satırının seçeneği (``[zemin=…,cizgi=…]``) ya da "".
+
+    Geçersiz ya da boş değer yazılmaz (şablon o renk için varsayılanı
+    kullanır); ikisi de varsayılansa seçenek hiç yazılmaz."""
+    degerler: Dict[str, str] = {}
+    for ad, deger in (("zemin", zemin), ("cizgi", cizgi)):
+        if not deger or not _RENK_RE.fullmatch(deger):
+            continue
+        if deger != RENK_YOK:
+            deger = deger.upper()
+            if ad == "zemin":
+                deger = okunur_zemin(deger)
+            if _renk_farki(_hexten(deger), _hexten(VARSAYILAN_RENKLER[ad])) \
+                    <= VARSAYILAN_PAYI:
+                deger = VARSAYILAN_RENKLER[ad]
+        degerler[ad] = deger
+    if all(VARSAYILAN_RENKLER[ad] == d for ad, d in degerler.items()):
+        return ""
+    return "[" + ",".join(f"{ad}={d}" for ad, d in degerler.items()) + "]"
+
+
+def secenek_coz(metin: str) -> Dict[str, str]:
+    """Seçenek metnindeki geçerli ``zemin`` / ``cizgi`` değerleri; tanınmayan
+    anahtar ve bozuk değer atlanır."""
+    out: Dict[str, str] = {}
+    for oge in metin.strip().strip("[]").split(","):
+        ad, esit, deger = oge.partition("=")
+        ad, deger = ad.strip(), deger.strip()
+        if esit and ad in VARSAYILAN_RENKLER and _RENK_RE.fullmatch(deger):
+            out[ad] = deger
+    return out
+
+
+def _satir_renkleri(pix, dikey: bool) -> List[Tuple[Renk, float]]:
+    """Kenar şeridinin piksel satırları (dikey kenarda sütunları): en sık renk
+    ve satırdaki payı."""
+    import fitz  # PyMuPDF
+    k = fitz.IRect(pix.irect)
+    if dikey:
+        dilimler = [fitz.IRect(x, k.y0, x + 1, k.y1) for x in range(k.x0, k.x1)]
+    else:
+        dilimler = [fitz.IRect(k.x0, y, k.x1, y + 1) for y in range(k.y0, k.y1)]
+    out: List[Tuple[Renk, float]] = []
+    for d in dilimler:
+        oran, piksel = pix.color_topusage(clip=d)
+        out.append((tuple(piksel[:3]), oran))
+    return out
+
+
+def _arada_mi(renk: Renk, a: Renk, b: Renk) -> bool:
+    """*renk*, a ile b'nin karışımı mı (kenar yumuşatma pikseli)?"""
+    boy = sum((y - x) ** 2 for x, y in zip(a, b))
+    t = 0.0 if not boy else min(1.0, max(0.0, sum(
+        (r - x) * (y - x) for r, x, y in zip(renk, a, b)) / boy))
+    return _renk_farki(renk, [x + t * (y - x) for x, y in zip(a, b)]) <= RENK_FARKI
+
+
+def _parca_renkleri(sayfa, aday: "_Aday", satirlar: List[Tuple[Rect, str]]
+                    ) -> Tuple[List[Tuple[float, Renk]], List[Renk], Optional[Renk]]:
+    """Kutunun bir sayfadaki parçası: metin satırlarının arkasındaki renkler
+    (y, renk), çizgi görülen kenarların renkleri ve kutunun dışındaki renk."""
+    import fitz  # PyMuPDF
+    x0, y0, x1, y1 = aday.rect
+    liste = sayfa.get_displaylist()
+    pix = liste.get_pixmap(matrix=fitz.Matrix(ZEMIN_OLCEGI, ZEMIN_OLCEGI),
+                           clip=fitz.Rect(aday.rect), alpha=False)
+    zeminler: List[Tuple[float, Renk]] = []
+    for bbox, _metin in satirlar:
+        if _icerde_orani(bbox, aday.rect) < ICERIDE_ORANI:
+            continue
+        k = (fitz.Rect(bbox) * ZEMIN_OLCEGI).irect & fitz.IRect(pix.irect)
+        if not k.is_empty:
+            zeminler.append((bbox[1], tuple(pix.color_topusage(clip=k)[1][:3])))
+    if not zeminler:
+        return [], [], None
+    ic = _cogunluk(zeminler)
+    kx, ky = KOSE_ORANI * (x1 - x0), KOSE_ORANI * (y1 - y0)
+    seritler = [
+        (False, False, (x0 + kx, y0 - KENAR_PAYI, x1 - kx, y0 + KENAR_PAYI)),
+        (False, True, (x0 + kx, y1 - KENAR_PAYI, x1 - kx, y1 + KENAR_PAYI)),
+        (True, False, (x0 - KENAR_PAYI, y0 + ky, x0 + KENAR_PAYI, y1 - ky)),
+        (True, True, (x1 - KENAR_PAYI, y0 + ky, x1 + KENAR_PAYI, y1 - ky))]
+    cizgiler: List[Renk] = []
+    dislar: List[Renk] = []
+    for dikey, sonda, r in seritler:
+        renkler = _satir_renkleri(
+            liste.get_pixmap(matrix=fitz.Matrix(KENAR_OLCEGI, KENAR_OLCEGI),
+                             clip=fitz.Rect(r), alpha=False), dikey)
+        if not renkler:
+            continue
+        dis = renkler[-1 if sonda else 0][0]
+        dislar.append(dis)
+        adaylar = [c for c, oran in renkler if oran >= CIZGI_DOLULUK_ORANI
+                   and not _arada_mi(c, dis, ic)]
+        if adaylar:
+            cizgiler.append(max(adaylar, key=lambda c: min(_renk_farki(c, dis),
+                                                           _renk_farki(c, ic))))
+    return zeminler, cizgiler, _cogunluk([(0.0, d) for d in dislar])
+
+
+def _cogunluk(olcumler: Sequence[Tuple[float, Renk]]) -> Optional[Renk]:
+    """En çok ölçülen renk; eşitlikte aşağıdaki (başlık şeridinin altındaki
+    gövde) kazanır."""
+    say: Dict[Renk, Tuple[int, float]] = {}
+    for y, renk in olcumler:
+        n, alt = say.get(renk, (0, y))
+        say[renk] = (n + 1, max(alt, y))
+    return max(say, key=lambda c: say[c]) if say else None
+
+
+def kutu_renkleri(doc, parcalar: Sequence["_Aday"]
+                  ) -> Tuple[Optional[str], Optional[str]]:
+    """Kutunun kaynaktaki (zemin, çizgi) rengi; ``yok`` = kaynakta yok,
+    None = ölçülemedi (varsayılan görünüm).
+
+    Renk çizim komutlarından değil sayfanın görüntüsünden okunur: üst üste
+    dolgu, saydamlık, renk uzayı ve boyama sırası hesaba katılmış olur. Zemin,
+    metin satırlarının arkasındaki en sık renktir; koyu başlık şeridi olan
+    kutuda gövde satırları çoğunluktadır."""
+    zeminler: List[Tuple[float, Renk]] = []
+    cizgi_oy: List[Tuple[float, Renk]] = []
+    kenar_en_cok = 0
+    dis: Optional[Renk] = None
+    for sira, a in enumerate(parcalar):
+        sayfa = doc[a.sayfa]
+        if sayfa.rotation:          # çizim ile görüntünün koordinatı farklı
+            return None, None
+        z, c, d = _parca_renkleri(sayfa, a, _satirlar(sayfa))
+        zeminler += [(sira * 1e4 + y, renk) for y, renk in z]
+        cizgi_oy += [(0.0, renk) for renk in c]
+        kenar_en_cok = max(kenar_en_cok, len(c))
+        dis = d if dis is None else dis
+    zemin = _cogunluk(zeminler)
+    if zemin is None or dis is None:
+        return None, None
+    zemin_var = _renk_farki(zemin, dis) > RENK_FARKI
+    cizgi = _cogunluk(cizgi_oy) if kenar_en_cok >= CIZGI_KENAR_EN_AZ else None
+    if not zemin_var and cizgi is None:
+        return None, None           # kesikli çizgi gibi: ölçüt tanımadı
+    return (_hex(zemin) if zemin_var else RENK_YOK,
+            _hex(cizgi) if cizgi else RENK_YOK)
+
+
+def _renkleri_olc(doc, parcalar: Sequence["_Aday"]
+                  ) -> Tuple[Optional[str], Optional[str]]:
+    """:func:`kutu_renkleri`; ölçüm hatası kutuyu düşürmez, varsayılan renge
+    döner. Sayfa çizilirken MuPDF'in yazdığı biçim uyarıları susturulur."""
+    import fitz  # PyMuPDF
+    ileti = fitz.TOOLS.mupdf_display_errors()
+    fitz.TOOLS.mupdf_display_errors(False)
+    try:
+        return kutu_renkleri(doc, parcalar)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Kutu rengi ölçülemedi (s. %d), varsayılan renk: %s",
+                       parcalar[0].sayfa + 1, exc)
+        return None, None
+    finally:
+        fitz.TOOLS.mupdf_display_errors(ileti)
+
+
+# ---------------------------------------------------------------------------
 # Markdown eşleme
 # ---------------------------------------------------------------------------
 
@@ -907,8 +1152,10 @@ def _kutulari_bul(doc, markdown: str, rapor: KutuRaporu):
             rapor.atla("acik_uclu_bitiyor", sno, rect, e.ornek)
             continue
         bas, son = dizin.bloklar[k0].bas, dizin.bloklar[k1].son
+        zemin, cizgi = _renkleri_olc(doc, e.parcalar)
         kabul.append((bas, son, {
             "sayfa": sno,
+            "secenek": secenek_yaz(zemin, cizgi),
             "sayfalar": [p.sayfa + 1 for p in e.parcalar],
             "rect": tuple(round(v, 1) for v in rect),
             "blok": k1 - k0 + 1,

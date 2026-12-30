@@ -224,7 +224,10 @@ class ConsistencyChecker:
                     def _cased(m: "re.Match", _c: str = correct) -> str:
                         found = m.group(0)
                         if found[:1].isupper():
-                            return _c[:1].upper() + _c[1:]
+                            # Türkçe büyütme: "iletken" -> "İletken".
+                            first = {"i": "İ", "ı": "I"}.get(
+                                _c[:1], _c[:1].upper())
+                            return first + _c[1:]
                         return _c
 
                     new_text, n = re.subn(

@@ -158,9 +158,9 @@ class TestDisplaySonrasiKayanParca:
             + r" can be rewritten as " + PH,
             r"Sonuç olarak, disk \1’ın alanı \2 şeklinde yeniden yazılabilir.")])
         # C1 (2026-11-11, dalga C; okuma bulgusu B-1): "boş satırsız
-        # bitişik" ek dizgide yine satır başına düşüyordu; ek artık
-        # display'in sonuna metin kipinde alınır, kalan sözcük harfle başlar.
-        assert "\\[\nx = y + z\\text{’ın}\n\\]\nalanı" in out, out
+        # bitişik" ek dizgide yine satır başına düşüyordu. 24 Aralık 2026:
+        # ek taşıyıcı ada geçer, satır sözcükle başlar.
+        assert "\\[\nx = y + z\n\\]\nifadesinin alanı" in out, out
         assert not re.search(r"^[ \t]*’", out, re.M), out
         assert EQ_B + "\nşeklinde yeniden yazılabilir." in out
         assert lt.stats.display_suffix_attached == 1
@@ -171,9 +171,9 @@ class TestDisplaySonrasiKayanParca:
         lt, out = _run(body, [(
             r"Recalling that " + PH + r" the speed stays the same everywhere\.",
             r"\1’ı hatırlayarak hızın her yerde aynı kaldığı görülür.")])
-        # C1 (2026-11-11, B-1): ek display'in sonuna alınır (eskiden satır
-        # "’ı hatırlayarak …" diye başlıyordu).
-        assert ("\\[\nx = y + z\\text{’ı}\n\\]\nhatırlayarak hızın her yerde "
+        # Ek taşıyıcı ada geçer (eskiden satır "’ı hatırlayarak …" diye
+        # başlıyordu).
+        assert ("\\[\nx = y + z\n\\]\nifadesini hatırlayarak hızın her yerde "
                 "aynı kaldığı görülür.") in out, out
 
     def test_display_ayni_noktalamayla_bitiyorsa_tekrar_eklenmez(self):

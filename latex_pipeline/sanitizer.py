@@ -37,11 +37,24 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 # bunu doğrular); manuel modda MT-only alt küme çalışma anında ÇIKARILIR.
 from latex_pipeline.patterns import ALL_PROMPT_LEAK_PATTERNS as PROMPT_LEAK_PATTERNS
 from latex_pipeline.patterns import CHAPTER_LABEL_WORDS
+from latex_pipeline.patterns import CONTENTS_HEADING_NAMES
+from latex_pipeline.patterns import DISPLAY_CLOSE_PATTERN
+from latex_pipeline.patterns import DISPLAY_OPEN_PATTERN
+from latex_pipeline.patterns import NUMBER_WORD_VALUES
+from latex_pipeline.patterns import PART_LABEL_WORDS
 from latex_pipeline.patterns import XREF_LABEL_WORDS
 from latex_pipeline.patterns import FLOAT_CAPTION_MAX_CHARS
 from latex_pipeline.patterns import FRONT_MATTER_HEADING_NAMES
+from latex_pipeline.patterns import TR_CONTENTS_HEADING_NAMES
 from latex_pipeline.patterns import fold_accents
-from latex_pipeline.kutu_onarim import ORTAM as _KUTU_ORTAMI
+from latex_pipeline.patterns import roman_to_int
+from latex_pipeline.kutu_onarim import (
+    ACILIS as _KUTU_ACILIS,
+    ORTAM as _KUTU_ORTAMI,
+    VARSAYILAN_RENKLER as _KUTU_RENKLERI,
+    secenek_coz as _kutu_secenek_coz,
+    secenek_yaz as _kutu_secenek_yaz,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +155,8 @@ _MATH_ENV_RE = re.compile(
     r"\\end\{\1\}",
     re.DOTALL,
 )
-_DISPLAY_MATH_RE = re.compile(r"\\\[.*?\\\]", re.DOTALL)
+_DISPLAY_MATH_RE = re.compile(
+    DISPLAY_OPEN_PATTERN + r".*?" + DISPLAY_CLOSE_PATTERN, re.DOTALL)
 # Inline math satir sonu icerebilir (Marker cikti kirar): (?s) benzeri
 # genisletme, ANCAK paragraf siniri (bos satir) asilmaz — yoksa kacak tek
 # '$' tum paragraflari yutar. Eski satir-ici hali cok satirli '$...$'i
@@ -154,10 +168,23 @@ _INLINE_MATH_RE = re.compile(
 )
 
 # Code / verbatim environments -- must be stashed before sanitization.
+# fancyvrb/fvextra'nın Verbatim ailesi ve yıldızlı biçimler de koddur:
+# şablon lstlisting'i zaten Verbatim ile dizer, çevirmen doğrudan da yazabilir.
 _CODE_ENV_RE = re.compile(
-    r"\\begin\{(lstlisting|verbatim|minted)\}.*?\\end\{\1\}",
+    r"\\begin\{(lstlisting|verbatim\*?|minted|[BL]?Verbatim\*?)\}"
+    r".*?\\end\{\1\}",
     re.DOTALL,
 )
+# Kod ortamının içinde komut çalıştırabilen seçenekler (fancyvrb commandchars,
+# formatcom, codes…; minted/listings escapeinside, mathescape): böyle bir blok
+# harfiyen basılmaz, güvenlik filtresinden geçer.
+_CODE_OPTIONS_RE = re.compile(
+    r"\\begin\{[^}]*\}(?:\{[^}]*\})?[ \t]*"
+    r"\[(?P<secenek>(?:[^\[\]{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\]")
+_CODE_ACTIVE_OPTION_RE = re.compile(
+    r"\\begin\{[^}]*\}(?:\{[^}]*\})?\s*\[[^\]]*?"
+    r"(?:commandchars|formatcom|\bcodes|defineactive|escapeinside|escapechar"
+    r"|escapebegin|mathescape|texcl|texcomments)")
 
 # Denetim 2026-09-24 (M1#5): stash'in görmediği matematik/kod bağlamları.
 # Metin modu sarmalamaları (Yunan harfi, G3 sembolleri) bunların içine '$'
@@ -165,6 +192,14 @@ _CODE_ENV_RE = re.compile(
 # with $$"), '\verb|a ≤ b|' PDF'ye '$\leq$' diye basılıyordu.
 # \verb<c>...<c>: tek satır; ayraç harf, boşluk ya da '*' olamaz.
 _VERB_RE = re.compile(r"\\verb\*?([^\sA-Za-z*])[^\n]*?\1")
+# İkisi tek taramada, önce başlayan kazanır: "\verb|\begin{verbatim}|"
+# içindeki \begin bir ortam açmaz.
+_CODE_ANY_RE = re.compile(
+    r"\\verb\*?(?P<ayrac>[^\sA-Za-z*])[^\n]*?(?P=ayrac)"
+    r"|\\begin\{(?P<ortam>lstlisting|verbatim\*?|minted|[BL]?Verbatim\*?)\}"
+    r".*?\\end\{(?P=ortam)\}",
+    re.DOTALL,
+)
 # \(...\): en içteki çift; araya başka \( / \) ya da paragraf sınırı
 # girmez. Genel stash'e DEĞİL yalnız sarmalama stash'ine girer: Marker'ın
 # eşleşmeyen '\(2006)' ... '1989\)' artefaktları paragraf içinde birbirine
@@ -361,15 +396,228 @@ _TITLE_PAGE_FOLLOWER_NAMES = (FRONT_MATTER_HEADING_NAMES - _INTRO_HEADING_NAMES)
     "onsoz", "on soz", "sunus", "tesekkur", "tesekkurler", "ithaf",
     "icindekiler", "yazar hakkinda", "yazarlar hakkinda", "prolog",
 })
-# Bölüm etiketi başlığı (her düzey): "\chapter{Chapter 1}", "\section{Bölüm I}".
-_LABEL_HEADING_RE = re.compile(
-    r"\\(?:chapter|(?:sub)*section)\*?\{\s*" + CHAPTER_LABEL_WORDS
-    + r"\s+(\d+|[IVXLC]+)\s*\}")
 # Herhangi bir bölümleme başlığı (başlık argümanı tek düzey iç içe grup).
 _ANY_HEADING_RE = re.compile(
     r"\\(?:chapter|(?:sub)*section)\*?\{((?:[^{}]|\{[^{}]*\})*)\}")
 _LATEX_CMD_RE = re.compile(r"\\[A-Za-z@]+\*?(?:\[[^\]]*\])?|[{}]")
 _EPUB_SOURCE = "epub"
+
+
+# ---------------------------------------------------------------------------
+# Etiket taşıyan bölüm / kısım başlığı: "Bölüm 1", "Bölüm 1: Giriş",
+# "1. Bölüm", "Kısım I Temeller", "Birinci Bölüm", "Chapter One".
+# ---------------------------------------------------------------------------
+# Kaynakta yalnız "Chapter 1" adlı bölüm çevrilince sınıfın kendi "Bölüm 1"
+# öneki ile başlık aynı şeyi iki kez basıyor ("Kısım I" için de öyle). Başlık
+# SİLİNMEZ ve değişmez: önüne, yinelemeyi yalnız dizgide (sayaçla
+# karşılaştırarak) basmayan şablon komutu konur (bkz. turkish_book.tex,
+# \\kcbolumetiket). \\part yalnız kısım, \\chapter yalnız bölüm etiketiyle
+# eşlenir: "Kısım I" adlı \\chapter'da yineleme yoktur.
+CHAPTER_LABEL_COMMAND = "\\kcbolumetiket"
+
+
+# Yazıyla yazılmış sayı, 1-30. Altı kaynak dilin 1-20'si patterns.py'dedir;
+# burada Türkçe ve 21-30 vardır. Derlenen belge Türkçedir: asıl gereken
+# "Birinci Bölüm" / "Bölüm Bir"; öteki diller kaynak dilde kalmış başlık için.
+def _turkish_number_words() -> Tuple[Dict[str, int], Dict[str, int]]:
+    """Türkçe 1-30: (sayma, sıra) sözcükleri -> değer; "on bir" ve "onbir"."""
+    units = (("bir", "birinci"), ("iki", "ikinci"), ("üç", "üçüncü"),
+             ("dört", "dördüncü"), ("beş", "beşinci"), ("altı", "altıncı"),
+             ("yedi", "yedinci"), ("sekiz", "sekizinci"), ("dokuz", "dokuzuncu"))
+    tens = {10: ("on", "onuncu"), 20: ("yirmi", "yirminci"), 30: ("otuz", "otuzuncu")}
+    cardinals = {c: n for n, (c, _) in enumerate(units, 1)}
+    ordinals = {o: n for n, (_, o) in enumerate(units, 1)}
+    for ten, (card, ordinal) in tens.items():
+        cardinals[card], ordinals[ordinal] = ten, ten
+        for n, (unit, unit_ordinal) in enumerate(units, 1):
+            if ten + n <= 30:
+                for sep in (" ", ""):
+                    cardinals[card + sep + unit] = ten + n
+                    ordinals[card + sep + unit_ordinal] = ten + n
+    return cardinals, ordinals
+
+
+_TR_CARDINALS, _TR_ORDINALS = _turkish_number_words()
+# 21-30: (sıra sözcükleri, sayma sözcükleri); virgülle ayrılır. Almanca sıra
+# sözcüğünün çekim ekleri ve İspanyolca/İtalyanca dişil biçim aşağıda açılır.
+_LATE_NUMBER_WORDS = {
+    21: ("twenty-first,einundzwanzigste,двадцать первая,vingt-et-unième,"
+         "vigésimo primero,vigesimoprimero,ventunesimo",
+         "twenty-one,einundzwanzig,vingt-et-un,veintiuno,ventuno"),
+    22: ("twenty-second,zweiundzwanzigste,двадцать вторая,vingt-deuxième,"
+         "vigésimo segundo,vigesimosegundo,ventiduesimo",
+         "twenty-two,zweiundzwanzig,vingt-deux,veintidós,ventidue"),
+    23: ("twenty-third,dreiundzwanzigste,двадцать третья,vingt-troisième,"
+         "vigésimo tercero,vigesimotercero,ventitreesimo",
+         "twenty-three,dreiundzwanzig,vingt-trois,veintitrés,ventitré"),
+    24: ("twenty-fourth,vierundzwanzigste,двадцать четвёртая,vingt-quatrième,"
+         "vigésimo cuarto,vigesimocuarto,ventiquattresimo",
+         "twenty-four,vierundzwanzig,vingt-quatre,veinticuatro,ventiquattro"),
+    25: ("twenty-fifth,fünfundzwanzigste,двадцать пятая,vingt-cinquième,"
+         "vigésimo quinto,vigesimoquinto,venticinquesimo",
+         "twenty-five,fünfundzwanzig,vingt-cinq,veinticinco,venticinque"),
+    26: ("twenty-sixth,sechsundzwanzigste,двадцать шестая,vingt-sixième,"
+         "vigésimo sexto,vigesimosexto,ventiseiesimo",
+         "twenty-six,sechsundzwanzig,vingt-six,veintiséis,ventisei"),
+    27: ("twenty-seventh,siebenundzwanzigste,двадцать седьмая,vingt-septième,"
+         "vigésimo séptimo,vigesimoséptimo,ventisettesimo",
+         "twenty-seven,siebenundzwanzig,vingt-sept,veintisiete,ventisette"),
+    28: ("twenty-eighth,achtundzwanzigste,двадцать восьмая,vingt-huitième,"
+         "vigésimo octavo,vigesimoctavo,ventottesimo",
+         "twenty-eight,achtundzwanzig,vingt-huit,veintiocho,ventotto"),
+    29: ("twenty-ninth,neunundzwanzigste,двадцать девятая,vingt-neuvième,"
+         "vigésimo noveno,vigesimonoveno,ventinovesimo",
+         "twenty-nine,neunundzwanzig,vingt-neuf,veintinueve,ventinove"),
+    30: ("thirtieth,dreißigste,тридцатая,trentième,trigésimo,trentesimo",
+         "thirty,dreißig,trente,treinta,trenta"),
+}
+# Etiketin ÖNÜNDE sıra sözcüğü beklenir ("Erstes Kapitel"); sayma sözcüğü
+# orada miktardır: "Zwei Kapitel", "Un chapitre", "Bir Bölüm".
+_COUNT_BEFORE_LABEL = frozenset(
+    "un une uno eins zwei drei vier fünf sechs sieben acht neun zehn elf zwölf "
+    "dreizehn vierzehn fünfzehn sechzehn siebzehn achtzehn neunzehn zwanzig".split())
+
+
+def _number_word_key(word: str) -> str:
+    """Arama anahtarı: aksansız, küçük harf, noktasız ı = i, tek boşluk."""
+    folded = fold_accents(word).lower().replace("ı", "i").replace("ß", "ss")
+    return re.sub(r"[-\s]+", " ", folded).strip()
+
+
+def _build_label_numbers() -> Tuple[Dict[str, int], Dict[str, int]]:
+    """(etiketten sonra, etiketten önce) geçerli sözcükler -> değer."""
+    before = dict(_TR_ORDINALS)
+    before.update((w, v) for w, v in NUMBER_WORD_VALUES.items()
+                  if w not in _COUNT_BEFORE_LABEL)
+    after = {**NUMBER_WORD_VALUES, **_TR_CARDINALS}
+    for value, (ordinals, cardinals) in _LATE_NUMBER_WORDS.items():
+        for w in ordinals.split(","):
+            forms = [w]
+            if w.endswith("igste"):
+                forms += [w + end for end in ("s", "r", "n", "m")]
+            elif w.endswith("o"):
+                forms.append(re.sub(r"o\b", "a", w))
+            for f in forms:
+                before[f] = after[f] = value
+        after.update((w, value) for w in cardinals.split(","))
+    return after, before
+
+
+def _number_words_re(words: Dict[str, int]) -> str:
+    """Uzundan kısaya, aksanlı ya da aksansız yazım; sözcük sınırında biter."""
+    def one(word: str) -> str:
+        out = []
+        for ch in word:
+            base = fold_accents(ch)
+            out.append(r"[-\s]+" if ch in "- " else "(?:ß|ss)" if ch == "ß"
+                       else f"[{base}{ch}]" if base != ch else ch)
+        return "".join(out)
+    return (r"(?i:" + "|".join(one(w) for w in sorted(
+        words, key=lambda w: (-len(w), w))) + r")(?![\w'’\-])")
+
+
+_AFTER_LABEL, _BEFORE_LABEL = _build_label_numbers()
+_LABEL_NUMBER_VALUES = {
+    _number_word_key(w): v for w, v in {**_AFTER_LABEL, **_BEFORE_LABEL}.items()}
+
+
+def _label_title_re(words: str, reversed_words: str,
+                    ordinal_words: str) -> "re.Pattern[str]":
+    return re.compile(
+        r"(?:" + words + r"\s+(?:(?P<n1>\d{1,3}|[IVXLC]+)"
+        r"|(?P<w1>" + _number_words_re(_AFTER_LABEL) + r"))"
+        # Türkçe ve Almanca sıra: "1. Bölüm", "1. Kapitel".
+        r"|(?P<n2>\d{1,3})\.\s*" + reversed_words
+        + r"|(?P<w2>" + _number_words_re(_BEFORE_LABEL) + r")\s+" + ordinal_words + r")"
+        r"(?:(?P<bare>[\s.:]*)\Z"
+        r"|(?P<sep>\s*(?::|\||\.(?=\s)|[–—]|-{2,3}|-(?=\s)|\\\\(?:\[[^\]]*\])?)\s*)(?=\S)"
+        r"|(?P<space>\s+)(?=[^\W\d_]))")
+
+
+_LABEL_TITLE_RES = {
+    "chapter": _label_title_re(
+        CHAPTER_LABEL_WORDS, r"(?i:B[öo]l[üu]m|Kapitel)",
+        # İngilizce ters sıra ("First Book of Moses") etiket değil addır.
+        r"(?i:B[öo]l[üu]m|Kapitel|Chapitre|Cap[ií]tulo|Capitolo|Глава)"),
+    "part": _label_title_re(
+        PART_LABEL_WORDS, r"(?i:K[ıi]s[ıi]m|Teil)",
+        r"(?i:K[ıi]s[ıi]m|Teil|Buch|Часть|Книга|Partie|Livre|Parte|Libro)"),
+}
+_NUMBERED_CHAPTER_RE = re.compile(
+    r"\\(chapter|part)(?:\[(?:[^\[\]{}]|\{[^{}]*\})*\])?"
+    r"\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}")
+_LABEL_COMMAND_BEFORE_RE = re.compile(
+    re.escape(CHAPTER_LABEL_COMMAND) + r"(?:\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}){3}\s*\Z")
+
+
+def _split_label_title(title: str, level: str = "chapter"
+                       ) -> Optional[Tuple[int, int, str]]:
+    """Başlık kendi düzeyinin etiketiyle mi başlıyor: ``(tür, sayı, ad)`` ya da
+    ``None``. *level*: "chapter" ya da "part".
+
+    Tür 0: yalnız etiket ("Bölüm 1", "\\textbf{BÖLÜM I}"); 1: ayraçlı ad
+    ("Bölüm 1: Giriş", "Bölüm 1. Giriş"); 2: ayraçsız ad ("Bölüm 1 Giriş").
+    """
+    title = title.strip()
+    plain = re.sub(r"\s+", " ", _LATEX_CMD_RE.sub(" ", title)).strip()
+    pattern = _LABEL_TITLE_RES[level]
+    m = pattern.match(plain)
+    if m is None or m.group("bare") is None:
+        m = pattern.match(title)
+        if m is None:
+            return None
+    raw = m.group("n1") or m.group("n2")
+    if raw is None:
+        number = _LABEL_NUMBER_VALUES.get(
+            _number_word_key(m.group("w1") or m.group("w2")), 0)
+    else:
+        number = int(raw) if raw.isdigit() else roman_to_int(raw)
+    if number < 1:
+        return None
+    # "Bölüm 1–3: Kuvvetler", "Bölüm 1--3 Özeti": sayı değil aralık.
+    if m.group("sep") and re.match(r"\s*(?:[–—]|-+)", m.group("sep")) \
+            and re.match(r"(?:\d|[IVXLC]+\b)", pattern.sub("", title, count=1)
+                         or plain[m.end():]):
+        return None
+    if m.group("bare") is not None:
+        return 0, number, ""
+    return (1 if m.group("sep") else 2), number, title[m.end():].strip()
+
+
+# ---------------------------------------------------------------------------
+# Basılı içindekiler sayfalarından sızan üst bilgi: "ii \\textit{CONTENTS}".
+# ---------------------------------------------------------------------------
+# Sayfa numarası (Roma ya da Arap) + içindekiler adı, ya da tersi; sayfalama
+# artığıdır. Yalnız ön maddede (ilk numaralı başlıktan önce) ve kendi
+# paragrafında duran satır silinir. Komşu satır da "ad … sayfa no" biçimindeyse
+# satır, basılı içindekiler listesinin kendi girdisidir ("Contents ix"): kalır.
+_ALL_CONTENTS_NAMES = CONTENTS_HEADING_NAMES | TR_CONTENTS_HEADING_NAMES
+_CONTENTS_HEAD_SEP = r"(?:\s*[◾■▪|•·—–-]\s*|\s+)"
+_CONTENTS_HEAD_RE = re.compile(
+    r"(?:(?P<p1>[ivxlcdm]+|\d{1,3})" + _CONTENTS_HEAD_SEP + r"(?P<n1>[^\d\n]*[^\W\d_])"
+    r"|(?P<n2>[^\W\d_][^\d\n]*?)" + _CONTENTS_HEAD_SEP + r"(?P<p2>[ivxlcdm]+|\d{1,3}))")
+_TOC_LIST_ENTRY_RE = re.compile(
+    r"[^\W\d_]{2,}.*?(?:\s|\.{2,}|\\dotfill|\\hfill)\s*(?:[ivxlcdm]+|\d{1,4})\Z",
+    re.IGNORECASE)
+_NUMBERED_HEADING_RE = re.compile(
+    r"\\(?:part|chapter|(?:sub)*section)\s*(?:\[[^\]\n]*\])?"
+    r"\{((?:[^{}]|\{[^{}]*\})*)\}")
+
+
+def _is_contents_running_head(line: str) -> bool:
+    """Satır içindekiler sayfasının üst bilgisi mi ("ii CONTENTS",
+    "\\textit{İÇİNDEKİLER} iii")? Sayfa numarası zorunludur."""
+    m = _CONTENTS_HEAD_RE.fullmatch(_heading_key(line))
+    if m is None:
+        return False
+    page = m.group("p1") or m.group("p2")
+    name = (m.group("n1") or m.group("n2")).strip()
+    # Ön maddenin Roma sayfaları i, v, x ile yazılır (xl = 40 ve sonrası da
+    # olabilir); tek başına l, c, d, m sayfa değil madde harfidir.
+    if not page.isdigit() and (roman_to_int(page) < 1 or set(page) - set("ivxl")
+                               or page == "l"):
+        return False
+    return name in _ALL_CONTENTS_NAMES
 
 
 def _heading_key(title: str) -> str:
@@ -387,6 +635,13 @@ def _plain_text_len(segment: str) -> int:
     return len(re.sub(r"\s+", " ", text).strip())
 
 
+def _label_heading_number(heading: "re.Match[str]") -> int:
+    """``_ANY_HEADING_RE`` eşleşmesi yalnız bölüm etiketiyse sayısı ("Bölüm 1",
+    "1. Bölüm", "Birinci Bölüm"), değilse 0."""
+    parts = _split_label_title(heading.group(1))
+    return parts[1] if parts is not None and parts[0] == 0 else 0
+
+
 def _title_chapter_evidence(body: str) -> Tuple[Optional[str], str]:
     """İlk (etiket olmayan) \\chapter künye/ön madde bölümü mü?
 
@@ -398,7 +653,7 @@ def _title_chapter_evidence(body: str) -> Tuple[Optional[str], str]:
     for m in _ANY_HEADING_RE.finditer(body):
         if not m.group(0).startswith("\\chapter"):
             continue
-        if _LABEL_HEADING_RE.fullmatch(m.group(0)):
+        if _label_heading_number(m):
             continue
         first = m
         break
@@ -410,16 +665,13 @@ def _title_chapter_evidence(body: str) -> Tuple[Optional[str], str]:
     for prev in _ANY_HEADING_RE.finditer(before):
         pass
     if (prev is not None and prev.end() == len(before)
-            and _LABEL_HEADING_RE.fullmatch(prev.group(0))):
+            and _label_heading_number(prev)):
         return title, ""  # ilk chapter'ın kendisi etiketli: gerçek bölüm
     nxt = _ANY_HEADING_RE.search(body, first.end())
-    lab = _LABEL_HEADING_RE.fullmatch(nxt.group(0)) if nxt else None
-    if lab and lab.group(1) in ("1", "I"):
-        return title, "label-1"
     for ch in _ANY_HEADING_RE.finditer(body, first.end()):
         if not ch.group(0).startswith("\\chapter"):
             continue
-        if _LABEL_HEADING_RE.fullmatch(ch.group(0)):
+        if _label_heading_number(ch):
             continue
         if _heading_key(ch.group(1)) in _TITLE_PAGE_FOLLOWER_NAMES:
             return title, "front-matter-next"
@@ -427,6 +679,8 @@ def _title_chapter_evidence(body: str) -> Tuple[Optional[str], str]:
     seg_end = nxt.start() if nxt else len(body)
     if _plain_text_len(body[first.end():seg_end]) <= _TITLE_PAGE_MAX_TEXT_CHARS:
         return title, "title-page-text"
+    if nxt and _label_heading_number(nxt) == 1:
+        return title, "label-1"
     return title, ""
 
 
@@ -674,11 +928,11 @@ def _stash_protected(text: str) -> Tuple[str, List[str]]:
     def _repl(m: re.Match) -> str:
         return _push(m.group(0))
 
-    # Order: broader patterns first. Kod (ortam ve \verb) matematikten
-    # önce: içindeki '$' matematik sayılmasın.
+    # Kod (ortam ve \verb) her şeyden önce: kod örneğindeki '$' ya da
+    # \begin{align} matematik sayılmasın (matematik bölgelerinin onarımları
+    # ve güvenlik filtresi kitaptaki LaTeX örneğini değiştirmesin).
+    text = _CODE_ANY_RE.sub(_repl, text)
     text = _MATH_ENV_RE.sub(_repl, text)
-    text = _CODE_ENV_RE.sub(_repl, text)
-    text = _VERB_RE.sub(_repl, text)
     text = _stash_dollar_display(text, _push)
     text = _DISPLAY_MATH_RE.sub(_repl, text)
     text = _INLINE_MATH_RE.sub(lambda m: _repl(m), text)
@@ -758,8 +1012,39 @@ def _restore_stash(text: str, stash: List[str]) -> str:
 
 
 def _is_code_zone(zone: str) -> bool:
-    """Stash bölgesi kod mu (verbatim/lstlisting/minted ortamı ya da \\verb)?"""
-    return bool(_CODE_ENV_RE.match(zone) or _VERB_RE.match(zone))
+    """Stash bölgesi harfiyen basılan kod mu (kod ortamı ya da \\verb)?
+
+    İçinde komut çalıştırabilen seçenekli blok (``commandchars`` vb.) kod
+    sayılmaz: içeriği TeX tarafından yürütülür, güvenlik filtresi uygulanır."""
+    if _VERB_RE.match(zone):
+        return True
+    return bool(_CODE_ENV_RE.match(zone)
+                and not _CODE_ACTIVE_OPTION_RE.match(zone))
+
+
+_CODE_STASH_RE = re.compile(r"__SANKOD_(\d+)__")
+
+
+def _outside_code(text: str, step: Callable[[str], str]) -> str:
+    """*step* geçişini kod örneklerinin (kod ortamları, ``\\verb``) dışına
+    uygular; örnekler bayt bayt korunur.
+
+    Genel stash açıldıktan sonra ya da kurulmadan önce koşan geçişler içindir:
+    onlar kitaptaki LaTeX örneğini de (uzun ``\\[…\\]``, ``\\bar``,
+    ``\\chapter``) gövde sanıp değiştiriyordu.
+    """
+    zones: List[str] = []
+
+    def _push(m: "re.Match[str]") -> str:
+        zones.append(m.group(0))
+        return f"__SANKOD_{len(zones) - 1}__"
+
+    text = step(_CODE_ANY_RE.sub(_push, text))
+    if not zones:
+        return text
+    return _CODE_STASH_RE.sub(
+        lambda m: zones[int(m.group(1))] if int(m.group(1)) < len(zones)
+        else m.group(0), text)
 
 
 # ---------------------------------------------------------------------------
@@ -2511,9 +2796,8 @@ _SETCOUNTER_FOOTNOTE_RE = re.compile(
 
 
 def _code_spans(text: str) -> List[Tuple[int, int]]:
-    """Kod örneklerinin (verbatim/lstlisting/minted ortamı, \\verb) aralıkları."""
-    return [(c.start(), c.end()) for rx in (_CODE_ENV_RE, _VERB_RE)
-            for c in rx.finditer(text)]
+    """Kod örneklerinin (kod ortamları, \\verb) aralıkları."""
+    return [(c.start(), c.end()) for c in _CODE_ANY_RE.finditer(text)]
 
 
 def _in_spans(start: int, end: int, spans: List[Tuple[int, int]]) -> bool:
@@ -3290,6 +3574,9 @@ class LatexSanitizer:
     # G3a-3: sanitize() çağrısı başına metin satırının em genişliği (yalnız
     # tam belgede önsözden okunur; None = bilinmiyor).
     _math_line_em: Optional[float] = None
+    # Önsöz \\kcbolumetiket'i tanımlıyor mu (yalnız tam belgede ölçülür;
+    # başka bir şablonda tanımsız komut derlemeyi kırardı).
+    _template_has_label_command: bool = False
     # Kaynak gövde (çevrilen metnin aslı). Verilirse yerel model kipinde
     # yalnız kaynakta GEÇMEYEN Çince/Japonca/Korece dizi silinir; verilmezse
     # hiçbiri silinmez, sayısı raporlanır.
@@ -3353,6 +3640,8 @@ class LatexSanitizer:
                  if _FULL_DOCUMENT_START_RE.match(latex_body) else None)
         self._math_line_em = (math_line_capacity_em(latex_body[:begin.start()])
                               if begin else None)
+        self._template_has_label_command = bool(
+            begin and CHAPTER_LABEL_COMMAND in latex_body[:begin.start()])
         if begin:
             preamble = self._filter_dangerous_commands(
                 latex_body[:begin.start()], report)
@@ -3386,16 +3675,21 @@ class LatexSanitizer:
         # ``\textit{e}free``. The trailing word stays in plain text where
         # glossary apply corrupts it (e.g. "free"\u2192"kullan\u0131ma a\u00e7\u0131k"). By
         # converting to proper math, we fix rendering AND get math protection.
-        latex_body = self._fix_textit_subscripts(latex_body, report)
+        latex_body = _outside_code(
+            latex_body, lambda t: self._fix_textit_subscripts(t, report))
 
         # --- Phase 0.6: \bar{X} \u2192 \overline{X} for STIX Two Math compat
         # STIX Two Math + unicode-math renders \bar accent on italic vars
         # in a way that visually resembles \u2260. \overline is more robust.
-        latex_body = self._bar_to_overline(latex_body, report)
+        latex_body = _outside_code(
+            latex_body, lambda t: self._bar_to_overline(t, report))
 
         # Stash protected zones so we never touch math / refs.
         body, stash = _stash_protected(latex_body)
         logger.debug("Stashed %d protected zones for sanitization.", len(stash))
+        # Kutu renkleri: güvenlik filtresinden önce (filtre izi seçeneğin
+        # içine yorum satırı yazardı), kod örnekleri yer tutucudayken.
+        body = self._normalize_box_options(body, report)
 
         # Apply cleaning passes (order matters).
         # --- Pre-translation cleanup ---
@@ -3453,8 +3747,9 @@ class LatexSanitizer:
         # \ensuremath, math ortamları) filtreden geçer: '$$\input{/etc/passwd}$$'
         # ve '\ensuremath{...}' stash'e alınınca filtreyi atlıyordu (denetim
         # 2026-09-24, M1#5 düzeltmesinin yan etkisi). Kod bölgeleri
-        # (verbatim/lstlisting/minted, \verb) harfiyen dizilir: dokunulmaz.
-        stash = [zone if _is_code_zone(zone)
+        # (verbatim/lstlisting/minted, \verb) harfiyen dizilir: içine
+        # dokunulmaz, yalnız seçenekleri ([basicstyle=…]) süzülür.
+        stash = [self._filter_code_options(zone, report) if _is_code_zone(zone)
                  else self._filter_math_zone(zone, report)
                  for zone in stash]
         # G3a-6 (mt okuma MT-22): \substack koşulları alt alta (kod bölgesi
@@ -3536,10 +3831,11 @@ class LatexSanitizer:
         body = _restore_stash(body, stash)
 
         # T7: Bozuk footnote / HTML sup-sub (restore sonrası, math fragment görünür)
-        body = self._clean_sup_sub_markup(body, report)
+        body = _outside_code(
+            body, lambda t: self._clean_sup_sub_markup(t, report))
 
         # --- B21: TOC tabular sütun genişliği (compile öncesi son adım) ---
-        body = self._fix_toc_tabular_widths(body)
+        body = _outside_code(body, self._fix_toc_tabular_widths)
         # --- V1 denetimi (2026-09-29): sayfadan taşan tablo (yalnız tam
         # belge; QC/EPUB Phase 5.5 gövdesini okur). Uzun metinli sütunlar
         # kırılan p{} sütunu olur; eskiden 'l' sütunu sayfa kenarından taşıp
@@ -3552,19 +3848,22 @@ class LatexSanitizer:
             body = self._resolve_internal_links(body, report)
             # Display'den sonra tek başına satırda kalan noktalama display'e
             # alınır (yalnız tam belge: QC kaynakla aynı satırı görür).
-            body = self._attach_lone_display_punctuation(body, report)
+            body = _outside_code(
+                body, lambda t: self._attach_lone_display_punctuation(t, report))
 
         # --- B24: Multi-line equation* → align* (2026-05-09) ---
         # equation* is single-line; multi-line content gets shrunk to
         # microscopic size by B22 resizebox. Detect multi-line equation*
         # blocks and convert them to align*.
-        body = self._multiline_equation_to_align(body, report)
+        body = _outside_code(
+            body, lambda t: self._multiline_equation_to_align(t, report))
 
         # --- B22: Overfull display-math wrap (2026-05-09) ---
         # Long single-line equations from converter overflow page margin.
         # Wrap them in \resizebox{\linewidth}{!}{$\displaystyle ...$} so they
         # always fit. Short equations are left untouched.
-        body = self._wrap_overfull_displaymath(body, report)
+        body = _outside_code(
+            body, lambda t: self._wrap_overfull_displaymath(t, report))
 
         # --- B23: Figure float placement (2026-05-09) ---
         # ``\begin{figure}[H]`` (from float package) forces "here exactly"
@@ -3583,22 +3882,109 @@ class LatexSanitizer:
         # iki satira dagilabilir -> "Extra \right" / "Missing \right" hatasi ve
         # norm/mutlak-deger cubuklarinin kaybi. Her satiri \right./\left. ile
         # dengele.
-        body = self._balance_split_delimiters(body, report)
+        body = _outside_code(
+            body, lambda t: self._balance_split_delimiters(t, report))
 
         # --- Yol A (2026-06-19): ham URL'leri \url{} ile sar + uzun chapter
         # basliklarina kisa header. Ham uzun URL'ler dar metin sutununda margin
         # disina tasiyor; \url{} (template'te xurl ile) her yerden kirilabilir.
         body = self._wrap_raw_urls(body, report)
-        body = self._add_short_chapter_headers(body, report)
+        body = _outside_code(
+            body, lambda t: self._add_short_chapter_headers(t, report))
         # D1 (2026-11-10): başlıktaki matematikte ASCII dışı harf
         # ("$\\tau_{\\text{п}}$") PDF yer imi dönüşümünü kırıyordu (7 TeX
         # hatası); matematik \texorpdfstring ile sarılır (yalnız tam belge).
         if full_document:
-            body = self._protect_heading_math(body, report)
+            body = _outside_code(
+                body, lambda t: self._protect_heading_math(t, report))
+            # Yalnız tam belge: gövde evresinde (kalite denetimi, EPUB) metin
+            # kaynakla aynı kalır.
+            body = _outside_code(
+                body, lambda t: self._drop_contents_running_heads(t, report))
+            if self._template_has_label_command:
+                body = _outside_code(
+                    body, lambda t: self._mark_label_chapters(t, report))
         # G3a-2 (2026-10-05): düzyazı kod kutusu -> alıntı (yalnız
         # tam belge; en son: alıntı metnine bu koşuda başka geçiş dokunmaz).
         if full_document:
             body = self._prose_listings_to_quote(body, report)
+        return body
+
+    def _drop_contents_running_heads(
+        self, body: str, report: SanitizeReport,
+    ) -> str:
+        """Ön maddede kendi paragrafında duran içindekiler üst bilgisini
+        ("ii CONTENTS") sil, say, günlüğe yaz (bkz. _CONTENTS_HEAD_RE)."""
+        front_end = 0
+        for m in _NUMBERED_HEADING_RE.finditer(body):
+            title = m.group(1)
+            if (_heading_key(title) not in _ALL_CONTENTS_NAMES
+                    and not _is_contents_running_head(title)):
+                front_end = m.start()
+                break
+        if not front_end:
+            return body  # numaralı başlık yok: ön maddenin sınırı bilinmiyor
+        lines = body[:front_end].split("\n")
+
+        def _near(idx: int, step: int) -> str:
+            idx += step
+            while 0 <= idx < len(lines) and not lines[idx].strip():
+                idx += step
+            return lines[idx].strip() if 0 <= idx < len(lines) else ""
+
+        def _entry(line: str) -> bool:
+            if not line or _is_contents_running_head(line):
+                return False
+            # "2 Kılavuz" / "2. Kılavuz": satır numaralı bir listenin maddesidir.
+            return bool(_TOC_LIST_ENTRY_RE.match(line)
+                        or re.match(r"(?:\d{1,3}|[ivxlcdm]+)[.)]?\s+[^\W\d_]", line))
+
+        dropped: List[str] = []
+        kept: List[str] = []
+        for i, line in enumerate(lines):
+            alone = (line.strip()
+                     and (i == 0 or not lines[i - 1].strip())
+                     and (i + 1 >= len(lines) or not lines[i + 1].strip()))
+            if (alone and _is_contents_running_head(line)
+                    and not _entry(_near(i, -1)) and not _entry(_near(i, 1))):
+                dropped.append(line.strip())
+                continue
+            kept.append(line)
+        if not dropped:
+            return body
+        report.headers_cleaned += len(dropped)
+        shown = ", ".join(repr(d[:50]) for d in dropped)
+        report.details.append(
+            f"İçindekiler sayfasının üst bilgisi silindi ({len(dropped)}x): {shown}")
+        logger.info("İçindekiler sayfasından sızan üst bilgi silindi %dx: %s",
+                    len(dropped), shown)
+        front = re.sub(r"\n{3,}", "\n\n", "\n".join(kept))
+        return front + body[front_end:]
+
+    def _mark_label_chapters(self, body: str, report: SanitizeReport) -> str:
+        """Etiket taşıyan ``\\chapter`` / ``\\part``'ın önüne şablon komutunu
+        koy (bkz. _LABEL_TITLE_RES). Başlık değişmez; idempotent."""
+        count = 0
+
+        def _mark(m: "re.Match[str]") -> str:
+            nonlocal count
+            parts = _split_label_title(m.group(2), m.group(1))
+            line_start = m.string.rfind("\n", 0, m.start()) + 1
+            if _UNESCAPED_PERCENT_RE.search(m.string, line_start, m.start()):
+                return m.group(0)  # yorum satırı: başlık basılmıyor
+            if parts is None or _LABEL_COMMAND_BEFORE_RE.search(
+                    m.string, max(0, m.start() - 2 * len(m.group(0)) - 200),
+                    m.start()):
+                return m.group(0)
+            count += 1
+            kind, number, name = parts
+            return (f"{CHAPTER_LABEL_COMMAND}{{{kind}}}{{{number}}}{{{name}}}\n"
+                    + m.group(0))
+
+        body = _NUMBERED_CHAPTER_RE.sub(_mark, body)
+        if count:
+            report.details.append(
+                f"Bölüm etiketi taşıyan başlıkta önek yinelemesi önlendi ({count}x)")
         return body
 
     _HEADING_INLINE_MATH_RE = re.compile(r"(?<![\\$])\$([^$\n]+)\$(?!\$)")
@@ -4425,7 +4811,46 @@ class LatexSanitizer:
     # E (2026-10-06, mt okuma MT-24): kaynak PDF kutusu ortamının dengesi
     # ------------------------------------------------------------------
 
-    _BOX_ENV_RE = re.compile(r"\\(begin|end)\{" + _KUTU_ORTAMI + r"\}")
+    _BOX_ENV_RE = re.compile(
+        r"\\(?:(begin)\{" + _KUTU_ORTAMI + r"\}(?:\[[^\]\n]*\])?"
+        r"|end\{" + _KUTU_ORTAMI + r"\})")
+    # Açılış satırındaki seçenek: tek satırda kapanan köşeli ayraç ya da
+    # kapanmamış / satıra bölünmüş "[zemin=…, cizgi=…" dizisi.
+    _BOX_PAIR = r"(?:" + "|".join(_KUTU_RENKLERI) + r")\s*=\s*[^\s,\]]*"
+    _BOX_OPTION_RE = re.compile(
+        re.escape(_KUTU_ACILIS) + r"[ \t]*(?P<secenek>\[(?P<ic>[^\]\n]*)\]"
+        r"|\[\s*" + _BOX_PAIR + r"(?:\s*,\s*" + _BOX_PAIR + r")*(?:\s*,?\s*\])?)")
+
+    def _normalize_box_options(self, body: str, report: SanitizeReport) -> str:
+        """Kutu açılışındaki renk seçeneğini doğrula, kurallı yaz.
+
+        Şablona yalnız altı haneli onaltılık renk ya da "yok" ulaşır; bozuk
+        değer ve tanınmayan anahtar atılır (o renk varsayılana döner), koyu
+        zemin okunur tona iner. Renk anahtarı taşımayan köşeli ayraç seçenek
+        değil metindir ("[1] Kaynak"): silinmez, kutunun ilk satırı olur."""
+        if _KUTU_ACILIS not in body:
+            return body
+        duzelen = 0
+
+        def _repl(m: "re.Match[str]") -> str:
+            nonlocal duzelen
+            ham, ic = m.group("secenek"), m.group("ic")
+            if ic is not None and ic.strip() \
+                    and not re.search(self._BOX_PAIR, ic):
+                yeni = _KUTU_ACILIS + "\n" + ham
+            else:
+                renk = _kutu_secenek_coz(ham)
+                yeni = _KUTU_ACILIS + _kutu_secenek_yaz(
+                    renk.get("zemin"), renk.get("cizgi"))
+            duzelen += yeni != m.group(0)
+            return yeni
+
+        body = self._BOX_OPTION_RE.sub(_repl, body)
+        if duzelen:
+            report.commands_fixed += duzelen
+            report.details.append(
+                f"Box colour option normalized ({duzelen}x)")
+        return body
 
     def _balance_box_env(self, body: str, report: SanitizeReport) -> str:
         """Eşi olmayan ``\\begin{kckutu}`` / ``\\end{kckutu}`` satırını kaldır.
@@ -4611,9 +5036,8 @@ class LatexSanitizer:
         line = self._math_line_em or _MATH_LINE_EM_NARROW
         return _MATH_WIDTH_SAFETY * line
 
-    # Regex: \[ ... \] (display math, dotall)
-    _DISPLAY_MATH_BLOCK_RE = re.compile(r"\\\[(.*?)\\\]", re.DOTALL)
-    # Regex: \begin{equation*} ... \end{equation*}
+    # \[ ... \] bloklarını core.lang_detect.bracket_display_spans bulur (bkz.
+    # _wrap_overfull_displaymath). Regex: \begin{equation*} ... \end{equation*}
     _EQUATION_STAR_BLOCK_RE = re.compile(
         r"\\begin\{equation\*\}(.*?)\\end\{equation\*\}",
         re.DOTALL,
@@ -4648,17 +5072,24 @@ class LatexSanitizer:
 
         All sub-lines render at the SAME font size — this matches academic
         typography conventions (no scaling).
+
+        2026-12-22: ``\\[…\\]`` blokları TeX'in okuma sırasını izleyen ortak
+        okuyucuyla bulunur. Eski çıplak desen ``\\\\[6pt]`` satır aralığını
+        (ve Marker'ın ``\\[ 63}]`` atıf kaçışını) display açılışı sayıyor,
+        sonraki ``\\]``'ye kadarki düzyazıyı multline*'a alıp '=' ve '+'
+        işaretlerinden bölüyordu.
         """
+        from core.lang_detect import bracket_display_spans
+
         align_count = 0
         multline_count = 0
         threshold = self._math_split_threshold_em()
 
-        def _wrap_repl(m: "re.Match[str]", env_kind: str) -> str:
+        def _wrap_block(block: str, inner: str) -> str:
             nonlocal align_count, multline_count
-            inner = m.group(1)
             inner_stripped = inner.strip()
             if display_math_width_em(inner_stripped) <= threshold:
-                return m.group(0)
+                return block
             # Strip inner matrix-like environments first; their internal
             # \\\\ (row separators) must NOT count as outer line breaks.
             inner_outer = re.sub(
@@ -4674,7 +5105,7 @@ class LatexSanitizer:
                 r"\begin{aligned}", r"\begin{split}", r"\begin{cases}",
                 r"\begin{multline}", r"\begin{align}", "\\\\",
             )):
-                return m.group(0)
+                return block
             # Strategy 1: \qquad-separated multi-equation → align*
             aligned = self._split_at_qquad(inner_stripped)
             if aligned is not None:
@@ -4683,15 +5114,20 @@ class LatexSanitizer:
             # Strategy 2: operator-boundary split → multline*
             split = self._split_at_operators(inner_stripped)
             if split is None:
-                return m.group(0)
+                return block
             multline_count += 1
             return f"\\begin{{multline*}}\n{split}\n\\end{{multline*}}"
 
-        body = self._DISPLAY_MATH_BLOCK_RE.sub(
-            lambda m: _wrap_repl(m, "display"), body,
-        )
+        parts: List[str] = []
+        pos = 0
+        for start, end in bracket_display_spans(body):
+            parts.append(body[pos:start])
+            parts.append(_wrap_block(body[start:end], body[start + 2:end - 2]))
+            pos = end
+        parts.append(body[pos:])
+        body = "".join(parts)
         body = self._EQUATION_STAR_BLOCK_RE.sub(
-            lambda m: _wrap_repl(m, "equation*"), body,
+            lambda m: _wrap_block(m.group(0), m.group(1)), body,
         )
 
         total = align_count + multline_count
@@ -6128,6 +6564,18 @@ class LatexSanitizer:
 
         return body
 
+    def _filter_code_options(self, zone: str, report: SanitizeReport) -> str:
+        """Kod ortamının seçeneklerindeki tehlikeli komutu at; kod metni bayt
+        bayt kalır. ``basicstyle``, ``numberstyle``, ``caption`` gibi seçenek
+        değerlerini TeX yürütür."""
+        m = _CODE_OPTIONS_RE.match(zone)
+        if m is None or "\\" not in m.group("secenek"):
+            return zone
+        temiz = self._filter_dangerous_commands(m.group("secenek"), report)
+        # Filtre izi yorum satırıdır; seçenek listesinin içinde kalmasın.
+        temiz = re.sub(r"% FILTERED \[[^\]\n]*\]\n", "", temiz)
+        return zone[:m.start("secenek")] + temiz + zone[m.end("secenek"):]
+
     def _filter_math_zone(self, zone: str, report: SanitizeReport) -> str:
         """Stash'teki bir matematik bölgesine güvenlik filtresi.
 
@@ -6535,34 +6983,65 @@ class LatexSanitizer:
     # ------------------------------------------------------------------
     # FIX 7: Remove stray \tableofcontents from body
     # ------------------------------------------------------------------
+    # Yalnız komutun kendisi ve kendi satırının sonu: ardındaki boş satır
+    # paragraf sınırıdır, silinirse iki paragraf birleşirdi.
+    _TOC_COMMAND_RE = re.compile(r"\\tableofcontents(?![A-Za-z@])[ \t]*\n?")
+    _TOC_MAINMATTER_RE = re.compile(r"\s*\\mainmatter(?![A-Za-z@])")
+    _TOC_HEADING_RE = re.compile(
+        r"\\(?:part|chapter|section|subsection|subsubsection)(?![A-Za-z@])")
+
     def _remove_stray_toc(
         self, body: str, report: "SanitizeReport"
     ) -> str:
-        """Remove \tableofcontents that shouldn't be in the body.
+        r"""Gövdede başıboş kalmış ``\tableofcontents`` komutlarını siler.
 
-        The converter sometimes leaves a stray \\tableofcontents at the
-        end of translated_body.tex.  This produces an empty/wrong TOC
-        page in the compiled PDF.  We strip it here.
+        Şablon kendi İçindekiler'ini basmaz (turkish_book.tex): gövdedeki
+        komut kitabın TEK İçindekiler'idir, yanlış silinirse kitap sessizce
+        İçindekiler'siz kalır. Tutulanlar:
 
-        ÖNEMLİ (2026-07-06 sutton smoke bulgusu): converter, ön madde →
-        ana madde geçişinde BİLİNÇLİ olarak ``\\tableofcontents`` +
-        ``\\mainmatter`` çifti üretir (converter.py) ve template'te ayrıca
-        TOC yoktur. Eski koşulsuz silme, kitabın otomatik İçindekiler'ini
-        tamamen yok ediyordu. Artık yalnızca ``\\mainmatter`` izlemeyen
-        (gerçekten başıboş) olanlar silinir.
+        * ``\mainmatter`` ile çift olan komut: dönüştürücünün ön madde ->
+          ana madde geçişi (2026-07-06 sutton smoke bulgusu; eski koşulsuz
+          silme her kitabın İçindekiler'ini yok ediyordu);
+        * hiç çift yoksa, ardında en az bir başlık bulunan İLK komut
+          (2026-12-22): makale gövdesinde ve elle kurulmuş TeX'te
+          ``\mainmatter`` olmayabilir, araya ``\listoffigures`` ya da
+          ``\clearpage`` girebilir. Eskiden bunlar uyarısız siliniyordu.
+
+        Ötekiler (belgenin sonunda kalmış, ikinci kez yazılmış) silinir ve
+        günlüğe uyarı yazılır. Yorum satırındaki komuta dokunulmaz.
         """
-        import re
-        toc_re = re.compile(
-            r"\\tableofcontents(?![a-zA-Z])(?!\s*\\mainmatter)\s*"
+        live = [m for m in self._TOC_COMMAND_RE.finditer(body)
+                if not re.search(r"(?<!\\)%", body[
+                    body.rfind("\n", 0, m.start()) + 1:m.start()])]
+        if not live:
+            return body
+        keep = {m.start() for m in live
+                if self._TOC_MAINMATTER_RE.match(body, m.end())}
+        if not keep:
+            first = next((m for m in live
+                          if self._TOC_HEADING_RE.search(body, m.end())), None)
+            if first is not None:
+                keep = {first.start()}
+        stray = [m for m in live if m.start() not in keep]
+        if not stray:
+            return body
+        parts: List[str] = []
+        pos = 0
+        for m in stray:
+            parts.append(body[pos:m.start()])
+            pos = m.end()
+        parts.append(body[pos:])
+        report.total_fixes += len(stray)
+        report.details.append(
+            f"Stray \\tableofcontents removed ({len(stray)}x)"
         )
-        count = len(toc_re.findall(body))
-        if count:
-            body = toc_re.sub("", body)
-            report.total_fixes += count
-            report.details.append(
-                f"Stray \\tableofcontents removed ({count}x)"
-            )
-        return body
+        logger.warning(
+            "Başıboş \\tableofcontents silindi (%d adet): %s",
+            len(stray),
+            "kitabın İçindekiler'i yerinde" if keep
+            else "ardında başlık yok, kitapta İçindekiler basılmayacak",
+        )
+        return "".join(parts)
 
     # ------------------------------------------------------------------
     # B21: TOC tabular sütun genişliği koruması
@@ -6817,7 +7296,8 @@ _BELIRTEC_KORUMA_RE = re.compile(
     r"|\\lstinline(?:\[[^\]]*\])?(?:\{[^{}]*\}|(?P<ld>[^A-Za-z\s{\[]).*?(?P=ld))"
     r"|\\(?!(?:" + _METIN_ARGUMANLI_KOMUTLAR + r")(?![A-Za-z]))[A-Za-z@]+\*?"
     r"(?:\s*\[[^\]]*\])*(?:\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\})+"
-    r"|\\\[.*?\\\]|\\\(.*?\\\)|(?<!\\)\$\$.*?(?<!\\)\$\$|(?<!\\)\$[^$]*(?<!\\)\$",
+    r"|" + DISPLAY_OPEN_PATTERN + r".*?" + DISPLAY_CLOSE_PATTERN +
+    r"|\\\(.*?\\\)|(?<!\\)\$\$.*?(?<!\\)\$\$|(?<!\\)\$[^$]*(?<!\\)\$",
     re.DOTALL)
 
 

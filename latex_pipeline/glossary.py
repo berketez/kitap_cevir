@@ -54,6 +54,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from latex_pipeline.patterns import DISPLAY_CLOSE_PATTERN, DISPLAY_OPEN_PATTERN
+
 logger = logging.getLogger(__name__)
 
 
@@ -89,7 +91,8 @@ _GLOSS_VERBATIM_ENV_RE = re.compile(
     r"\\begin\{(verbatim\*?|lstlisting|minted|Verbatim|alltt)\}.*?\\end\{\1\}",
     re.DOTALL,
 )
-_GLOSS_DISPLAY_MATH_RE = re.compile(r"\\\[.*?\\\]", re.DOTALL)
+_GLOSS_DISPLAY_MATH_RE = re.compile(
+    DISPLAY_OPEN_PATTERN + r".*?" + DISPLAY_CLOSE_PATTERN, re.DOTALL)
 # GLS-04: $$ ... $$ display math (inline tek-$ kalıbı bunu bilinçli dışlıyor).
 _GLOSS_DOLLAR_DISPLAY_RE = re.compile(r"\$\$.*?\$\$", re.DOTALL)
 _GLOSS_PAREN_MATH_RE = re.compile(r"\\\(.*?\\\)", re.DOTALL)

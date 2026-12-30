@@ -552,6 +552,74 @@ def _fix_math_linebreak_bracket(math: str) -> str:
 _ENV_SPAN_RE = re.compile(r"\\begin\{([^}]*)\}.*?\\end\{\1\}", re.DOTALL)
 
 
+# Denklem satırının hizalandığı bağıntılar ve satır sonunda/başında devam
+# gösteren işleçler (bkz. _align_display_lines).
+_BAGINTI_BELIRTECI = (r"(?:=|<|>|\\(?:approx|leq?|geq?|equiv|simeq|sim|propto|neq?"
+                      r"|leqslant|geqslant)(?![A-Za-z]))")
+_BAGINTI_BASTA_RE = re.compile(r"^" + _BAGINTI_BELIRTECI)
+_ISLEC_BASTA_RE = re.compile(r"^(?:[+\-*/]|\\(?:pm|mp|times|cdot|div)(?![A-Za-z]))")
+_SURUYOR_SONDA_RE = re.compile(
+    r"(?:[=<>+\-*/]|\\(?:approx|leq?|geq?|equiv|simeq|sim|pm|mp|times|cdot))\s*$")
+_MATEMATIK_BELIRTEC_RE = re.compile(
+    r"\\(?:begin|end)\{[^}]*\}|\\[A-Za-z]+|\\.|.", re.DOTALL)
+
+
+def _top_level_relation(line: str) -> int:
+    """Satırdaki ilk ayraç dışı bağıntının konumu; yoksa -1."""
+    derinlik = 0
+    for m in _MATEMATIK_BELIRTEC_RE.finditer(line):
+        t = m.group(0)
+        if t in ("{", "(", "[", "\\left", "\\{") or t.startswith("\\begin{"):
+            derinlik += 1
+        elif t in ("}", ")", "]", "\\right", "\\}") or t.startswith("\\end{"):
+            derinlik = max(0, derinlik - 1)
+        elif derinlik == 0 and re.fullmatch(_BAGINTI_BELIRTECI, t):
+            return m.start()
+    return -1
+
+
+def _align_display_lines(inner: str) -> str:
+    """Satır sonu ayırıcısı düşmüş çok satırlı denklemi hizala.
+
+    Marker alt alta denklemleri tek ``$$`` içinde ayrı satırlara yazıp
+    ``\\\\`` ayırıcısını düşürebiliyor; TeX satır sonunu boşluk saydığı için
+    ikinci denklemin sol yanı birincinin sonuna yapışık basılıyordu. Satırlar
+    ``aligned`` ortamına alınır: her denklem ilk ayraç dışı bağıntısından,
+    bağıntı ya da işleçle süren satır onun altından hizalanır. Görünür içerik
+    değişmez. Ayırıcısı, ``&`` ya da ``\\tag``'i olan içerik ile satırlarından
+    biri kendi içinde dengesiz ya da bağıntısız olan içerik olduğu gibi kalır.
+    """
+    satirlar = [x.strip() for x in inner.split("\n") if x.strip()]
+    if len(satirlar) < 2 or "\\tag" in inner or "%" in inner:
+        return inner
+    # Bağıntısı satırın sonunda kalan denklem ("uzun sol yan =" + "sağ yan")
+    # bağıntıdan hizalanırsa sağ yan sayfadan taşar: satır başından hizalanır.
+    basdan = any(re.fullmatch(_BAGINTI_BELIRTECI, x[_top_level_relation(x):].strip())
+                 for x in satirlar if _top_level_relation(x) > 0)
+    out: List[str] = []
+    for k, satir in enumerate(satirlar):
+        disi = re.sub(r"\\begin\{([^}]*)\}.*?\\end\{\1\}", " ", satir)
+        if ("\\\\" in disi or "&" in disi or "\\begin{" in disi or "\\end{" in disi
+                or not _tex_balanced(satir)
+                or len(re.findall(r"\\left(?![A-Za-z])", satir))
+                != len(re.findall(r"\\right(?![A-Za-z])", satir))):
+            return inner
+        suren = k > 0 and _SURUYOR_SONDA_RE.search(satirlar[k - 1])
+        if k > 0 and _BAGINTI_BASTA_RE.match(satir):
+            out.append(("&\\quad {}" if basdan else "&") + satir)
+        elif k > 0 and _ISLEC_BASTA_RE.match(satir):
+            out.append("&\\quad {}" + satir)
+        elif suren:
+            out.append("&\\quad " + satir)
+        else:
+            r = _top_level_relation(satir)
+            if r <= 0:
+                return inner
+            out.append("&" + satir if basdan
+                       else satir[:r].rstrip() + " &" + satir[r:])
+    return "\\begin{aligned}\n" + " \\\\\n".join(out) + "\n\\end{aligned}"
+
+
 def _wrap_cell_math_linebreaks(cell: str) -> str:
     """Tablo hücresinde ortam dışı '\\\\' içeren satır içi matematiği
     ``\\begin{array}{@{}l@{}} … \\end{array}`` içine al (F1-05)."""
@@ -1137,12 +1205,11 @@ _LONE_GREEK_SYMBOL_MATH = {"κ": "$\\kappa$", "δ": "$\\delta$"}
 # Satır içi kod parçası (`…`; ``_html_varliklarini_coz`` ile aynı tanım).
 # HTML ön işlemesi kod parçasının içine girmez: belirtece alınır, sonra
 # aynen geri yazılır. Kod çitleri (```…```) eşleşmesin diye önce onlar
-# tanınır ve OLDUĞU GİBİ bırakılır (çitteki işleyiş değişmez: Marker'ın
-# "</pre>" sarmalayıcı artığı orada silinmeye devam eder). Belirteç,
-# metinde ve öteki nöbetçilerde (\x00, \x02) geçmeyen \x03 ile çevrilidir
-# ve kod parçasının ters tırnaklarını korur: HTML adımları belirtecin
-# komşusunu özgün metindeki gibi "`" görür (ör. "`ABC`<sup>2</sup>"
-# dipnot işareti olarak tanınmaya devam eder).
+# tanınır ve OLDUĞU GİBİ bırakılır (çitler ``_stash_code_fences``'te).
+# Belirteç, metinde ve öteki nöbetçilerde (\x00, \x02) geçmeyen \x03 ile
+# çevrilidir ve kod parçasının ters tırnaklarını korur: HTML adımları
+# belirtecin komşusunu özgün metindeki gibi "`" görür (ör.
+# "`ABC`<sup>2</sup>" dipnot işareti olarak tanınmaya devam eder).
 _KOD_PARCASI_RE = re.compile(r"(```.*?```)|`[^`\n]+`", re.DOTALL)
 _KOD_BELIRTECI = "`\x03K{}\x03`"
 _KOD_BELIRTECI_RE = re.compile("`\x03K(\\d+)\x03`")
@@ -1168,6 +1235,105 @@ def _restore_code_spans(text: str, spans: List[str]) -> str:
     if not spans:
         return text
     return _KOD_BELIRTECI_RE.sub(lambda m: spans[int(m.group(1))], text)
+
+
+# Kod çiti: açılış satırı (girinti + ``` + dil) ile ilk kapanış satırı arası;
+# sınırlar ``MarkdownToLatex._consume_code_block`` ile aynıdır.
+_CIT_BELIRTECI = "\x03C{}\x03"
+_CIT_BELIRTECI_RE = re.compile("^\x03C(\\d+)\x03$", re.MULTILINE)
+# Marker kod bloğunu <pre>/<code> ile sarar; sarmalayıcının tek ucu çitin
+# içine sızabiliyor ("return x</pre>").
+_SARMALAYICI_BAS_RE = re.compile(r"\s*<(/?)(pre|code)(?:\s[^<>]*)?>", re.IGNORECASE)
+_SARMALAYICI_SON_RE = re.compile(r"<(/?)(pre|code)(?:\s[^<>]*)?>\s*\Z", re.IGNORECASE)
+_RAKAM_UST_ALT_RE = re.compile(r"<(su[pb])>\s*\d+\s*</\1>", re.IGNORECASE)
+
+
+# Bu dillerin çitinde tek başına duran <pre> / <code> etiketi örneğin kendisidir
+# (HTML öğreten kitap yalnız açılış etiketini gösterebilir).
+_ISARETLEME_DILLERI = frozenset(
+    {"html", "htm", "xhtml", "xml", "svg", "jsx", "tsx", "vue"})
+
+
+def _strip_fence_wrapper(code: str) -> Tuple[str, List[str]]:
+    """Çitin en başındaki / en sonundaki EŞSİZ <pre>, <code> etiketlerini at.
+
+    Eşli etiket (HTML anlatan kitapta ``<pre>…</pre>``) ve ortadaki etiket
+    koddur, dokunulmaz. Dönüş: (kod, atılan etiketler).
+    """
+    atilan: List[str] = []
+
+    def _eksik(ad: str, kapanis: bool) -> bool:
+        acik = len(re.findall(r"<%s(?:\s[^<>]*)?>" % ad, code, re.IGNORECASE))
+        kapali = len(re.findall(r"</%s\s*>" % ad, code, re.IGNORECASE))
+        return kapali > acik if kapanis else acik > kapali
+
+    while True:
+        son = _SARMALAYICI_SON_RE.search(code)
+        if son and _eksik(son.group(2), bool(son.group(1))):
+            atilan.append(son.group(0).strip())
+            code = code[:son.start()].rstrip()
+            continue
+        bas = _SARMALAYICI_BAS_RE.match(code)
+        if bas and _eksik(bas.group(2), bool(bas.group(1))):
+            atilan.append(bas.group(0).strip())
+            # Etiketin satırında kod yoksa boş kalan satır da gider; kodun
+            # girintisi korunur.
+            code = re.sub(r"\A[ \t]*\n", "", code[bas.end():])
+            continue
+        return code, atilan
+
+
+def _stash_code_fences(text: str) -> Tuple[str, List[str]]:
+    """Kod çitlerini tek satırlık belirtece al (bkz. _restore_code_fences).
+
+    Çitin içi kod metnidir: etiket silme, heceleme tiresi birleştirme, üst
+    simge, yinelenen "#" satırı ve boş satır daraltma adımları onu görmez.
+    Yalnız Marker'ın sızdırdığı eşsiz sarmalayıcı etiketi atılır. DÜZYAZI
+    çiti (Marker'ın kutu içindeki düzyazıyı kod sayması; dil seçeneksiz)
+    kod değildir ve ön işlemede kalır: hecelemesi birleşir, üst simge
+    işareti dipnot olarak tanınır. Kapanmamış çite dokunulmaz.
+    """
+    citler: List[str] = []
+    if "```" not in text:
+        return text, citler
+    lines = text.split("\n")
+    out: List[str] = []
+    i = 0
+    while i < len(lines):
+        ilk = lines[i].strip()
+        if not ilk.startswith("```"):
+            out.append(lines[i])
+            i += 1
+            continue
+        j = i + 1
+        while j < len(lines) and not lines[j].strip().startswith("```"):
+            j += 1
+        if j >= len(lines):
+            out.extend(lines[i:])
+            break
+        code, atilan = "\n".join(lines[i + 1:j]), []
+        if ilk.lstrip("`").strip().lower() not in _ISARETLEME_DILLERI:
+            code, atilan = _strip_fence_wrapper(code)
+        if atilan:
+            logger.info("Kod çitinden eşsiz sarmalayıcı etiketi atıldı: %s",
+                        " ".join(atilan))
+        govde = [code] if j > i + 1 else []
+        cit = [lines[i]] + govde + [lines[j]]
+        if not ilk.lstrip("`").strip() and kod_vurgu.listing_is_prose(
+                _RAKAM_UST_ALT_RE.sub("", code)):
+            out.extend(cit)
+        else:
+            citler.append("\n".join(cit))
+            out.append(_CIT_BELIRTECI.format(len(citler) - 1))
+        i = j + 1
+    return "\n".join(out), citler
+
+
+def _restore_code_fences(text: str, citler: List[str]) -> str:
+    """``_stash_code_fences``'in belirteçlerini çitlerle değiştir."""
+    if not citler:
+        return text
+    return _CIT_BELIRTECI_RE.sub(lambda m: citler[int(m.group(1))], text)
 
 
 def _protect_and_escape(text: str) -> str:
@@ -1337,6 +1503,23 @@ _MATH_SUP_MARK_RE = re.compile(
 # C5/B-20: sözcüğe bitişik KAÇIŞLI yıldız ("теплоты\* запишется"; JRD).
 # Kaçışsız "*" Markdown vurgusudur, aday değil.
 _STAR_MARK_RE = re.compile(r"(?<=[^\W\d_]{2})(\\\*)(?=[ \t]+[^\W\d_]|[.,;:][ \t]|[ \t]*$)")
+# Yıldız noktalamadan sonra da basılır ("расход $\\dot{m}$ ,\\* получим",
+# "m = 1, 2, 3, ...\\*в плоскости"; OCR işaretten sonraki boşluğu düşürebilir).
+_STAR_PUNCT_MARK_RE = re.compile(
+    r"(?:(?<=[^\W\d_][.,;:])|(?<=\$[.,;:])|(?<=\$ [.,;:])|(?<=\.\.\.)|(?<=…))"
+    r"(\\\*)(?=[ \t]*[^\W\d_]|[ \t]*$)")
+# İşaret satır içi matematiğin SONUNA üs olarak girmiş ("$I_{v}^{*}$ (м/с)"):
+# yıldızlı bir büyüklük de olabilir, bkz. _math_star_mark.
+_MATH_TAIL_STAR_RE = re.compile(
+    r"(?<!\$)\$([^$\n]*[^\s$^{])[ \t]*\^[ \t]*(?:\{[ \t]*\\?(?:\*|ast)[ \t]*\}|\\?(?:\*|ast))"
+    r"[ \t]*\$(?!\$)")
+# Tanımın baş sözcüklerinden en az bu kadarı işaretin hemen önündeki metinde
+# geçmeli; tanım işaretli terimi açıklar. Kök: sözcüğün 2. harfinden başlayan
+# DIPNOT_KOK_HARF harf (OCR sözcüğün ilk harfini bozabiliyor: "Vдельным").
+DIPNOT_ORTAK_KOK_ASGARI = 2
+DIPNOT_KOK_HARF = 5
+_DIPNOT_TANIM_BASI = 120      # tanımın bakılan baş kısmı (karakter)
+_DIPNOT_ISARET_ONU = 100      # işaretten önce bakılan metin (karakter)
 
 
 # C5/B-15 (2026-11-11): ön bölgedeki kitap adı (\chapter*) ile İçindekiler /
@@ -1781,6 +1964,10 @@ class MarkdownToLatex:
         self.kutu_raporu = kutu_onarim.KutuRaporu()
         self._kutu_olaylari: List[Tuple[int, str]] = []
         self._kutu_acik: Optional[int] = None
+        # Sıradaki "bas" olaylarının renk seçenekleri ve açık kutunun
+        # basılan açılış satırı.
+        self._kutu_secenekleri: List[str] = []
+        self._kutu_acilis = kutu_onarim.ACILIS
         self.kutu_sayaci: Dict[str, int] = {}
         # 2026-10-05 (G1a-2): kaynak PDF'in sayfa metinleri ve okunan
         # sayfaların bağlantı dizinleri (<u>…</u> için, bkz. _pdf_page_links).
@@ -1912,6 +2099,25 @@ class MarkdownToLatex:
         markdown = pdf_metin_onarim.tek_harf_onar(
             markdown, getattr(self.config, "input_pdf", None))
 
+        # OCR'ın tek satıra sıkıştırdığı tablo satırları (<br> ile alt alta
+        # değerler) bölünür; bölünemeyenler "tabloya bak" kaydı olur. <br>
+        # ön işlemede boşluğa döndüğü için ondan ÖNCE.
+        if pdf_kaynak:
+            try:
+                markdown, bolunen, tablo_kaydi = (
+                    marker_onarim.tablo_satirlarini_bol(markdown))
+            except Exception as exc:  # noqa: BLE001 - onarım dönüşümü durdurmaz
+                logger.warning("Tablo satırı bölme atlandı: %s", exc)
+                bolunen, tablo_kaydi = 0, []
+            if bolunen:
+                logger.info("Tablo: tek satıra sıkışmış %d satır bölündü", bolunen)
+            if tablo_kaydi:
+                logger.warning(
+                    "Tablo: %d satırda değerler sıkışık, güvenle bölünemedi "
+                    "(kaynak sayfaya bakılmalı; satırlar: %s)", len(tablo_kaydi),
+                    ", ".join(str(k.satir) for k in tablo_kaydi))
+                self.cop_raporu.supheliler.extend(tablo_kaydi)
+
         # E (2026-10-06, mt okuma MT-24): Marker kaynak PDF'teki çerçeveli /
         # renkli zeminli kutuları düşürüyordu. Kutuya TAM düşen bütün bloklar
         # kutu işaretleriyle sarılır (kutu_onarim); işaretler satırlar
@@ -1967,9 +2173,16 @@ class MarkdownToLatex:
         # tutulur ve döngüde basılır (_kutu_olaylarini_isle).
         self._kutu_olaylari = []
         self._kutu_acik = None
+        self._kutu_secenekleri = []
         self.kutu_sayaci = {}
         if self.kutu_raporu.kutular:
             lines, self._kutu_olaylari = kutu_onarim.isaretleri_ayikla(lines)
+            secenekler = [str(k.get("secenek") or "")
+                          for k in self.kutu_raporu.kutular]
+            # Renk kutuya belgedeki sırasıyla bağlanır; ön işlem bir kutunun
+            # işaretini düşürdüyse sıra kayar, hepsi varsayılan renkte kalır.
+            if len(secenekler) == sum(t == "bas" for _, t in self._kutu_olaylari):
+                self._kutu_secenekleri = secenekler
         output: List[str] = []
         # R12: liste maddesinin devam satırı kuralı belge türüne bağlı.
         self._hard_wrapped = self._is_hard_wrapped(lines)
@@ -2234,9 +2447,12 @@ class MarkdownToLatex:
         while self._kutu_olaylari and self._kutu_olaylari[0][0] <= i:
             idx, tur = self._kutu_olaylari.pop(0)
             if tur == "bas":
+                secenek = (self._kutu_secenekleri.pop(0)
+                           if self._kutu_secenekleri else "")
                 if idx == i and self._kutu_acik is None:
                     self._kutu_acik = len(output)
-                    output.append(self._kutu_acilis())
+                    self._kutu_acilis = kutu_onarim.ACILIS + secenek
+                    output.append(self._kutu_acilis)
                 else:
                     self._kutu_say("bas_yutuldu")
                 continue
@@ -2248,14 +2464,10 @@ class MarkdownToLatex:
             else:
                 self._kutu_geri_al(output, "son_yutuldu")
 
-    @staticmethod
-    def _kutu_acilis() -> str:
-        return "\\begin{%s}" % kutu_onarim.ORTAM
-
     def _kutu_kapat(self, output: List[str]) -> None:
         """Açık kutuyu kapat; içerik kutuya uygun değilse geri al."""
         bas = self._kutu_acik
-        icerik = "\n".join([output[bas].replace(self._kutu_acilis(), "", 1)]
+        icerik = "\n".join([output[bas].replace(self._kutu_acilis, "", 1)]
                            + output[bas + 1:])
         if not icerik.strip():
             self._kutu_geri_al(output, "bos")
@@ -2270,10 +2482,10 @@ class MarkdownToLatex:
         """Açık kutunun \\begin satırını sil: içerik kutusuz, aynen kalır.
         (Başka bir dönüşüm o satıra metin eklediyse yalnız komut silinir.)"""
         bas = self._kutu_acik
-        if output[bas] == self._kutu_acilis():
+        if output[bas] == self._kutu_acilis:
             del output[bas]
         else:
-            output[bas] = output[bas].replace(self._kutu_acilis(), "", 1).lstrip()
+            output[bas] = output[bas].replace(self._kutu_acilis, "", 1).lstrip()
         self._kutu_acik = None
         self._kutu_say(neden)
 
@@ -2576,6 +2788,9 @@ class MarkdownToLatex:
         Handles: line-end hyphenation, HTML tags, auto-links, page headers,
         duplicate headings, manual TOC sections, excess blank lines.
         """
+        # Kod çitleri bütün adımların dışında tutulur (en sonda geri yazılır).
+        text, code_fences = _stash_code_fences(text)
+
         # 0. Rejoin line-end hyphenation from OCR / PDF extraction.
         #    PDF renderers break long words across lines with a hyphen:
         #      "Fur-\nthermore" should become "Furthermore"
@@ -2732,7 +2947,7 @@ class MarkdownToLatex:
         # 8. Collapse 3+ consecutive blank lines into 2
         text = re.sub(r"\n{3,}", "\n\n", text)
 
-        return text
+        return _restore_code_fences(text, code_fences)
 
     def _convert_inline_html(self, text: str) -> str:
         """Satır içi HTML etiketleri (G1a-2).
@@ -3072,19 +3287,26 @@ class MarkdownToLatex:
                 # kaçışlı yıldız ("теплоты\\* запишется"; OCR üst simgeyi düz
                 # metne indirmiş). Tanımla aynı işaretse ve daha sağdaysa
                 # (tanıma daha yakın) nöbetçi adayından önce gelir.
-                ek = [x for rx in (_MATH_SUP_MARK_RE, _STAR_MARK_RE)
+                ek = [x for rx in (_MATH_SUP_MARK_RE, _STAR_MARK_RE,
+                                   _STAR_PUNCT_MARK_RE)
                       for x in rx.finditer(line)
                       if _isaret_norm(x.group(1)) == _isaret_norm(content)]
                 if ek:
                     x = max(ek, key=lambda e: e.start())
                     if found is None or x.start() > mm.start():
                         kk = self._sup_mark_index(content)
+                        # OCR işaretten sonraki boşluğu düşürmüşse sözcük
+                        # dipnota yapışmasın.
+                        ara = " " if line[x.end():x.end() + 1].isalpha() else ""
                         lines[j] = (line[:x.start()] + f"{_MARK_SENTINEL}S{kk}{_MARK_SENTINEL}"
-                                    + line[x.end():])
+                                    + ara + line[x.end():])
                         found = (j, kk)
                 if found or j in barrier:
                     break   # numaralandırmanın yeniden başladığı bölüm başlığı
                 j -= 1
+            if found is None:
+                found = self._math_star_mark(lines, i, content, def_rows, code_rows,
+                                             barrier)
             if found is None:
                 continue
             j, kk = found
@@ -3148,6 +3370,51 @@ class MarkdownToLatex:
         out = [ln for i, ln in enumerate(lines)
                if i not in drop and i not in merged_back and i not in moved]
         return re.sub(r"\n{3,}", "\n\n", "\n".join(out))
+
+    def _math_star_mark(self, lines: List[str], i: int, content: str,
+                        def_rows: Set[int], code_rows: Set[int],
+                        barrier: Set[int]) -> Optional[Tuple[int, int]]:
+        """Dipnot yıldızı önündeki simgenin üssü sanılmış ("$I_{v}^{*}$").
+
+        i. satırdaki yıldızlı tanım için geriye doğru en yakın "$X^{*}$"
+        aranır. Yıldızlı büyüklük de (kritik hız a*) aynı biçimdedir; işaret
+        sayılması için ikisi de gerekir: yıldızlı biçim belgede başka yerde
+        geçmez (tanımın kendisi hariç) ve tanımın baş sözcüklerinden en az
+        DIPNOT_ORTAK_KOK_ASGARI tanesi işaretin hemen önünde de geçer. Kabul
+        edilirse yıldız matematikten çıkar, yerine işaret nöbetçisi konur.
+        """
+        if _isaret_norm(content) != "*":
+            return None
+
+        def _kokler(t: str) -> Set[str]:
+            t = re.sub(r"\$[^$]*\$", " ", t)
+            return {w[1:DIPNOT_KOK_HARF + 1].casefold()
+                    for w in re.findall(r"[^\W\d_]{%d,}" % (DIPNOT_KOK_HARF + 1), t)}
+
+        tanim = _kokler(_PAGE_FOOTNOTE_DEF_RE.match(lines[i]).group(2)[:_DIPNOT_TANIM_BASI])
+        nonblank = 0
+        j = i - 1
+        while j >= 0 and nonblank <= _PAGE_FOOTNOTE_WINDOW:
+            line = lines[j]
+            nonblank += bool(line.strip())
+            if j not in code_rows and j not in def_rows and not line.startswith("|"):
+                for m in reversed(list(_MATH_TAIL_STAR_RE.finditer(line))):
+                    onu = line[max(0, m.start() - _DIPNOT_ISARET_ONU):m.start()]
+                    if len(tanim & _kokler(onu)) < DIPNOT_ORTAK_KOK_ASGARI:
+                        continue
+                    baska = sum(1 for r, ln in enumerate(lines) if r != i
+                                for y in _MATH_TAIL_STAR_RE.finditer(ln)
+                                if y.group(1).split() == m.group(1).split())
+                    if baska > 1:
+                        return None
+                    kk = self._sup_mark_index(content)
+                    lines[j] = (line[:m.start()] + "$" + m.group(1) + "$"
+                                + f"{_MARK_SENTINEL}S{kk}{_MARK_SENTINEL}" + line[m.end():])
+                    return j, kk
+            if j in barrier:
+                return None
+            j -= 1
+        return None
 
     def _pdf_footnote_index(self) -> Optional[Dict[str, object]]:
         """Kaynak PDF'in dipnot kanıtı dizini (convert() başına bir kez; FX1).
@@ -4209,7 +4476,8 @@ class MarkdownToLatex:
         """
         Consume a $$ … $$ block.  The math content is left UNTOUCHED,
         except a plain-text equation number at its very end ("... (1.5)$$",
-        R16) which becomes \\tag{} (see _split_inner_eq_number).
+        R16) which becomes \\tag{} (see _split_inner_eq_number) and stacked
+        equations that lost their row separator (_align_display_lines).
 
         Also peeks ahead for standalone equation numbers like "(2.1)" on
         the next non-blank line and absorbs them as \\tag{}.
@@ -4262,6 +4530,7 @@ class MarkdownToLatex:
         eq_num = None
         if r"\tag{" not in inner:
             inner, eq_num = self._split_inner_eq_number(inner)
+        inner = _align_display_lines(inner)
 
         # Kapanış $$ ile aynı satırda kalan kuyruk: "(2.3)" ise denklem
         # numarasıdır; başka metinse math'ten SONRA düz metin olarak korunur.

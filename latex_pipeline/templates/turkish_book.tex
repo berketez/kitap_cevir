@@ -9,6 +9,16 @@
 \usepackage{polyglossia}
 \setmainlanguage{turkish}
 \setotherlanguage{english}
+% polyglossia Türkçede "=" iminin önüne boşluk koyar: "x=1" -> "x =1"; satır
+% içi kod, adres metni ve düzyazı da bozulur. Kaynağın aralığı korunur (dile
+% her dönüşte yeniden kurulduğu için kuralın kendisi değiştirilir). "!" ve ":"
+% yalnız kaynakta önünde boşluk varsa inceltilir; onlara dokunulmaz.
+\makeatletter
+\ifcsname turkish@punctuation\endcsname
+  \let\kc@turkishpunctuation\turkish@punctuation
+  \def\turkish@punctuation{\kc@turkishpunctuation\XeTeXcharclass`\==\z@}
+\fi
+\makeatother
 
 %% --- Fonts (fontspec -- XeLaTeX only) --------------------------------------
 \usepackage{fontspec}
@@ -416,13 +426,25 @@ numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
 % Yalnız lstlisting içinde (ortamın grubunda, varsayılan seçeneklerden sonra
 % gelen kullanıcı seçenekleri için) listings anlamı: label/caption/title/
 % frame/basicstyle.
+% Kodda "=", "!", ":" önündeki boşluk olduğu gibi kalır: polyglossia Türkçede
+% bu imlerin önündeki boşluğu değiştirir, kodun sütunları kayardı.
 \define@key{FV}{kclst}[]{%
+  \XeTeXcharclass`\==\z@\XeTeXcharclass`\!=\z@\XeTeXcharclass`\:=\z@
   \kc@lststeppedfalse\let\kc@lsttext\@empty
   \define@key{FV}{label}{\kc@lststep\label{##1}\kc@lstsetlabel}%
   \define@key{FV}{caption}{\kc@lstcap{##1}}%
   \define@key{FV}{title}{\def\kc@lsttext{##1}\kc@lstsetlabel}%
   \define@key{FV}{frame}{\kc@lstframe{##1}}%
   \define@key{FV}{basicstyle}{\fvset{formatcom=##1}}}
+% Kaynakta kalın/italik dizilmiş kod parçası: derlemeden hemen önce bloğa
+% [kckodvurgu,commandchars=…] eklenir (latex_pipeline/kod_vurgu.py:
+% derleme_vurgusu) ve kaçış karakteri + rakam yazı biçimini değiştirir.
+% Argümansız anahtar: fvextra uzun satırı komut argümanının içinde kırmaz.
+\define@key{FV}{kckodvurgu}[]{%
+  \expandafter\def\csname 0\endcsname{\mdseries\upshape}%
+  \expandafter\def\csname 1\endcsname{\mdseries\itshape}%
+  \expandafter\def\csname 2\endcsname{\bfseries\upshape}%
+  \expandafter\def\csname 3\endcsname{\bfseries\itshape}}
 \renewcommand\theFancyVerbLine{\tiny\arabic{FancyVerbLine}}
 \let\lstlisting\relax\let\endlstlisting\relax
 % V1 denetimi (2026-09-29): breakanywhere — fvextra breaklines yalnız
@@ -470,6 +492,97 @@ numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
 {{GEOMETRY_BLOCK}}
 {{LINE_SPACING}}
 
+%% --- Bölüm etiketi taşıyan başlık ("Bölüm 1", "Bölüm 1: Giriş") -----------
+% Kaynakta adı yalnız "Chapter 1" olan (ya da etiketi başlığa yazılmış) bölümde
+% sınıfın kendi "Bölüm 1" öneki ile başlık aynı şeyi iki kez basıyordu.
+% Temizleyici (yalnız derlenecek tam belgede) böyle bir \chapter'ın önüne
+%   \kcbolumetiket{tür}{etiketteki sayı}{etiketten sonraki ad}
+% yazar; başlığın kendisi değişmez. Türler: 0 = başlık yalnız etiket,
+% 1 = "etiket: ad", 2 = "etiket ad" (ayraçsız).
+% Başlık, İçindekiler girdisi ve üst bilgi kaynaktaki gibi kalır, yalnız
+% sınıfın ürettiği yineleme basılmaz:
+%   * sayaç etiketle aynıysa tür 1 önekle ve adla basılır ("Bölüm 1" /
+%     "Giriş"); öteki durumda önek yerine başlığın tamamı basılır;
+%   * sayaç etiketle aynı değilse (ikinci kısımda yeniden 1'den başlayan
+%     bölüm) kaynağın etiketi geçerlidir; tür 2'de sayı başka bir bölümü
+%     anlatabilir ("Bölüm 3 Soruları"), hiçbir şey değişmez;
+%   * önek zaten basılmıyorsa (ön/arka madde, numarasız) ya da "Ek A" ise
+%     (cevap eki) yineleme yoktur, hiçbir şey değişmez.
+% Aynı komut \part önünde de kullanılır ("Kısım I", "Kısım I: Temeller").
+\makeatletter
+\newif\ifkc@etiketli
+\newif\ifkc@etiketetkin
+\newif\ifkc@etiketayri
+\let\kc@etiketad\@empty
+\newcommand\kcbolumetiket[3]{%
+  \global\kc@etiketlitrue
+  \gdef\kc@etikettur{#1}\gdef\kc@etiketno{#2}\gdef\kc@etiketad{#3}}
+% #1: sayaç. Sayaç etiketle aynı mı; hangi biçim basılacak?
+\def\kc@etiketkarsilastir#1{%
+  \global\kc@etiketetkintrue
+  \ifnum\numexpr#1+\@ne\relax=\kc@etiketno\relax
+    \ifnum\kc@etikettur=\@ne \global\kc@etiketayritrue \fi
+  \else
+    \ifnum\kc@etikettur=\tw@ \global\kc@etiketetkinfalse \fi
+  \fi}
+% \@chapter'ın başında: sınıf önek basacak mı?
+\def\kc@etikethazirla{%
+  \global\kc@etiketetkinfalse\global\kc@etiketayrifalse
+  \ifkc@etiketli
+    \ifnum\c@secnumdepth>\m@ne \if@mainmatter
+      \protected@edef\@tempa{\@chapapp}\protected@edef\@tempb{\chaptername}%
+      \ifx\@tempa\@tempb
+        \kc@etiketkarsilastir\c@chapter
+      \fi
+    \fi\fi
+  \fi
+  \global\kc@etiketlifalse
+  \ifkc@etiketetkin
+    \let\kc@addcontentsline\addcontentsline
+    \let\addcontentsline\kc@etikettoc
+  \fi}
+\def\kc@etiketbitir{%
+  \ifkc@etiketetkin
+    \let\addcontentsline\kc@addcontentsline
+    \global\kc@etiketetkinfalse
+  \fi}
+% İçindekiler girdisi: "1  Bölüm 1" yerine "Bölüm 1" (etiket zaten numaralı).
+\def\kc@etikettoc#1#2#3{%
+  \in@{\numberline}{#3}%
+  \ifin@\kc@etikettoc@ii{#1}{#2}#3\@nil
+  \else\kc@addcontentsline{#1}{#2}{#3}\fi}
+\def\kc@etikettoc@ii#1#2\protect\numberline#3#4\@nil{%
+  \kc@addcontentsline{#1}{#2}{#4}}
+\@ifundefined{chapter}{}{%
+  \let\kc@chapter\@chapter
+  \def\@chapter[#1]#2{%
+    \kc@etikethazirla\kc@chapter[{#1}]{#2}\kc@etiketbitir}}
+% Kısım: sınıfın \@part'ı öneki kendi basar; etkin durumda aynı dizgi
+% yinelemesiz kurulur (sayaç, İçindekiler girdisi ve bağ hedefi aynıdır).
+\@ifundefined{@endpart}{}{%
+  \let\kc@part\@part
+  \def\@part[#1]#2{%
+    \global\kc@etiketetkinfalse\global\kc@etiketayrifalse
+    \ifkc@etiketli\ifnum\c@secnumdepth>-2\relax
+      \kc@etiketkarsilastir\c@part\fi\fi
+    \global\kc@etiketlifalse
+    \ifkc@etiketetkin
+      \global\kc@etiketetkinfalse
+      \refstepcounter{part}%
+      \addcontentsline{toc}{part}{#1}%
+      \markboth{}{}%
+      {\centering\interlinepenalty\@M\normalfont
+       \ifkc@etiketayri
+         \huge\bfseries\partname\nobreakspace\thepart\par
+         \vskip 20\p@
+         \Huge\bfseries\kc@etiketad\par
+       \else\Huge\bfseries #2\par\fi}%
+      \@endpart
+    \else
+      \kc@part[{#1}]{#2}%
+    \fi}}
+\makeatother
+
 %% --- Tireleme: başlıklar ve özel adlar (G3b, 2026-10-05) -------------------
 % Elle onarılmış bir kitabın özel önsöz dosyasında doğrulanan genel kurallar
 % şablona alındı (kitaba özgü \hyphenation listesi kitapta kalır).
@@ -499,7 +612,15 @@ numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
 \@ifundefined{@makechapterhead}{}{%
   \let\kc@makechapterhead\@makechapterhead
   \def\@makechapterhead#1{\begingroup\hyphenpenalty\@M
-    \kc@makechapterhead{#1}\endgroup}%
+    \ifkc@etiketetkin
+      \ifkc@etiketayri
+        \kc@makechapterhead{\kc@etiketad}%
+      \else
+        \@mainmatterfalse\kc@makechapterhead{#1}%
+      \fi
+    \else
+      \kc@makechapterhead{#1}%
+    \fi\endgroup}%
   \let\kc@makeschapterhead\@makeschapterhead
   \def\@makeschapterhead#1{\begingroup\hyphenpenalty\@M
     \kc@makeschapterhead{#1}\endgroup}}
@@ -530,7 +651,7 @@ numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
     \fi}}}
 \makeatother
 
-%% --- Çerçeveli kutu (E kulvarı, 2026-10-06; mt okuma MT-24) ---------------
+%% --- Çerçeveli kutu (2026-10-06) ------------------------------------------
 % Kaynak PDF'te çerçeve ya da renkli zemin içindeki yan metin ("Exkurs",
 % yasalar kutusu) dönüştürücüde \begin{kckutu} … \end{kckutu} olur
 % (latex_pipeline/kutu_onarim.py). Yalnız çekirdek LaTeX ve zaten yüklü
@@ -543,20 +664,55 @@ numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
 % metin hiçbir durumda kesilmez. Kutu başındaki başlığın üst boşluğu
 % minipage'deki gibi yutulur (\@minipagetrue). Kayan nesne, tablo, dipnot
 % ve bölüm başlığı içeren kutuyu dönüştürücü zaten basmaz.
+%
+% Renk kaynaktan: \begin{kckutu}[zemin=RRGGBB,cizgi=RRGGBB]; "yok" değeri
+% kaynakta zemin (cizgi) olmadığını söyler. Seçeneksiz kutu, tanınmayan
+% anahtar ve altı onaltılık hane olmayan değer aşağıdaki gri görünümü verir;
+% değer çalıştırılmaz, \detokenize ile metin olarak sınanır. Çizgisiz UZUN
+% kutunun üst/alt çizgisi varsayılan gridir (zemin basılmadığı için sınırı
+% yalnız çizgi gösterir).
 \definecolor{kckutucerceve}{gray}{0.45}
 \definecolor{kckutuzemin}{gray}{0.95}
 \newsavebox{\kckutubox}
 \newlength{\kckutusiniri}
 \makeatletter
+\newif\ifkc@kutucizgi
+\newif\ifkc@onaltilik
+\edef\kc@haneler{\detokenize{0123456789ABCDEFabcdef}}
+\edef\kc@yok{\detokenize{yok}}
+\edef\kc@kutuzeminad{\detokenize{zemin}}
+\edef\kc@kutucizgiad{\detokenize{cizgi}}
+\def\kc@haneleri#1{%
+  \ifx#1\@nnil\else
+    \expandafter\in@\expandafter#1\expandafter{\kc@haneler}%
+    \ifin@\advance\@tempcnta\@ne\else\kc@onaltilikfalse\fi
+    \expandafter\kc@haneleri
+  \fi}
+% #1: sınanacak değeri taşıyan makro
+\def\kc@onaltilikmi#1{%
+  \kc@onaltiliktrue\@tempcnta\z@
+  \expandafter\kc@haneleri#1\@nnil
+  \ifnum\@tempcnta=6 \else\kc@onaltilikfalse\fi}
+\def\kc@kutuoge#1=#2=#3\@nil{%
+  \edef\kc@ad{\zap@space#1 \@empty}%
+  \edef\kc@deger{\zap@space#2 \@empty}%
+  \ifx\kc@ad\kc@kutuzeminad
+    \ifx\kc@deger\kc@yok \colorlet{kckutuzemin}{white}\else
+      \kc@onaltilikmi\kc@deger
+      \ifkc@onaltilik\definecolor{kckutuzemin}{HTML}{\kc@deger}\fi\fi
+  \else\ifx\kc@ad\kc@kutucizgiad
+    \ifx\kc@deger\kc@yok \kc@kutucizgifalse\else
+      \kc@onaltilikmi\kc@deger
+      \ifkc@onaltilik\definecolor{kckutucerceve}{HTML}{\kc@deger}\fi\fi
+  \fi\fi}
+\def\kc@kutusecenek[#1]{%
+  \edef\kc@liste{\detokenize{#1}}%
+  \@for\kc@oge:=\kc@liste\do{\expandafter\kc@kutuoge\kc@oge==\@nil}%
+  \kc@kutuac}
+% Seçenek yalnız "}"ya bitişik köşeli ayraçtır: \@ifnextchar satır sonunu da
+% atlar, kutunun "[1] ..." diye başlayan ilk satırını seçenek sanıp yutardı.
 \newenvironment{kckutu}{%
-  \par\addvspace{\medskipamount}%
-  \setlength{\fboxsep}{6pt}\setlength{\fboxrule}{0.6pt}%
-  \setlength{\kckutusiniri}{0.5\textheight}%
-  \setbox\kckutubox\vbox\bgroup
-    \hsize\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax
-    \@parboxrestore
-    \@minipagetrue\everypar{\@minipagefalse\everypar{}}%
-    \setlength{\parskip}{0.5\baselineskip}%
+  \kc@kutucizgitrue\futurelet\kc@sonraki\kc@kutubak
 }{%
   \par\egroup
   \ifdim\dimexpr\ht\kckutubox+\dp\kckutubox\relax>\kckutusiniri
@@ -566,9 +722,22 @@ numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
     \vskip\fboxsep
     \noindent{\color{kckutucerceve}\rule{\linewidth}{\fboxrule}}\par
   \else
+    \ifkc@kutucizgi\else\colorlet{kckutucerceve}{kckutuzemin}\fi
     \noindent\fcolorbox{kckutucerceve}{kckutuzemin}{\usebox{\kckutubox}}\par
   \fi
   \addvspace{\medskipamount}%
+}
+\def\kc@kutubak{%
+  \ifx\kc@sonraki[\expandafter\kc@kutusecenek\else\expandafter\kc@kutuac\fi}
+\def\kc@kutuac{%
+  \par\addvspace{\medskipamount}%
+  \setlength{\fboxsep}{6pt}\setlength{\fboxrule}{0.6pt}%
+  \setlength{\kckutusiniri}{0.5\textheight}%
+  \setbox\kckutubox\vbox\bgroup
+    \hsize\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax
+    \@parboxrestore
+    \@minipagetrue\everypar{\@minipagefalse\everypar{}}%
+    \setlength{\parskip}{0.5\baselineskip}%
 }
 \makeatother
 
@@ -587,6 +756,17 @@ numberfirstline,upquote,mathescape,showspaces,showtabs,gobble\do{%
 \@ifundefined{chapter}{}{%
   \g@addto@macro\ps@headings{%
     \def\chaptermark#1{%
+      \ifkc@etiketetkin\kc@etiketmark{#1}\else\kc@bolummark{#1}\fi}%
+    \def\kc@etiketmark#1{%
+      \kc@ustolc{\MakeUppercase{#1}}%
+      \ifkc@ustsigar\def\kc@ustad{#1}\else
+        \def\kc@ustad{\@chapapp\ \kc@etiketno}\fi
+      \if@twoside
+        \markboth{\MakeUppercase{\kc@ustad}}{}%
+      \else
+        \markright{\MakeUppercase{\kc@ustad}}%
+      \fi}%
+    \def\kc@bolummark#1{%
       \kc@ustolc{\MakeUppercase{\@chapapp\ \thechapter.\ #1}}%
       \ifkc@ustsigar
         \if@twoside

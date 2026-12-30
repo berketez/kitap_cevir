@@ -26,7 +26,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -541,26 +541,26 @@ YENIDEN_CEVIRI_UZUNLUK_EN_AZ = 80
 YENIDEN_CEVIRI_ORAN_ALT = 0.3
 YENIDEN_CEVIRI_ORAN_UST = 3.0
 
-# Cümle düzeyi kanıt (kaynak en az YENIDEN_CEVIRI_UZUNLUK_EN_AZ karakter ve
-# en az YENIDEN_CEVIRI_CUMLE_EN_AZ cümle). Türkçe çeviri cümle birleştirir
-# ve böler; cümle sayısı farkı tek başına ret nedeni değildir, oranla
-# birlikte okunur:
-# * aday daha AZ cümleli ve oranı YENIDEN_CEVIRI_CUMLE_EKSIK_ORANI'nın
-#   altında: son cümle(ler) düşmüş;
-# * aday daha ÇOK cümleli ve oranı YENIDEN_CEVIRI_CUMLE_FAZLA_ORANI'nın
-#   üstünde: kaynakta karşılığı olmayan cümle eklenmiş.
-# Ölçüm: saklı gerçek yerel model çevirileri (yaklaşık 1.200 parça, 80+
-# karakter; dört koşu ve üç kaynak dil, ayrıca eski model belleği). Kaynakta
-# 2+ cümle varken daha az cümleli doğru çevirilerin (63) en düşük oranı
-# 0,85; daha çok cümleli doğru çevirilerin en yüksek oranı 1,10 (kaynak tek
-# cümleyken bile 1,38). İki eşik bu sınırların dışında, payla seçildi
-# (0,7 kalite denetiminin "paragraf yarıda kesilmiş" cümle kanıtıyla aynı
-# orandır). Belirgin olmayan ekleme (kısa bir uydurma cümle) uzunlukla
-# meşru bölünmeden ayrılamaz; onu kalite denetiminin kayıp/ekleme
-# denetimi görür.
+# Cümle düzeyi kanıt (kaynak en az YENIDEN_CEVIRI_UZUNLUK_EN_AZ karakter):
+# * kaynak en az YENIDEN_CEVIRI_CUMLE_EN_AZ cümleyken aday daha AZ cümleli ve oranı YENIDEN_CEVIRI_CUMLE_EKSIK_ORANI'nın
+#   altındaysa cümle düşmüştür. Türkçe çeviri cümle birleştirebilir, sayı
+#   farkı tek başına ret nedeni değildir: saklı gerçek çevirilerde (yaklaşık
+#   1.200 parça) daha az cümleli doğru çevirilerin (63) en düşük oranı 0,85;
+#   0,7 bu sınırın dışında, payla seçildi (kalite denetiminin "paragraf
+#   yarıda kesilmiş" kanıtıyla aynı oran);
+# * aday daha ÇOK cümleliyse iki olasılık vardır: model uzun bir cümleyi ikiye
+#   bölmüştür ("…, which …" -> "…. Bu …"; "…; …" -> "…. …") ya da kaynakta
+#   olmayan bir cümle eklemiştir. Aday cümleleri kaynak cümlelerine sırayla
+#   dağıtılır; bölünmede her kaynak cümlenin payı kendi boyuna yakın kalır,
+#   eklemede bir pay belirgin uzar. Saklı gerçek çevirilerde (921 çok cümleli
+#   çift) 1,2 eşiği 71 meşru bölünmenin 63'ünü kabul ediyor, sona yapay
+#   eklenen 692 cümlenin 670'ini yakalıyor (1,4'te 67 ve 585). Kaynak tek
+#   cümleyken de ayırıyor: 163 meşru bölünmenin 157'si, 698 eklemenin 667'si.
+#   Eşiği aşan adayda çağıran önce kaynağı cümle cümle yeniden çevirtir
+#   (:func:`fazla_cumleyi_gider`); yine aşıyorsa özgün metin kalır.
 YENIDEN_CEVIRI_CUMLE_EN_AZ = 2
 YENIDEN_CEVIRI_CUMLE_EKSIK_ORANI = 0.7
-YENIDEN_CEVIRI_CUMLE_FAZLA_ORANI = 1.4
+YENIDEN_CEVIRI_BOLME_ORANI = 1.2
 
 
 # C3 (B-3, 2026-11-11): yeniden çeviri adayında LaTeX yapısı sayımı.
@@ -768,18 +768,91 @@ def yeniden_ceviri_guvenlik_sorunu(kaynak: str, aday: str) -> Optional[str]:
         # denetiminin kayıp sayımıyla aynıdır (matematik, atıf sayılmaz).
         from latex_pipeline.qc_engine import _loss_sentence_count
         kaynak_cumle = _loss_sentence_count(kaynak)
-        if kaynak_cumle >= YENIDEN_CEVIRI_CUMLE_EN_AZ:
-            aday_cumle = _loss_sentence_count(aday)
-            if (aday_cumle < kaynak_cumle
-                    and oran < YENIDEN_CEVIRI_CUMLE_EKSIK_ORANI):
-                return ("cümle düşmüş çeviri (%d cümleden %d, kaynağın "
-                        "%%%.0f'i)" % (kaynak_cumle, aday_cumle, 100 * oran))
-            if (aday_cumle > kaynak_cumle
-                    and oran > YENIDEN_CEVIRI_CUMLE_FAZLA_ORANI):
-                return ("kaynakta karşılığı olmayan cümle eklenmiş çeviri "
-                        "(%d cümleden %d, %.1f kat)"
-                        % (kaynak_cumle, aday_cumle, oran))
+        aday_cumle = _loss_sentence_count(aday)
+        if (kaynak_cumle >= YENIDEN_CEVIRI_CUMLE_EN_AZ
+                and aday_cumle < kaynak_cumle
+                and oran < YENIDEN_CEVIRI_CUMLE_EKSIK_ORANI):
+            return ("cümle düşmüş çeviri (%d cümleden %d, kaynağın "
+                    "%%%.0f'i)" % (kaynak_cumle, aday_cumle, 100 * oran))
+        if _eklenmis_cumle_var(kaynak, aday):
+            return ("kaynakta karşılığı olmayan cümle eklenmiş çeviri "
+                    "(%d cümleden %d, %.1f kat)"
+                    % (max(1, kaynak_cumle), aday_cumle, oran))
     return None
+
+
+def _cumle_payi_orani(kaynak_boylari: Sequence[int],
+                      aday_boylari: Sequence[int]) -> float:
+    """Aday cümleleri kaynak cümlelerine sırayla dağıtılınca (her kaynağa en
+    az bir cümle) en çok uzayan payın kaynağına oranı; en iyi dağıtım için."""
+    n, m = len(kaynak_boylari), len(aday_boylari)
+    toplam = [0]
+    for boy in aday_boylari:
+        toplam.append(toplam[-1] + boy)
+    onceki = [0.0] + [float("inf")] * m
+    for i in range(1, n + 1):
+        boy = max(1, kaynak_boylari[i - 1])
+        simdiki = [float("inf")] * (m + 1)
+        for j in range(i, m - (n - i) + 1):
+            simdiki[j] = min(max(onceki[k], (toplam[j] - toplam[k]) / boy)
+                             for k in range(i - 1, j))
+        onceki = simdiki
+    return onceki[m]
+
+
+def _eklenmis_cumle_var(kaynak: str, aday: str) -> bool:
+    """Adaydaki fazla cümle, kaynak cümlenin bölünmesiyle açıklanamıyor mu
+    (bkz. YENIDEN_CEVIRI_BOLME_ORANI)?"""
+    from latex_pipeline.qc_engine import _loss_sentence_lengths
+    k_boy = _loss_sentence_lengths(kaynak) or [len((kaynak or "").strip())]
+    a_boy = _loss_sentence_lengths(aday or "")
+    return (len(a_boy) > len(k_boy)
+            and _cumle_payi_orani(k_boy, a_boy) > YENIDEN_CEVIRI_BOLME_ORANI)
+
+
+def cumle_fazlasi_var(kaynak: str, aday: str) -> bool:
+    """Aday, kaynakta karşılığı olmayan cümle taşıyor mu (kabul kapısının
+    "eklenmiş cümle" ölçütü)?"""
+    return (len((kaynak or "").strip()) >= YENIDEN_CEVIRI_UZUNLUK_EN_AZ
+            and _eklenmis_cumle_var(kaynak, aday))
+
+
+def fazla_cumleyi_gider(kaynak: str, aday: str, cevir: Callable[[str], str],
+                        source_lang: str = "en") -> str:
+    """Kaynaktan çok cümle taşıyan aday yerine kaynağın cümle cümle
+    çevirisini döndür.
+
+    Aday fazla cümleli değilse aynen döner. Cümlelerden biri boş, yankı,
+    güvenlik kapısına takılan ya da yine fazla cümleli dönerse *aday*
+    değişmeden döner; kabul kapısı onu reddeder ve özgün metin kalır. Satır
+    düzeni ve cümle arası boşluklar kaynaktaki gibidir."""
+    if not cumle_fazlasi_var(kaynak, aday):
+        return aday
+    satirlar: List[str] = []
+    for satir in kaynak.split("\n"):
+        if not satir.strip():
+            satirlar.append(satir)
+            continue
+        yeni, son = "", 0
+        for bas, bitis in _line_sentence_spans(satir, source_lang):
+            cumle = satir[bas:bitis]
+            if cumle.strip() == kaynak.strip():
+                # Cümle bölücü sınırı bulamadı (".)", ".''", "e.g." ardı;
+                # cümle sayacı buluyor): aynı metni yeniden çevirmek sonsuz
+                # özyineleme olurdu.
+                return aday
+            ceviri = (cevir(cumle.strip()) or "").strip() if cumle.strip() else ""
+            if cumle.strip() and (
+                    not ceviri or ceviri == cumle.strip() or "\n" in ceviri
+                    or _eklenmis_cumle_var(cumle, ceviri)
+                    or yeniden_ceviri_guvenlik_sorunu(cumle, ceviri)):
+                return aday
+            yeni += satir[son:bas] + ceviri
+            son = bitis
+        satirlar.append(yeni + satir[son:])
+    logger.info("Yeniden çeviri kaynaktan çok cümle taşıyordu; cümle cümle "
+                "çevrilip birleştirildi: %.60s", kaynak)
+    return "\n".join(satirlar)
 
 
 def _find_protected_spans(text: str) -> List[Tuple[int, int]]:
@@ -2729,6 +2802,12 @@ def _retranslate_line(
     # A5 (2026-10-17): son bekçi — çıktıda kaynakta olmayan yer tutucu
     # kalıntısı (başka katmanın "[[FÓRMULA_1]]", "<<LATEX_3>>", özel belirteç,
     # bağlam işareti) ya da kaybolmuş formül varsa satır özgün hâlinde kalır.
+    # Fazla cümleli aday: her cümle aynı korumalı yoldan ayrı çevrilir.
+    translated = fazla_cumleyi_gider(
+        orig_content, translated,
+        lambda cumle: _retranslate_line(cumle, translator_fn,
+                                        source_lang=source_lang),
+        source_lang)
     sorun = yeniden_ceviri_guvenlik_sorunu(orig_content, translated)
     if sorun is not None:
         logger.warning("Retranslator: yeniden çeviri reddedildi (%s); satır "

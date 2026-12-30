@@ -314,13 +314,16 @@ class TestRun:
     def test_iptal_tum_surec_grubunu_durdurur(self, tmp_path):
         pid_file = tmp_path / "cocuk.pid"
         run = Run("translate", _script(tmp_path, f"""
-            import subprocess, sys, time
+            import os, subprocess, sys, time
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-            open({str(pid_file)!r}, "w").write(str(child.pid))
+            # Ad, içerik yazıldıktan sonra görünsün: bekleyen taraf boş dosya okumasın.
+            with open({str(pid_file) + ".yeni"!r}, "w") as f:
+                f.write(str(child.pid))
+            os.replace({str(pid_file) + ".yeni"!r}, {str(pid_file)!r})
             time.sleep(60)
         """))
         run.start()
-        deadline = time.time() + 10
+        deadline = time.time() + 30
         while not pid_file.exists() and time.time() < deadline:
             time.sleep(0.05)
         child_pid = int(pid_file.read_text())

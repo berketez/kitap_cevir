@@ -56,9 +56,9 @@ def test_kod_disindaki_html_donusumu_surer(tmp_path):
 
 
 def test_kod_citi_belirtece_alinmaz(tmp_path):
-    """Kod çitinin işleyişi değişmez (yalnız satır içi kod korunur): Marker'ın
-    çitin sonuna sızdırdığı "</pre>" sarmalayıcısı silinmeye devam eder ve
-    çitin yanındaki satır içi kod yine korunur."""
+    """Marker'ın çitin sonuna sızdırdığı "</pre>" sarmalayıcısı silinir (çitin
+    içinin aynen korunması: test_kod_citi_aynen_20261224) ve çitin yanındaki
+    satır içi kod korunur."""
     md = "```\ndef f(x):\n    return x</pre>\n```\n\nSonra `<p>` gelir."
     tex = _donustur(md, tmp_path)
     assert "return x" in tex and "</pre>" not in tex

@@ -33,6 +33,7 @@ from config.defaults import QC_MIN_SCORE
 # Modül sabiti TAM listedir (Yol B sözleşmesi — testler/dış çağıranlar
 # bunu doğrular); manuel modda MT-only alt küme çalışma anında ÇIKARILIR.
 from latex_pipeline.patterns import ALL_PROMPT_LEAK_PATTERNS as PROMPT_LEAK_PATTERNS
+from latex_pipeline.patterns import DISPLAY_CLOSE_PATTERN, DISPLAY_OPEN_PATTERN
 from latex_pipeline.qc_engine import (
     QCEngine,
     QCReport,
@@ -174,7 +175,8 @@ _MATH_ENV_RE = re.compile(
 )
 
 # Display math: \[ ... \]
-_DISPLAY_MATH_RE = re.compile(r"\\\[.*?\\\]", re.DOTALL)
+_DISPLAY_MATH_RE = re.compile(
+    DISPLAY_OPEN_PATTERN + r".*?" + DISPLAY_CLOSE_PATTERN, re.DOTALL)
 
 # Inline math: $...$ (not \$ or $$)
 _INLINE_MATH_RE = re.compile(r"(?<![\$\\])\$(?!\$)(.+?)(?<![\$\\])\$(?!\$)")
@@ -1991,6 +1993,11 @@ class AutoFixer:
                 translated_block = self._retranslate_with_context(
                     block_text, context_before, context_after,
                 )
+                if hasattr(self.translator, "_safe_translate"):
+                    from latex_pipeline.retranslator import fazla_cumleyi_gider
+                    translated_block = fazla_cumleyi_gider(
+                        block_text, translated_block,
+                        self.translator._safe_translate, self._source_lang())
             except Exception as exc:
                 logger.error(
                     "Re-translation failed for lines %d-%d: %s",
@@ -2897,8 +2904,8 @@ class AutoFixer:
             r"\\(?:begin|end)\{[^}]+\}|"
             r"\\label\{[^}]+\}|"
             r"\\includegraphics|"
-            r"\\\[|\\\]|"
-            r"\\tag\{[^}]+\}"
+            + DISPLAY_OPEN_PATTERN + "|" + DISPLAY_CLOSE_PATTERN +
+            r"|\\tag\{[^}]+\}"
         )
 
         # Find anchor lines in EN
@@ -3699,10 +3706,12 @@ class AutoFixer:
         # of truth). Lazy import avoids a circular dependency.
         try:
             from latex_pipeline.translator import LatexTranslator
-            glossary_lower = {
-                k.lower(): v
-                for k, v in LatexTranslator._HEADING_GLOSSARY.items()
-            }
+            # Kitap sözlüğüyle çelişen girişler çıkarılmış sözlük (varsa).
+            secilmis = getattr(self.translator, "_baslik_sozlugu", None)
+            kaynak = secilmis() if callable(secilmis) else None
+            if not isinstance(kaynak, dict):
+                kaynak = LatexTranslator._HEADING_GLOSSARY
+            glossary_lower = {k.lower(): v for k, v in kaynak.items()}
         except Exception:  # pragma: no cover - translator import failure
             glossary_lower = {}
 

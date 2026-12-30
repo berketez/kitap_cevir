@@ -214,7 +214,8 @@ class TestG2UnclosedDisplayMath:
 
     def test_normal_multiline_math_still_works(self):
         out = _convert_md(_MD_PRE + "$$\na = b\nc = d\n$$\n\nSonraki paragraf.")
-        assert "\\[" in out and "a = b" in out and "Sonraki paragraf" in out
+        # Alt alta iki denklem aligned ortamında hizalanır (ayırıcı düşmüştü).
+        assert "\\[" in out and "a &= b \\\\\nc &= d" in out and "Sonraki paragraf" in out
 
     def test_inline_close_with_eq_number(self):
         out = _convert_md(_MD_PRE + "$$\nE = mc^2 $$ (2.3)\n\nDevam.")

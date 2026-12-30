@@ -77,7 +77,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from latex_pipeline.config import PipelineConfig
-from latex_pipeline.patterns import TRANSLATOR_NOTE_FOOTNOTE_OPEN_RE
+from latex_pipeline.patterns import (
+    DISPLAY_CLOSE_PATTERN,
+    DISPLAY_OPEN_PATTERN,
+    TRANSLATOR_NOTE_FOOTNOTE_OPEN_RE,
+)
 from parsers.epub_parser import (
     EPUB_EM_CLOSE,
     EPUB_EM_OPEN,
@@ -2300,7 +2304,8 @@ _SCRIPT_MATH_RE = re.compile(
     r"(?<![\\$])\$(?!\$)(\{\}|[A-Za-z0-9]*)([\^_])\{([^{}$\\^_]+)\}\$(?!\$)")
 # Kalan matematik: $$…$$, $…$, \(…\), \[…\].
 _MATH_SPAN_RE = re.compile(
-    r"\$\$.+?\$\$|(?<![\\$])\$(?!\$)[^$\n]+?(?<!\\)\$(?!\$)|\\\(.+?\\\)|\\\[.+?\\\]",
+    r"\$\$.+?\$\$|(?<![\\$])\$(?!\$)[^$\n]+?(?<!\\)\$(?!\$)|\\\(.+?\\\)|"
+    + DISPLAY_OPEN_PATTERN + r".+?" + DISPLAY_CLOSE_PATTERN,
     re.S)
 _INCLUDEGRAPHICS_RE = re.compile(r"\\includegraphics\*?\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}")
 

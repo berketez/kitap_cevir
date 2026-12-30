@@ -805,6 +805,61 @@
       "tr": "skaler çarpım",
       "domain": "math",
       "priority": "high"
+    },
+    "angular momentum": {
+      "tr": "açısal momentum",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "moment of inertia": {
+      "tr": "eylemsizlik momenti",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "moments of inertia": {
+      "tr": "eylemsizlik momentleri",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "sphere of influence": {
+      "tr": "etki alanı",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "apse line": {
+      "tr": "apsis çizgisi",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "line of apsides": {
+      "tr": "apsis çizgisi",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "perturbation": {
+      "tr": "pertürbasyon",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "perturbations": {
+      "tr": "pertürbasyonlar",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "geocentric": {
+      "tr": "jeosentrik",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "equinox line": {
+      "tr": "ekinoks çizgisi",
+      "domain": "physics",
+      "priority": "high"
+    },
+    "two-burn": {
+      "tr": "iki ateşlemeli",
+      "domain": "physics",
+      "priority": "high"
     }
   },
   "do_not_translate": [

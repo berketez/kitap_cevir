@@ -800,8 +800,14 @@ class TestKomutSatiri:
                               "usable", "reason", "size_bytes", "detail", "location",
                               "reasoning", "loaded"}
 
-    def test_json_alt_surecte_uc_saniyeden_kisa(self, tmp_path):
-        """``python -m core.mt_engines.discovery --json`` gerçek süreçte (≤ 3 sn).
+    def test_json_alt_surecte_kapali_sunucu_beklenmez(self, tmp_path):
+        """``python -m core.mt_engines.discovery --json`` gerçek süreçte.
+
+        Kapalı iki sunucunun zaman aşımı beklenmez. Süre sınırı makine yüküne
+        göre oynadığı için zaman aşımı alt süreçte 300 sn'ye çıkarılır: tarama
+        onu beklerse alt süreç 60 sn'lik sınıra takılır, beklemezse yüklü
+        makinede bile rahatça biter. (Boş makinede süre ~1 sn; süreç açılışı
+        olmadan üst sınır test_json_iki_sunucu_kapaliyken'de.)
 
         Gerçek models/ ve config/ okunmasın diye model kökü ve kayıt dosyası
         alt süreçte tmp'ye yönlendirilir; iki sunucu adresi kapalı porttur.
@@ -816,6 +822,8 @@ class TestKomutSatiri:
         code = (
             "import runpy, sys\n"
             "from pathlib import Path\n"
+            "import config.defaults as ayar\n"
+            "ayar.DISCOVERY_HTTP_TIMEOUT_S = 300.0\n"
             "from core.mt_engines import registry\n"
             f"registry.MODELS_DIR = Path({str(models)!r})\n"
             f"registry.USER_SPECS_PATH = Path({str(tmp_path / 'yok.json')!r})\n"
@@ -823,12 +831,9 @@ class TestKomutSatiri:
             f"sys.argv = ['discovery', '--json', '--sources', {str(sources)!r}]\n"
             "runpy.run_module('core.mt_engines.discovery', run_name='__main__')\n"
         )
-        start = time.monotonic()
         proc = subprocess.run([sys.executable, "-c", code], cwd=str(PROJECT_ROOT),
-                              capture_output=True, text=True, timeout=30)
-        elapsed = time.monotonic() - start
+                              capture_output=True, text=True, timeout=60)
         assert proc.returncode == 0, proc.stderr
-        assert elapsed <= 3.0, elapsed
         data = json.loads(proc.stdout)
         assert [m["source"] for m in data["models"]] == [contracts.SOURCE_BUILTIN]
         assert {s["source"]: s["reachable"] for s in data["sources"]

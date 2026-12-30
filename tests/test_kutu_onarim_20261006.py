@@ -372,7 +372,9 @@ class TestDonusturucu:
         acik, conv = _donustur(_MD_KURAL, pdf, tmp_path)
         assert conv.kutu_sayaci == {"basildi": 1}
         satir = acik.split("\n")
-        b = satir.index("\\begin{kckutu}")
+        # Kaynakta siyah çerçeve var, zemin yok.
+        acilis = "\\begin{kckutu}[zemin=yok,cizgi=000000]"
+        b = satir.index(acilis)
         e = satir.index("\\end{kckutu}")
         ic = [s for s in satir[b + 1:e] if s.strip()]
         assert len(ic) == 2 and ic[0].endswith("the pump runs.") \
@@ -380,7 +382,7 @@ class TestDonusturucu:
         kapali, _ = _donustur(_MD_KURAL, pdf, tmp_path, kutu=False,
                               monkeypatch=monkeypatch)
         temiz = "\n".join(s for s in satir
-                          if s not in ("\\begin{kckutu}", "\\end{kckutu}"))
+                          if s not in (acilis, "\\end{kckutu}"))
         assert temiz == kapali
 
     def _hazir(self, tmp_path, satirlar, olaylar):

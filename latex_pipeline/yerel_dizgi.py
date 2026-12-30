@@ -67,6 +67,137 @@ def noktasiz_buyuk_i_onar(translated: str, source: str) -> Tuple[str, int]:
 
 
 # ---------------------------------------------------------------------------
+# 1b. Cümle başında küçük kalan harf
+# ---------------------------------------------------------------------------
+# Kitap sözlüğünün terimleri isteme küçük harfle girer; model cümle başında da
+# onları küçük yazabiliyor ("ısı iletimi, … enerjidir. … ele alır. ısı …").
+# Parçanın kaynağı büyük harfle başlayan bir cümleyse çevirisi de öyle başlar.
+# Denklemden sonra süren parça ("where …" -> "burada …") kaynakta küçük harfle
+# başladığı için dokunulmaz; kaynakta AYNEN geçen sözcük ("pH", "k-means")
+# küçük kalır.
+_CUMLE_SONU_RE = re.compile(r"[.!?:;…][\"'”’»)\]]*\s*$")
+# Noktalamasız parça ancak bu kadar sözcüklüyse cümle sayılır (Almancada her ad
+# büyük harfle başlar: cümle içinden alınmış kısa vurgu parçası cümle değildir).
+_CUMLE_EN_AZ_SOZCUK = 8
+_ILK_SOZCUK_RE = re.compile(r"[a-zçğıöşü][^\W_]+(?:[-’'][^\W_]+)*")
+# Cümle sınırı: noktadan önceki sözcük en az dört harfli ve iki ünlülüyse
+# kısaltma değildir ("bkz.", "vb.", "yakl.", "Şek." dışarıda kalır).
+_IC_CUMLE_RE = re.compile(
+    r"(?<![^\W\d_])(?P<once>[^\W\d_]{4,})(?P<ara>[.!?…][\"'”’»)]*[ \t]+)"
+    r"(?P<ilk>[a-zçğıöşü][^\W_]+(?:[-’'][^\W_]+)*)")
+_KAYNAK_KUCUK_CUMLE_RE = re.compile(
+    r"(?<![^\W\d_])[^\W\d_]{4,}[.!?…][\"'”’»)]*\s+(?P<ilk>[^\W\d_])")
+
+
+def _tr_buyuk_harf(ch: str) -> str:
+    return {"i": "İ", "ı": "I"}.get(ch, ch.upper())
+
+
+def cumle_basi_buyut(translated: str, source: str) -> Tuple[str, int]:
+    """Cümle başında küçük kalmış harfi büyüt. Döner ``(metin, sayı)``."""
+    kaynak, metin = (source or "").strip(), translated or ""
+    if not kaynak or not metin.strip():
+        return translated, 0
+
+    def _kaynakta(sozcuk: str) -> bool:
+        return re.search(r"(?<![^\W_])" + re.escape(sozcuk) + r"(?![^\W_])",
+                         kaynak) is not None
+
+    n = 0
+    bas = len(metin) - len(metin.lstrip())
+    m = _ILK_SOZCUK_RE.match(metin, bas)
+    if (m and kaynak[0].isupper() and not _kaynakta(m.group(0))
+            and (_CUMLE_SONU_RE.search(kaynak)
+                 or len(kaynak.split()) >= _CUMLE_EN_AZ_SOZCUK)):
+        metin = metin[:bas] + _tr_buyuk_harf(metin[bas]) + metin[bas + 1:]
+        n += 1
+    # Kaynağın kendisi cümleye küçük harfle başlıyorsa iç sınırlara dokunulmaz.
+    if any(k.group("ilk").islower() for k in _KAYNAK_KUCUK_CUMLE_RE.finditer(kaynak)):
+        return metin, n
+
+    def _ic(k: "re.Match[str]") -> str:
+        nonlocal n
+        ilk = k.group("ilk")
+        if (sum(c in _UNLULER for c in k.group("once").lower()) < 2
+                or _kaynakta(ilk)):
+            return k.group(0)
+        n += 1
+        return k.group("once") + k.group("ara") + _tr_buyuk_harf(ilk[0]) + ilk[1:]
+
+    return _IC_CUMLE_RE.sub(_ic, metin), n
+
+
+# Başlıkta ünlü uyumunun karar veremediği sözcük ("Özgül Impuls": "I"dan
+# sonraki ünlü kalın, alıntı sözcük): kanıt kitabın kendi gövdesidir. Aynı
+# sözcük düzyazıda küçük harfle "impuls" diye geçiyor, "ımpuls" diye hiç
+# geçmiyorsa büyüğü "İ"dir; tersi ("İsı" / "ısı") de aynı ölçütle "I" olur.
+# Özel ad ("Isaac") küçük harfle geçmediği için kanıtsız kalır, dokunulmaz.
+_BASLIK_RE = re.compile(
+    r"\\(?:part|chapter|section|subsection|subsubsection)\*?"
+    r"(?:\[(?P<kisa>[^\[\]{}\n]*)\])?\s*"
+    r"\{(?P<ad>(?:[^{}\n]|\{[^{}\n]*\})*)\}")
+_I_SOZCUGU_RE = re.compile(r"(?<![^\W\d_])(?<!\\)([Iİ])([a-zçğıöşü]{2,})(?![^\W\d_])")
+
+
+def baslik_buyuk_i_onar(govde: str, kaynak: str,
+                        ek_mi: Callable[[str, int], bool]) -> Tuple[str, int]:
+    """Başlıklardaki yanlış I / İ harfini gövde kanıtıyla düzelt; aynı başlık
+    metni (en az iki sözcük) gövdede başka yerde, ör. içindekiler tablosunda
+    geçiyorsa orada da. Döner ``(gövde, onarılan başlık sözcüğü)``.
+
+    *ek_mi(metin, konum)*: konumdaki harf dizisi Türkçe çekim eki mi
+    ("impulsun" → "impuls" + "un"). Kaynakta küçük harfle AYNEN geçen sözcük
+    ("input") yabancı sözcük olabilir: dokunulmaz."""
+    if not govde or "\\" not in govde:
+        return govde, 0
+    kararlar: Dict[str, str] = {}
+    fixed = 0
+
+    def _gecer(sozcuk: str) -> bool:
+        return any(m.end() == len(govde) or not govde[m.end()].isalpha()
+                   or ek_mi(govde, m.end())
+                   for m in re.finditer(
+                       r"(?<![^\W\d_])(?<!\\)" + re.escape(sozcuk), govde))
+
+    def _karar(m: "re.Match[str]") -> str:
+        nonlocal fixed
+        word, first, rest = m.group(0), m.group(1), m.group(2)
+        if word not in kararlar:
+            other, own_low, other_low = (("İ", "ı", "i") if first == "I"
+                                         else ("I", "i", "ı"))
+            foreign = re.search(r"(?<![^\W\d_])i" + re.escape(rest)
+                                + r"(?![^\W\d_])", kaynak or "")
+            kararlar[word] = (other + rest if not foreign
+                              and _gecer(other_low + rest)
+                              and not _gecer(own_low + rest) else word)
+        if kararlar[word] != word:
+            fixed += 1
+        return kararlar[word]
+
+    degisen: Dict[str, str] = {}
+
+    def _baslik(m: "re.Match[str]") -> str:
+        whole = m.group(0)
+        for ad in ("ad", "kisa"):               # sondan başa: konum kaymaz
+            old = m.group(ad)
+            if not old:
+                continue
+            new = _I_SOZCUGU_RE.sub(_karar, old)
+            if new != old:
+                a, b = m.start(ad) - m.start(), m.end(ad) - m.start()
+                whole = whole[:a] + new + whole[b:]
+                if len(old.split()) >= 2:
+                    degisen[old] = new
+        return whole
+
+    out = _BASLIK_RE.sub(_baslik, govde)
+    for old, new in degisen.items():
+        out = re.sub(r"(?<![^\W\d_])" + re.escape(old) + r"(?![^\W\d_])",
+                     lambda _m, _new=new: _new, out)
+    return out, fixed
+
+
+# ---------------------------------------------------------------------------
 # 2. Satır içi matematiğe bitişen ek
 # ---------------------------------------------------------------------------
 # Türkçede simgeye gelen ek kesme işaretiyle yazılır ("$x$'in"). Model eki
@@ -186,6 +317,39 @@ def baglac_karsiligi(text: str, source_lang: str = "en") -> Optional[str]:
     if core[:1].isupper():
         tr = {"i": "İ", "ı": "I"}.get(tr[0], tr[0].upper()) + tr[1:]
     return lead + tr + tail
+
+
+# Tek başına duran İKİ harfli sözcük (liste maddesi, tablo hücresi): dil →
+# {sözcük: Türkçesi}. Bu boyda simge, birim ve element kısaltması ("Re",
+# "pH", "kg", "He", "In") sözcükten biçimle ayrılamaz; bu yüzden ölçüt
+# kapalı tablodur: tabloda olmayan metin ne modele gider ne değişir. Yanıt ve
+# bağlaç dışındaki iki harfli sözcükler (edat, zamir) tek başına anlam
+# taşımadığından alınmadı. Bağlaçların karşılığı BAGLAC_KARSILIKLARI'ndadır.
+KISA_SOZCUKLER: Dict[str, Dict[str, str]] = {
+    "en": {"no": "hayır", "if": "eğer",
+           "or": BAGLAC_KARSILIKLARI["en"]["or"]},
+    "de": {"ja": "evet"},
+    "fr": {"et": BAGLAC_KARSILIKLARI["fr"]["et"],
+           "ou": BAGLAC_KARSILIKLARI["fr"]["ou"]},
+    "es": {"sí": "evet", "no": "hayır"},
+    "it": {"sì": "evet", "no": "hayır"},
+    "ru": {"да": "evet"},
+}
+
+
+def kisa_sozcuk_karsiligi(text: str, source_lang: str = "en") -> Optional[str]:
+    """*text* tek başına duran iki harfli bir yanıt / bağlaçsa ("No", "Ja",
+    "Да", "Sí", "or") Türkçesi (kenar boşluğu ve ilk harfin büyüklüğü
+    korunur); değilse None. Tamamı büyük harfli Latin dizi kısaltma ya da
+    formüldür ("NO" azot oksit): None."""
+    core = (text or "").strip()
+    tr = KISA_SOZCUKLER.get(source_lang or "en", {}).get(core.lower())
+    if tr is None or (core.isupper() and core.isascii()):
+        return None
+    if core[0].isupper():
+        tr = {"i": "İ", "ı": "I"}.get(tr[0], tr[0].upper()) + tr[1:]
+    start = text.index(core)
+    return text[:start] + tr + text[start + len(core):]
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +587,10 @@ def yunan_harflerini_onar(translated: str, source: str,
         if re.search(r"(?<![^\W\d_])" + re.escape(name) + r"(?![^\W\d_])",
                      source, re.IGNORECASE):
             continue                       # kaynağın kendi sözcüğü
-        rx = re.compile(r"(?<![^\W\d_\\])(" + re.escape(name[0].upper())
+        # Model harfi komut olarak da yazabilir ("\\nu"): ters bölüyle birlikte
+        # değişir, yoksa "\\ν" tanımsız komut olurdu.
+        rx = re.compile(r"(?:(?<![^\W\d_])(?<!\\)|(?<!\\)\\)("
+                        + re.escape(name[0].upper())
                         + r"|" + re.escape(name[0]) + r")" + re.escape(name[1:])
                         + r"(?![^\W\d_])")
 
@@ -506,6 +673,7 @@ def yunan_eki_bitistir(translated: str, source: str,
 
 
 __all__ = [
+    "KISA_SOZCUKLER", "baslik_buyuk_i_onar", "kisa_sozcuk_karsiligi",
     "BAGLAC_KARSILIKLARI", "BOSLUKLU_EKLER", "MATEMATIK_METNI_ORTAM_DEGISKENI",
     "MATEMATIK_METNI_TABLOSU", "MATEMATIK_METNI_VARSAYILAN", "baglac_karsiligi",
     "matematik_eki_bitistir", "matematik_metni_kipi", "matematik_metnini_cevir",

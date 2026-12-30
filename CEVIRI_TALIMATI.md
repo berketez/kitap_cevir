@@ -131,11 +131,15 @@ Aşağıdakilere **DOKUNMA, aynen bırak**:
   `\textbf{` … (yalnız `{}` içindeki **metni** çevir, komutu değil).
   Kaynakta çerçeveli/zeminli kutu olan bölüm `\begin{kckutu}` …
   `\end{kckutu}` satırları arasındadır: iki satırı da kendi yerinde aynen
-  bırak, aradaki metni çevir.
+  bırak, aradaki metni çevir. Açılış satırındaki
+  `[zemin=D6DFF7,cizgi=608DC7]` kutunun kaynaktaki rengidir (`yok`: kaynakta
+  zemin ya da çizgi yok); o da aynen kalır.
 - Ortam seçenekleri: `\begin{figure}[H]`, `\begin{enumerate}[start=3]` gibi
   `\begin{…}` ardındaki `[…]` aynen kalır (`start=3`: liste kaynakta 3'ten
   sürüyor; silinirse ya da çevrilirse numaralar yeniden 1'den başlar).
-- Dosya yolları, URL'ler, kod blokları (`verbatim`/`lstlisting`).
+- Dosya yolları, URL'ler, kod blokları (`verbatim`/`lstlisting`). Kodda
+  kaynakta kalın ya da italik dizilmiş yer için işaret ekleme: PDF
+  derlenirken kaynaktan alınır, değiştirmediğin satırlara uygulanır.
 - Kaynakça künyeleri (yazar, eser adı, yayınevi, yıl) kaynak dilde kalır —
   Rusça/Almanca kaynakça başlıkları meşrudur. Yalnız bölüm başlığını çevir
   (`Литература`, `Literatur`, `Bibliographie` → `Kaynakça`).
@@ -166,6 +170,32 @@ Taranmış kitaplarda (özellikle Rusça ders kitapları) OCR, formül içindeki
   - `cop`: OCR'ın uydurduğu yineleme ya da iki kez yazdığı parçanın
     ayıklandığı yerler. Orada kaynakta ne yazdığına (tablo başlığı, lejant,
     hücre) kaynak sayfadan bak ve eksik içeriği yerine koy.
+  - `supheli`: değiştirilmemiş ama yanlış okunmuş olması olası yerler (bozuk
+    sayı, satırları tek satıra sıkışmış tablo: `tabloya_bak`). Kaynak sayfaya
+    bakarak düzelt.
+  - `onarim`: çıkarımın kendisinin düzelttiği sözcük, birim ve numaralar;
+    `once` / `sonra` alanlarına göz at, yanlış düzeltme varsa geri al.
+- Kitap taranmışsa klasörde **`sayfa_denetimi.json`** da bulunur (dil ne
+  olursa olsun): sayfalar ikinci bir metin tanımayla okunup çıkarımla
+  karşılaştırılmıştır. Çeviriye başlamadan oku:
+  - `kayip`: kitapta olup `EXPORT.tex`'te **olmayan** içerik (`tur`:
+    `duzyazi`, `denklem_no`, `altyazi`, `tablo`). Her kayıtta `sayfa` ile
+    verilen PDF sayfasını `source_book.pdf` dosyasında aç, eksik cümleyi, numaralı
+    denklemi, altyazıyı ya da tabloyu bulup çevirisini `EXPORT_TR.tex`'te
+    yerine koy. `eksik` alanı satırdan düşen sözcükleri gösterir. `tablo`
+    kaydında tablo ya düşmüştür ya da satırları sütunlarıyla karışmıştır:
+    sayıları kaynak sayfadan denetle.
+  - `kurtarilan`: çıkarımın geri koyduğu metin. İkinci okumadan geldiği için
+    içindeki simge ve formülleri (`P2/P1` gibi) kaynak sayfadan doğrula.
+  - `tablo` (varsa): satırları tek satıra sıkışmış olup sayfadaki yerlerine
+    göre açılan tablolar. `supheli` hücrelerini kaynak sayfadan doğrula:
+    `yazilan` tabloya konan, `oteki` öbür okumalardır; `yazilan` boşsa hücre
+    okunamamıştır, `satir` 0 ise değerin yeri bulunamamıştır. `silinen`,
+    sayfada bulunmadığı için çıkarılan metindir (uydurma başlık, yinelenen
+    parça).
+  - Kayıttaki metin de makine okumasıdır; harf hatası olabilir, esas olan
+    sayfanın kendisidir. Bir kayıt yanlış alarmsa (içerik `EXPORT.tex`'te
+    başka yerdeyse) ikinci kez ekleme.
 - Şüphede **kaynak PDF'nin ilgili sayfasına bak** (`output/<slug>/source_book.pdf`)
   ve formülü oradaki gösterime göre düzelt.
 - **Formül gösterimi kaynaktaki gibi kalır** — matematik çevrilmez: Kiril
